@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Market candles</title>
+    <link rel="stylesheet" href="/chart/chart.css">
+    <script src="/chart/chart.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <header class="topbar">
+        <div>
+          <div class="eyebrow"><span class="mark"></span> MARKET DATA / LIVE</div>
+          <h1>Price action<span>.</span></h1>
+          <p>Intraday candles built from your locally recorded Kite ticks.</p>
+        </div>
+        <div class="connection"><span id="status-dot" class="dot"></span><span id="connection">Checking feed</span></div>
+      </header>
+
+      <section class="workspace" aria-label="Candlestick chart">
+        <div class="toolbar">
+          <div class="controls">
+            <label>INSTRUMENT <select id="instrument" aria-label="Instrument" disabled><option>Waiting for watchlist</option></select></label>
+            <label>TIMEFRAME <select id="timeframe" aria-label="Timeframe"><option value="5m">5 minutes</option><option value="15m">15 minutes</option></select></label>
+          </div>
+          <div class="updated" id="updated">Waiting for data</div>
+        </div>
+
+        <div class="summary">
+          <div><div class="eyebrow">LATEST OBSERVED CLOSE</div><div id="last-price" class="price">—</div></div>
+          <div id="ohlc" class="ohlc">No candles yet</div>
+          <div id="candle-state" class="pill">WAITING</div>
+        </div>
+
+        <div class="chart-wrap">
+          <div id="empty" class="empty" role="status">Loading candles…</div>
+          <svg id="chart" viewBox="0 0 1000 460" role="img" aria-label="Candlestick chart, prices and volume" hidden></svg>
+        </div>
+
+        <div class="legend"><span><i class="swatch up"></i> Up</span><span><i class="swatch down"></i> Down</span><span><i class="swatch volume"></i> Observed volume</span><span>Times in IST</span></div>
+      </section>
+
+      <div id="message" class="notice" role="status">Candles use observed ticks only. A feed gap or late start can make prices and volume incomplete; missing intervals are not fabricated. Not for trading decisions.</div>
+      <details class="data-table">
+        <summary>View candle data</summary>
+        <div class="table-scroll"><table><thead><tr><th>Time (IST)</th><th>Open</th><th>High</th><th>Low</th><th>Close</th><th>Volume*</th><th>State</th></tr></thead><tbody id="rows"></tbody></table></div>
+        <p>* Volume is derived from cumulative tick volume. It may be incomplete, especially at startup, after gaps or a volume reset.</p>
+      </details>
+    </main>
+  </body>
+</html>

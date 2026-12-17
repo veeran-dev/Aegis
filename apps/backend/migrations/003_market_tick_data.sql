@@ -1,0 +1,1 @@
+ALTER TABLE market_ticks ADD COLUMN IF NOT EXISTS market_data JSONB;

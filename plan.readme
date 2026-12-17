@@ -1,0 +1,507 @@
+# AI-Powered Personal Trading System
+
+> An AI-assisted, multi-strategy trading application for the Indian stock market, designed for personal use. The initial goal is to monitor live market data, evaluate trading strategies, simulate trades, and analyse performance without risking real capital.
+
+## 1. Project Overview
+
+This project aims to build a personal AI-powered trading system that can:
+
+- Monitor selected Indian stocks and indices such as TCS, SBI, Reliance, and Nifty.
+- Consume live market data through a broker's WebSocket API.
+- Analyse multiple timeframes and technical indicators.
+- Generate buy/sell signals using configurable strategies.
+- Monitor open positions and stop-loss conditions in real time.
+- Execute simulated trades through a paper trading engine.
+- Analyse trading performance and identify reasons for losses.
+- Support options trading (CE/PE) in a future phase.
+- Eventually support automated live execution, subject to regulatory and broker requirements.
+
+**Important:** The initial version will operate exclusively in paper trading mode. No real-money orders will be placed.
+
+## 2. Project Goals
+
+### Primary goals
+
+1. Build a reliable live market data ingestion service.
+2. Develop a configurable multi-timeframe strategy engine.
+3. Implement an independent, deterministic risk management engine.
+4. Build a realistic paper trading simulator.
+5. Integrate AI agents for market analysis and trade explanations.
+6. Track strategy performance and continuously evaluate improvements.
+
+### Non-goals for the initial version
+
+- No real-money trading.
+- No unrestricted AI-controlled order execution.
+- No automatic modification of active trading strategies.
+- No SaaS or multi-user platform.
+- No dependence on an LLM for every incoming market tick.
+
+## 3. Proposed Architecture
+
+```mermaid
+flowchart TD
+    A["Broker API - Zerodha Kite Connect"] --> B["Market Data Service"]
+    B --> C["Data Validation & Normalization"]
+    C --> D["Redis - Latest Prices / PubSub"]
+    C --> E["PostgreSQL / TimescaleDB"]
+    C --> F["Universal Candle Builder"]
+
+    F --> G["Multi-Timeframe Strategy Engine"]
+    D --> H["Real-Time Risk Monitor"]
+
+    G --> I["Strategy Orchestrator"]
+    I --> J["Risk Management Engine"]
+    H --> J
+
+    J --> K["Paper Trading Executor"]
+    K --> L["Trade History & P&L"]
+
+    L --> M["AI Analysis & Explanation Agents"]
+    M --> N["Dashboard & Reports"]
+
+    O["MCP Tool Layer"] <--> P["AI Agent Orchestrator"]
+    P <--> G
+    P <--> M
+    P <--> E
+```
+
+### Architecture principles
+
+- Broker-independent market data abstraction.
+- Strategy logic separated from AI reasoning.
+- Real-time risk monitoring independent of candle completion.
+- Deterministic risk validation before every simulated trade.
+- All market data and trading decisions should be auditable.
+- AI agents must not bypass the risk engine.
+
+## 4. Market Data Provider
+
+### Initial provider: Zerodha Kite Connect
+
+The first integration will use Zerodha Kite Connect.
+
+Expected capabilities:
+
+- Live market data through WebSocket.
+- Last traded price (LTP).
+- OHLC and volume.
+- Market depth.
+- Historical candle data.
+- Instrument and portfolio information.
+
+Official documentation:
+
+- https://kite.trade/docs/connect/v3/
+- https://developers.kite.trade/
+- https://zerodha.com/products/api/
+
+The previously discussed indicative API subscription is ₹500/month for Kite Connect. Verify the current plan, taxes, and terms before subscribing.
+
+### Broker abstraction
+
+The application should not be tightly coupled to Zerodha.
+
+```typescript
+interface MarketDataProvider {
+  connect(): Promise<void>;
+  subscribe(instruments: string[]): Promise<void>;
+  unsubscribe(instruments: string[]): Promise<void>;
+  disconnect(): Promise<void>;
+}
+```
+
+Potential future providers:
+
+- Zerodha Kite Connect
+- Groww Trading API
+- Upstox API
+
+## 5. Live Market Data Processing
+
+The system will receive live updates through WebSocket.
+
+Processing pipeline:
+
+1. Connect to the broker WebSocket.
+2. Subscribe to selected instruments.
+3. Decode and normalize incoming market updates.
+4. Validate timestamps and data quality.
+5. Update the latest price in Redis.
+6. Persist required tick data in the database.
+7. Publish events to strategy and risk services.
+8. Build candles for configured timeframes.
+
+### Data quality checks
+
+- Stale data detection.
+- Missing tick detection.
+- WebSocket disconnection handling.
+- Timestamp validation.
+- Duplicate event handling.
+- Reconnection and position reconciliation.
+
+If the feed becomes stale or disconnected, new trades must be blocked until data integrity is restored.
+
+## 6. Multi-Timeframe Strategy Engine
+
+The application must support multiple timeframes rather than being restricted to a single candle duration.
+
+| Timeframe | Potential usage |
+|---|---|
+| 1 minute | Short-term momentum |
+| 5 minutes | Intraday strategies |
+| 15 minutes | Trend confirmation |
+| 30 minutes | Medium-term intraday analysis |
+| 1 hour | Broader market trend |
+| Daily | Swing trading analysis |
+
+These are configurable strategy timeframes, not guaranteed profitable strategies.
+
+### Example strategy configuration
+
+```json
+{
+  "strategyName": "RSI_EMA_CROSSOVER",
+  "instrument": "TCS",
+  "timeframe": "5m",
+  "indicators": {
+    "rsi": {
+      "period": 14
+    },
+    "ema": {
+      "fast": 9,
+      "slow": 21
+    }
+  },
+  "enabled": false
+}
+```
+
+Strategy parameters should be stored as versioned configurations.
+
+### Multi-timeframe example
+
+- 1-hour candles: Overall trend.
+- 15-minute candles: Trend confirmation.
+- 5-minute candles: Entry signal.
+- Live ticks: Stop-loss and target monitoring.
+
+## 7. Risk Management Engine
+
+The risk engine is one of the most important components.
+
+It must be deterministic and independent of the LLM.
+
+### Planned risk controls
+
+- Maximum capital allocation.
+- Maximum risk per trade.
+- Stop-loss.
+- Take-profit.
+- Maximum daily loss.
+- Maximum open positions.
+- Maximum trades per day.
+- Cooldown after consecutive losses.
+- Daily kill switch.
+- Feed disconnection protection.
+- Duplicate order prevention.
+
+Example configuration:
+
+```json
+{
+  "mode": "PAPER",
+  "capital": 50000,
+  "maxRiskPerTrade": 500,
+  "maxDailyLoss": 1500,
+  "maxTradesPerDay": 5,
+  "maxOpenPositions": 2,
+  "cooldownAfterLosses": 3,
+  "killSwitchEnabled": true
+}
+```
+
+All amounts and limits are illustrative and must be configurable.
+
+### Stop-loss monitoring
+
+Stop-loss monitoring must operate on incoming live market updates rather than waiting for a candle to close.
+
+A stop-loss trigger does not guarantee execution at the exact trigger price. The simulator must account for:
+
+- Bid/ask spread.
+- Slippage.
+- Market gaps.
+- Latency.
+- Liquidity.
+- Partial fills.
+
+## 8. Paper Trading Engine
+
+The initial execution system will simulate trades without sending orders to the broker.
+
+### Responsibilities
+
+- Simulate entry orders.
+- Simulate exit orders.
+- Track open positions.
+- Calculate realized and unrealized P&L.
+- Apply brokerage and transaction charges.
+- Simulate spread and slippage.
+- Track partial fills.
+- Record trade history.
+
+### Testing modes
+
+| Mode | Purpose |
+|---|---|
+| Historical backtesting | Evaluate strategies using historical candles |
+| Live paper trading | Test strategies using current market data |
+| Historical tick replay | Replay recorded market events to reproduce scenarios |
+
+Historical candle data alone may not provide enough information to reproduce exact intrabar stop-loss events. Tick-level data is preferable for that purpose.
+
+## 9. AI Agent Architecture
+
+AI agents will support analysis and decision-making, but they will not replace deterministic trading and risk logic.
+
+### Proposed agents
+
+| Agent | Responsibility |
+|---|---|
+| Orchestrator Agent | Coordinate analysis and agent workflows |
+| Market Analyst | Analyse market conditions |
+| Technical Analyst | Interpret technical indicators |
+| Strategy Agent | Evaluate configured strategies |
+| Sentiment Agent | Analyse relevant financial news |
+| Explanation Agent | Explain trade decisions and losses |
+| Monitoring Agent | Monitor system health and unusual conditions |
+
+### Important design decision
+
+LLMs should not be invoked for every incoming market tick.
+
+Indicators, candle calculations, stop-loss checks, and position sizing must be handled by deterministic application code.
+
+AI agents should be used for higher-level analysis, explanations, and strategy evaluation.
+
+## 10. MCP Integration
+
+MCP will provide a controlled interface between AI agents and application services.
+
+Potential MCP servers:
+
+| MCP server | Example tools |
+|---|---|
+| Market Data MCP | `get_quote`, `get_candles`, `get_market_depth` |
+| Technical Analysis MCP | `calculate_rsi`, `calculate_macd`, `calculate_sma` |
+| Strategy MCP | `evaluate_strategy`, `backtest_strategy` |
+| Portfolio MCP | `get_positions`, `get_pnl`, `get_balance` |
+| Risk MCP | `validate_trade`, `calculate_position_size` |
+| Broker MCP | `get_order_status`, `place_order`, `cancel_order` |
+
+Broker execution tools will not be enabled in the initial phase.
+
+MCP is an AI integration layer, not the real-time market data transport. WebSocket and backend services will handle continuous data streaming.
+
+## 11. Proposed Technology Stack
+
+| Layer | Technology |
+|---|---|
+| Frontend | Next.js, React, TypeScript |
+| UI | Tailwind CSS |
+| Backend | NestJS, TypeScript |
+| AI orchestration | Python, LangGraph |
+| MCP servers | Python MCP SDK |
+| Database | PostgreSQL |
+| Time-series storage | TimescaleDB |
+| Cache / PubSub | Redis |
+| Background jobs | BullMQ |
+| Real-time communication | WebSocket |
+| Infrastructure | Docker |
+| Deployment | AWS or other suitable cloud infrastructure |
+
+The initial system can run locally during development before moving to cloud infrastructure.
+
+## 12. Database Design (Initial Proposal)
+
+Core entities:
+
+- `instruments`
+- `market_ticks`
+- `market_candles`
+- `strategies`
+- `strategy_versions`
+- `strategy_signals`
+- `trade_orders`
+- `trade_positions`
+- `trade_executions`
+- `risk_configurations`
+- `daily_pnl`
+- `agent_analysis`
+- `system_events`
+
+All trade decisions should be traceable to their strategy version, market data, and risk validation result.
+
+## 13. Strategy Evaluation and Improvement
+
+The system should analyse:
+
+- Total trades.
+- Winning and losing trades.
+- Win rate.
+- Average profit and loss.
+- Expectancy.
+- Maximum drawdown.
+- Strategy-wise P&L.
+- Slippage and transaction costs.
+- Performance by instrument and timeframe.
+
+### Controlled strategy improvement
+
+The AI may suggest changes based on performance analysis.
+
+However, it must not silently modify a live strategy.
+
+Proposed workflow:
+
+1. Analyse existing strategy performance.
+2. Identify possible weaknesses.
+3. Propose a new strategy version.
+4. Backtest the proposed version.
+5. Run paper trading.
+6. Compare against the existing version.
+7. Approve and deploy deliberately.
+
+## 14. Development Roadmap
+
+### Phase 1 — Foundation
+
+- Set up the repository.
+- Configure NestJS backend.
+- Configure PostgreSQL and Redis.
+- Define instrument and market data models.
+- Implement broker-independent provider interface.
+
+### Phase 2 — Live Market Data
+
+- Integrate Kite Connect.
+- Implement WebSocket connection.
+- Subscribe to selected instruments.
+- Normalize incoming ticks.
+- Store market data.
+- Implement reconnect and stale-data handling.
+
+### Phase 3 — Candle Builder
+
+- Build 1-minute candles.
+- Build 5-minute candles.
+- Build 15-minute candles.
+- Add configurable timeframes.
+- Validate candles against historical data.
+
+### Phase 4 — Strategy Engine
+
+- Implement technical indicators.
+- Build configurable strategies.
+- Generate signals.
+- Implement multi-timeframe confirmation.
+
+### Phase 5 — Risk Engine
+
+- Implement position sizing.
+- Implement stop-loss and target monitoring.
+- Implement daily loss limits.
+- Implement kill switch.
+- Add feed failure protection.
+
+### Phase 6 — Paper Trading
+
+- Simulate entries and exits.
+- Apply realistic transaction costs.
+- Calculate P&L.
+- Record trade history.
+- Build performance reports.
+
+### Phase 7 — AI and MCP
+
+- Implement MCP servers.
+- Integrate AI orchestrator.
+- Add market and technical analysis agents.
+- Add trade explanation and performance analysis.
+
+### Phase 8 — Dashboard
+
+- Live market watchlist.
+- Live prices.
+- Strategy signals.
+- Open paper positions.
+- Realized and unrealized P&L.
+- Trade history.
+- Risk status.
+- Strategy performance reports.
+
+### Phase 9 — Future Enhancements
+
+- Options trading (CE/PE).
+- Option Greeks analysis.
+- Additional broker integrations.
+- Historical tick replay.
+- Advanced strategy optimisation.
+- Live execution after compliance review and explicit safeguards.
+
+## 15. Safety and Compliance
+
+The first release is strictly a paper trading application.
+
+Before enabling real-money execution:
+
+- Verify current SEBI and exchange retail algo trading requirements.
+- Confirm broker API and static IP requirements.
+- Confirm market data licensing and usage rights.
+- Implement broker-side order reconciliation.
+- Protect API credentials.
+- Add idempotency and duplicate-order protection.
+- Require deterministic risk approval for every order.
+- Provide a manual kill switch.
+- Maintain complete audit logs.
+
+Never provide broker credentials or unrestricted order execution access to an LLM.
+
+## 16. Initial Success Criteria
+
+The first version will be considered successful when:
+
+- Live market data is received reliably.
+- Data timestamps and freshness are validated.
+- Multiple candle timeframes are generated correctly.
+- Strategies can be enabled and disabled through configuration.
+- Stop-loss monitoring works independently of candle intervals.
+- Paper trades simulate realistic costs and execution.
+- P&L and drawdown reports are available.
+- All trade decisions can be audited.
+- The application can run without placing real-money orders.
+
+## 17. Current Project Decisions
+
+| Decision | Current direction |
+|---|---|
+| Project type | Personal-use trading application |
+| Initial broker | Zerodha Kite Connect |
+| Data transport | WebSocket |
+| Backend | NestJS + TypeScript |
+| AI orchestration | Python + LangGraph |
+| MCP | Custom MCP tool layer |
+| Database | PostgreSQL / TimescaleDB |
+| Cache | Redis |
+| Initial execution | Paper trading only |
+| Initial capital for simulation | ₹50,000 or ₹1,00,000, configurable |
+| Strategy timeframes | Configurable multi-timeframe |
+| Live trading | Future phase, not enabled |
+
+---
+
+**Project principle:** Build a reliable trading system first, an AI-powered analysis system second, and an automated execution system only after the entire system has been validated through realistic paper trading.
+
+*This README captures the current proposed design. Implementation details, API pricing, data entitlements, and regulatory requirements must be verified as development progresses.*
