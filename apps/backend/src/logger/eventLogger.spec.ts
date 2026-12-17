@@ -19,6 +19,7 @@ const OPTIONS: EventLoggerOptions = {
   flushIntervalMs: 500,
   flushBatchSize: 3,
   maxQueuedEvents: 5,
+  sampleEvery: {},
 };
 
 function setup(options: EventLoggerOptions = OPTIONS) {
@@ -59,6 +60,31 @@ describe('EventLogger', () => {
     await eventLogger.settle();
 
     expect(sink.stored.size).toBe(3);
+  });
+
+  it('keeps only every Nth event of a sampled type and all other types', async () => {
+    const { clock, sink, eventLogger } = setup({
+      ...OPTIONS,
+      flushBatchSize: 100,
+      maxQueuedEvents: 100,
+      sampleEvery: { 'system.alert': 3 },
+    });
+    const bus = new InProcessBus(clock, 'paper', new RecordingLogger());
+    eventLogger.attach(bus);
+    const module = bus.forModule('logger');
+
+    for (let i = 0; i < 7; i += 1) {
+      module.emit('system.alert', { level: 'info', message: `a${i}` });
+    }
+    module.emit('feed.health', { state: 'HEALTHY', staleSymbols: [] });
+    await eventLogger.settle();
+
+    const alerts = [...sink.stored.values()]
+      .filter((e) => e.type === 'system.alert')
+      .map((e) => (e.type === 'system.alert' ? e.payload.message : ''));
+    expect(alerts).toEqual(['a0', 'a3', 'a6']);
+    expect(sink.stored.size).toBe(4);
+    expect(eventLogger.stats().sampledOut).toBe(4);
   });
 
   it('flushes a partial batch after the flush interval', async () => {

@@ -13,6 +13,21 @@ const TRADING_DIRS = [
   'orchestrator',
 ];
 
+// Pipeline files inside the pre-existing market-data directory.
+const MARKET_DATA_PIPELINE_FILES = [
+  'aggregate15m',
+  'backfill',
+  'candleBuilder',
+  'candleRepository',
+  'feedHealth',
+  'kiteTickerAdapter',
+  'marketPipeline',
+  'replay',
+  'sessionBuckets',
+  'storedTick',
+  'tickCleaner',
+].map((name) => `src/market-data/${name}.ts`);
+
 const noDateNow = {
   selector: "CallExpression[callee.object.name='Date'][callee.property.name='now']",
   message: 'Use the injected Clock instead of Date.now().',
@@ -55,7 +70,10 @@ module.exports = {
   overrides: [
     {
       // Trading pipeline: strict typing, injected time, no stray logging.
-      files: TRADING_DIRS.map((dir) => `src/${dir}/**/*.ts`),
+      files: [
+        ...TRADING_DIRS.map((dir) => `src/${dir}/**/*.ts`),
+        ...MARKET_DATA_PIPELINE_FILES,
+      ],
       rules: {
         '@typescript-eslint/no-explicit-any': 'error',
         'no-console': 'error',

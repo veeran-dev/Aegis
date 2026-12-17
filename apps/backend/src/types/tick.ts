@@ -9,4 +9,12 @@ export interface NormalizedTick {
   bestAsk?: number;
   buyQty: number;
   sellQty: number;
+  /**
+   * Exchange-reported session open/high/low (absent when the packet has none
+   * or the exchange reports 0). The high and low let candle builders catch
+   * extremes that happened between two observed ticks.
+   */
+  dayOpen?: number;
+  dayHigh?: number;
+  dayLow?: number;
 }

@@ -125,3 +125,44 @@ completeness. The chart is for observation, not trading or risk decisions.
 The implementation is in [market-tick.store.ts](./market-tick.store.ts),
 [candle.service.ts](./candle.service.ts) and
 [chart.js](../../public/chart.js).
+
+## Trading-pipeline candles (event-driven)
+
+Separately from the on-demand chart candles above, the trading pipeline builds
+candles incrementally and publishes them on the event bus
+([docs/modules.md](../../../../docs/modules.md), module 1):
+
+```text
+collector tick -> kiteTickerAdapter -> TickCleaner -> CandleBuilder (5m)
+               -> FifteenMinuteAggregator (15m) -> candles table -> candle.closed
+status events  -> FeedHealthMonitor -> feed.health
+reconnect      -> dirty candles -> CandleBackfiller (Kite 1m) -> candle.repaired
+```
+
+- **Cleaning:** a tick is dropped if its `(second, volume, price)` repeats or
+  it is older than the last one; volume is the non-negative change in the
+  cumulative day volume (the first tick, and a reset, only set the baseline).
+- **Buckets:** 5 minutes aligned to 09:15 IST from exchange time only. A candle
+  closes on a later-bucket tick or at `bucketEnd + 1.5 s`, exactly once; empty
+  buckets become flat zero-volume candles. The exchange's day high/low widen
+  the candle when a new extreme happened between ticks, and the official open
+  is used for the 09:15 candle (same rules as the on-demand SQL).
+- **Gaps:** candles overlapping a disconnect (or a late start) are stored with
+  `dirty = true` and are rebuilt from Kite 1-minute history (`source =
+  'backfill'`); repair runs after the last affected bucket closes.
+- **Persist then emit:** each candle is upserted into `candles` before
+  `candle.closed`; a database failure raises `system.alert` but does not stop
+  the event.
+
+`MarketPipeline` is not started by the app yet (the orchestrator does that in a
+later milestone). Replay a recorded day through it from `market_ticks`:
+
+```bash
+npm run replay -- --instrument NSE:TCS --date 2026-12-17 --twice
+# optional: --out candles.json, and against Kite historical candles while the
+# backend is running and logged in (today's session only):
+npm run replay -- --instrument NSE:TCS --date $(date +%F) \
+  --reference-url http://127.0.0.1:3000 --volume-tolerance 1
+```
+
+`--twice` fails unless two runs produce byte-identical output.

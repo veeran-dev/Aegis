@@ -7,6 +7,7 @@ import { KiteStreamService } from './kite-stream.service';
 import { MarketDataCollector } from './market-data-collector.service';
 import { MarketTickStore } from './market-tick.store';
 import { CandleService } from './candle.service';
+import { KiteHistoricalSource } from './kite-historical.source';
 
 @Module({
   providers: [
@@ -16,6 +17,7 @@ import { CandleService } from './candle.service';
     MarketDataCollector,
     MarketTickStore,
     CandleService,
+    KiteHistoricalSource,
   ],
   controllers: [KiteAuthController, MarketDataController],
 })

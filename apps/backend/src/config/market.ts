@@ -8,10 +8,14 @@ export const marketConfig = deepFreeze({
     publishIntervalMs: 5_000,
     /** A symbol with no tick for this long is stale. */
     staleAfterMs: 60_000,
-    /** No socket message for this long means the feed is DOWN. */
-    downAfterMs: 30_000,
   },
-  backfill: { maxRequestsPerSecond: 3 },
+  backfill: {
+    maxRequestsPerSecond: 3,
+    /** Wait after a gap's last bucket closes before asking Kite to repair it. */
+    repairDelayMs: 15_000,
+    retries: 2,
+    retryDelayMs: 5_000,
+  },
   indicators: { historySize: 50, seedDays: 2 },
 });
 

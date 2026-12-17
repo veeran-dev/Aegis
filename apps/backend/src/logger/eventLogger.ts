@@ -1,5 +1,6 @@
 import type { AnyEnvelope } from '../bus/envelope';
 import type { BusObserver } from '../bus/bus';
+import type { BusEventType } from '../bus/events';
 import type { Cancel, Clock } from '../clock/clock';
 import type { AppLogger } from './appLogger';
 import type { EventSink, SpillStore } from './eventSink';
@@ -11,12 +12,18 @@ export interface EventLoggerOptions {
   flushBatchSize: number;
   /** Hard bound on events held in memory; beyond it events are dropped. */
   maxQueuedEvents: number;
+  /**
+   * Keep only every Nth event of a high-volume type (e.g. `tick`, which is
+   * already stored in `market_ticks`). Missing or <= 1 keeps every event.
+   */
+  sampleEvery: Partial<Record<BusEventType, number>>;
 }
 
 export const DEFAULT_EVENT_LOGGER_OPTIONS: EventLoggerOptions = {
   flushIntervalMs: 500,
   flushBatchSize: 200,
   maxQueuedEvents: 10_000,
+  sampleEvery: { tick: 100 },
 };
 
 export interface EventLoggerStats {
@@ -24,6 +31,7 @@ export interface EventLoggerStats {
   spilled: number;
   replayed: number;
   dropped: number;
+  sampledOut: number;
   queued: number;
 }
 
@@ -45,7 +53,9 @@ export class EventLogger {
     spilled: 0,
     replayed: 0,
     dropped: 0,
+    sampledOut: 0,
   };
+  private readonly seenByType = new Map<BusEventType, number>();
 
   constructor(
     private readonly clock: Clock,
@@ -91,6 +101,10 @@ export class EventLogger {
   /** Buffers one envelope; normally called through `attach`. Never throws. */
   record(envelope: AnyEnvelope): void {
     if (this.stopped) return;
+    if (this.isSampledOut(envelope.type)) {
+      this.counters.sampledOut += 1;
+      return;
+    }
     if (this.queued >= this.options.maxQueuedEvents) {
       this.counters.dropped += 1;
       if (!this.warnedDropping) {
@@ -108,6 +122,14 @@ export class EventLogger {
     this.cancelTimer ??= this.clock.after(this.options.flushIntervalMs, () =>
       this.flush(),
     );
+  }
+
+  private isSampledOut(type: BusEventType): boolean {
+    const every = this.options.sampleEvery[type];
+    if (!every || every <= 1) return false;
+    const seen = this.seenByType.get(type) ?? 0;
+    this.seenByType.set(type, seen + 1);
+    return seen % every !== 0;
   }
 
   private flush(): void {
