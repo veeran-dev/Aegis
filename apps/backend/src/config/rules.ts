@@ -1,0 +1,68 @@
+import { deepFreeze } from './deepFreeze';
+
+/** Rule set v1 (README-rules.md section 14). Every signal stores `version`. */
+export const rules = deepFreeze({
+  version: 'v1',
+  time: {
+    orbStart: '09:30',
+    orbEnd: '10:30',
+    entryStart: '09:45',
+    lunch: ['12:00', '13:00'],
+    cutoff: '14:45',
+    squareOff: '15:15',
+  },
+  regime: { minNiftyMovePct: 0.25, shockPct15m: 1.5, sidewaysSizeMult: 0.5 },
+  cpr: { narrowPct: 0.25, widePct: 0.75 },
+  orb: {
+    maxGapPct: 2,
+    minOrAtrFrac: 0.125,
+    maxOrAtrFrac: 0.3,
+    maxChaseAtr: 0.5,
+    minVolRatio: 1.5,
+  },
+  breakout: {
+    closeBeyondAtr: 0.1,
+    minVolRatio: 1.8,
+    minBodyPct: 0.5,
+    mode: 'RETEST',
+    retestCandles: 3,
+    stopAtr: 0.5,
+  },
+  pullback: {
+    trendCandles: 6,
+    lookback: 12,
+    zoneAtr: 0.2,
+    maxPbVolRatio: 1.0,
+    maxBelowVwapAtr: 0.3,
+    triggerVolRatio: 1.2,
+    rsiMin: 40,
+    rsiMax: 65,
+  },
+  filters: {
+    rsiMax: 72,
+    rsiMinShort: 28,
+    minRoomR: 1.5,
+    maxVwapDistAtr: 2,
+    newsBlock: 0.3,
+    maxSpreadPct: 0.1,
+    depthMult: 3,
+    cooldownCandles: 2,
+    spikeAtr: 2.5,
+  },
+  stop: { bufferAtr: 0.1, bufferTicks: 2, minRiskAtr: 0.5, maxRiskAtr: 1.5 },
+  targets: { t1R: 1, t1ExitFrac: 0.5, t2R: 2, levelOffsetR: 0.1 },
+  manage: {
+    vwapExitAtr: 0.2,
+    timeStopCandles: 12,
+    timeStopMinR: 0.5,
+    trailCandles: 2,
+    trailEmaAtr: 0.2,
+    newsExitScore: 0.5,
+  },
+  atr: { period: 14 },
+  ema: { fast: 9, slow: 20 },
+  rsi: { period: 14 },
+  volume: { smaPeriod: 20 },
+});
+
+export type RulesConfig = typeof rules;

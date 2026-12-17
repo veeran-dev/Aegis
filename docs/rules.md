@@ -1,0 +1,635 @@
+# Intraday Trading Rule Set (v1)
+
+A complete, ordered rule set for the Intraday AI Trading System: when to trade at all, which setup to look for, exactly where to buy or sell short, where to put the stop loss, where to take profit, and when to exit early. Every rule is written so it can be coded as `if / else`, `switch` and loop logic in TypeScript.
+
+> **Important:** These rules are a reasonable, commonly used starting point, not a proven edge. Every threshold here is a parameter to backtest and paper trade. Change one thing at a time and keep records (see `README-analytics.md`). This is not financial advice.
+
+---
+
+## Table of contents
+
+1. [How the rules are organised](#1-how-the-rules-are-organised)
+2. [Inputs and formulas](#2-inputs-and-formulas)
+3. [Layer 0: Global gates (trade today at all?)](#3-layer-0-global-gates)
+4. [Layer 1: Market regime (Nifty)](#4-layer-1-market-regime-nifty)
+5. [Layer 2: Stock bias (daily + 15m)](#5-layer-2-stock-bias)
+6. [Layer 3: Setups (where exactly to enter)](#6-layer-3-setups)
+7. [Layer 4: Confirmation filters](#7-layer-4-confirmation-filters)
+8. [Layer 5: Stop loss](#8-layer-5-stop-loss)
+9. [Layer 6: Targets](#9-layer-6-targets)
+10. [Layer 7: Trade management and exits](#10-layer-7-trade-management-and-exits)
+11. [Conflict resolution and priorities](#11-conflict-resolution-and-priorities)
+12. [Full decision flow (pseudocode)](#12-full-decision-flow)
+13. [Worked examples](#13-worked-examples)
+14. [Parameters](#14-parameters)
+15. [Testing the rules](#15-testing-the-rules)
+
+---
+
+## 1. How the rules are organised
+
+Rules are checked **top to bottom**. A trade happens only if every layer passes. Any layer can stop the process.
+
+```
+Layer 0  Global gates          → trade today? (time, kill switch, events)
+Layer 1  Market regime (Nifty) → which direction is allowed today?
+Layer 2  Stock bias            → LONG, SHORT or NONE for this stock
+Layer 3  Setup                 → ORB / LEVEL_BREAKOUT / VWAP_PULLBACK
+Layer 4  Confirmation          → volume, RSI, room to next level, news
+Layer 5  Stop loss             → structure stop, bounded by ATR
+Layer 6  Target                → next level or 2R, whichever comes first
+Layer 7  Management            → breakeven, partial, trail, time exits
+```
+
+Then the risk manager (main `README.md`, section 11) decides quantity and gives final approval.
+
+**Principle:** price levels decide *where* to trade, VWAP and EMAs decide *which direction*, volume decides *whether the move is real*, ATR decides *how much room* to give.
+
+All rules run on **closed candles** only (5m for entries, 15m for bias, daily for levels).
+
+---
+
+## 2. Inputs and formulas
+
+### 2.1 Levels (calculated before 09:15)
+
+From the previous trading day's High (H), Low (L), Close (C):
+
+| Level | Formula |
+|---|---|
+| PDH / PDL / PDC | Previous day high / low / close |
+| Pivot (P) | `(H + L + C) / 3` |
+| BC (bottom central) | `(H + L) / 2` |
+| TC (top central) | `2 × P − BC` |
+| CPR | Range between `min(TC, BC)` and `max(TC, BC)` |
+| CPR width % | `abs(TC − BC) / P × 100` |
+| R1 / S1 | `2P − L` / `2P − H` |
+| R2 / S2 | `P + (H − L)` / `P − (H − L)` |
+| Daily swing levels | Pivot highs/lows on daily chart (high higher than 2 days each side), last 60 days |
+
+### 2.2 Opening range (09:15–09:30)
+
+| Value | Definition |
+|---|---|
+| ORH | Highest high of the first three 5m candles (09:15, 09:20, 09:25) |
+| ORL | Lowest low of the same candles |
+| OR size | `ORH − ORL` |
+| Gap % | `(today open − PDC) / PDC × 100` |
+
+### 2.3 Indicators
+
+| Indicator | Timeframe | Formula / note |
+|---|---|---|
+| VWAP | Session | `Σ(price × qty) / Σ(qty)` from 09:15 |
+| EMA 9, EMA 20 | 5m and 15m | `ema = close × k + prev × (1 − k)`, `k = 2/(n+1)` |
+| RSI 14 | 5m | Wilder's smoothing |
+| Volume ratio | 5m | `candle volume / SMA20(volume)` of the **same time of day** if available, else last 20 candles |
+| ATR 14 | 5m and daily | True range = `max(H − L, |H − prevC|, |L − prevC|)`, Wilder's smoothing |
+
+### 2.4 Level list for a stock
+
+```ts
+levels = sortUnique([PDH, PDL, PDC, P, TC, BC, R1, R2, S1, S2, ...dailySwings, ORH, ORL])
+nextResistance(price) = smallest level  > price + 0.1 × ATR5
+nextSupport(price)    = largest  level  < price − 0.1 × ATR5
+```
+
+Levels closer than `0.25 × ATR5` to each other are merged into one zone (use the average).
+
+---
+
+## 3. Layer 0: Global gates
+
+Checked once per candle, for the whole system. If any is true → **no new entries**.
+
+| ID | Rule |
+|---|---|
+| G1 | Kill switch is on (daily loss limit, loss streak, manual) |
+| G2 | Feed state is not `HEALTHY` |
+| G3 | Time < 09:30 (opening range still forming) **except** ORB checks start at 09:30 close |
+| G4 | Time ≥ 14:45 |
+| G5 | 12:00–13:00 lunch window → only `VWAP_PULLBACK` allowed, no breakouts (low volume, false breaks) |
+| G6 | Max trades for the day reached |
+| G7 | Major scheduled event in the next 15 min (RBI policy, budget speech, index-heavy result) |
+| G8 | Nifty moved more than ±1.5% in the last 15 minutes (shock candle) → pause 15 min |
+
+```ts
+function globalGate(now: Time, s: SystemState): { ok: boolean; reason?: string } {
+  if (s.killSwitch)                return { ok: false, reason: "G1 kill switch" };
+  if (s.feed !== "HEALTHY")        return { ok: false, reason: "G2 feed" };
+  if (now < t("09:30"))            return { ok: false, reason: "G3 opening range" };
+  if (now >= t("14:45"))           return { ok: false, reason: "G4 cut-off" };
+  if (s.tradesToday >= cfg.maxTrades) return { ok: false, reason: "G6 max trades" };
+  if (s.eventWithin(15))           return { ok: false, reason: "G7 event" };
+  if (Math.abs(s.nifty15mChangePct) > 1.5) return { ok: false, reason: "G8 shock" };
+  return { ok: true };
+}
+```
+
+---
+
+## 4. Layer 1: Market regime (Nifty)
+
+Most stocks follow the index. Decide once per 15m candle which directions are allowed.
+
+### 4.1 Regime
+
+```ts
+type Regime = "TREND_UP" | "TREND_DOWN" | "SIDEWAYS";
+
+function niftyRegime(n: NiftyState): Regime {
+  const above = n.close > n.vwap && n.ema9_15m > n.ema20_15m;
+  const below = n.close < n.vwap && n.ema9_15m < n.ema20_15m;
+  const moved = Math.abs(n.dayChangePct) >= 0.25;
+
+  if (above && moved) return "TREND_UP";
+  if (below && moved) return "TREND_DOWN";
+  return "SIDEWAYS";
+}
+```
+
+### 4.2 Allowed directions
+
+```ts
+switch (regime) {
+  case "TREND_UP":   allowed = { long: true,  short: false };  break;
+  case "TREND_DOWN": allowed = { long: false, short: true  };  break;
+  case "SIDEWAYS":   allowed = { long: true,  short: true, onlySetups: ["VWAP_PULLBACK"],
+                                 sizeMultiplier: 0.5 };       break;
+}
+```
+
+Exception R1-X: a stock with **HIGH-impact news** (news score ≥ +0.5 or ≤ −0.5) may trade in its news direction even against the regime, at half size.
+
+### 4.3 Day type from CPR width (optional bias)
+
+| CPR width % | Day type | Effect |
+|---|---|---|
+| < 0.25% (narrow) | Likely trending day | Prefer ORB and LEVEL_BREAKOUT |
+| 0.25–0.75% | Normal | All setups |
+| > 0.75% (wide) | Likely range day | Prefer VWAP_PULLBACK, skip ORB |
+
+Apply to Nifty and to each stock; the stock's own CPR wins if they disagree.
+
+---
+
+## 5. Layer 2: Stock bias
+
+Evaluated on each 15m close for each watchlist stock. Result: `LONG`, `SHORT` or `NONE`.
+
+```ts
+function stockBias(s: StockState): "LONG" | "SHORT" | "NONE" {
+  // Daily context
+  const dailyUp   = s.d.close > s.d.ema20 || s.price > s.PDH;
+  const dailyDown = s.d.close < s.d.ema20 || s.price < s.PDL;
+
+  // 15m trend
+  const m15Up   = s.m15.ema9 > s.m15.ema20 && s.m15.close > s.vwap;
+  const m15Down = s.m15.ema9 < s.m15.ema20 && s.m15.close < s.vwap;
+
+  // Position vs CPR
+  const aboveCpr = s.price > Math.max(s.TC, s.BC);
+  const belowCpr = s.price < Math.min(s.TC, s.BC);
+
+  if (dailyUp && m15Up && aboveCpr)     return "LONG";
+  if (dailyDown && m15Down && belowCpr) return "SHORT";
+  return "NONE";
+}
+```
+
+Then intersect with Layer 1:
+
+```ts
+if (bias === "LONG"  && !allowed.long)  bias = "NONE";
+if (bias === "SHORT" && !allowed.short) bias = "NONE";
+```
+
+`NONE` → skip this stock until the next 15m close.
+
+---
+
+## 6. Layer 3: Setups
+
+Three setups, checked on every 5m close for stocks with a bias. Each has an exact **trigger** (when to place the entry order) and **entry price**. LONG rules are shown; SHORT is the exact mirror (swap high/low, above/below, `>`/`<`).
+
+### 6.1 Setup A: Opening Range Breakout (ORB)
+
+**When:** 09:30–10:30 only. Not on wide-CPR days. Not if `|gap %| > 2` (gap already did the move).
+
+| ID | Condition (LONG) |
+|---|---|
+| A1 | Bias = LONG |
+| A2 | OR size between `0.5 × ATRdaily × 0.25` and `1.2 × ATRdaily × 0.25` (not too tight, not too wide) |
+| A3 | A 5m candle **closes above ORH** |
+| A4 | That candle's volume ratio ≥ 1.5 |
+| A5 | Close is above VWAP |
+| A6 | Close is not more than `0.5 × ATR5` above ORH (not chasing) |
+
+**Entry:** buy-stop (SL-M/SL limit) at `breakout candle high + 1 tick`, valid for the next 2 candles. If not triggered → cancel.
+
+**Stop (structure):** `max(ORL, breakout candle low) − buffer` (see section 8).
+
+```ts
+function setupORB(s: StockState, c: Candle): SetupResult | null {
+  if (now < t("09:30") || now > t("10:30")) return null;
+  if (s.dayType === "RANGE" || Math.abs(s.gapPct) > 2) return null;
+  const orOk = s.orSize >= 0.125 * s.atrDaily && s.orSize <= 0.3 * s.atrDaily;
+  if (!orOk) return null;
+
+  if (s.bias === "LONG" &&
+      c.close > s.ORH && c.close > s.vwap &&
+      c.volRatio >= 1.5 &&
+      c.close - s.ORH <= 0.5 * s.atr5) {
+    return { setup: "ORB", side: "BUY",
+             entry: c.high + s.tick, structureStop: Math.max(s.ORL, c.low),
+             validCandles: 2 };
+  }
+  // SHORT mirror ...
+  return null;
+}
+```
+
+### 6.2 Setup B: Level breakout (PDH / R1 / daily swing)
+
+**When:** 09:45–14:30, not in the lunch window.
+
+| ID | Condition (LONG) |
+|---|---|
+| B1 | Bias = LONG |
+| B2 | Key level L = nearest of {PDH, R1, daily swing high} above price at the start of the candle |
+| B3 | Price has tested L at least once today without closing above (level is "known") |
+| B4 | A 5m candle **closes above L + 0.1 × ATR5** |
+| B5 | Volume ratio ≥ 1.8 |
+| B6 | Candle body ≥ 50% of its range (strong close, not a wick) |
+| B7 | Close above VWAP and EMA9 > EMA20 on 5m |
+
+**Entry, two options (choose one in config):**
+- `BREAK`: buy-stop at breakout candle high + 1 tick.
+- `RETEST` (default, fewer false breaks): limit buy at `L + 0.1 × ATR5` if price comes back within the next 3 candles and the retest candle closes above L. If price runs away without retest → skip.
+
+**Stop:** `L − 0.5 × ATR5` (back below the level = breakout failed).
+
+### 6.3 Setup C: VWAP / EMA pullback (trend continuation)
+
+**When:** 09:45–14:30, allowed in lunch window and SIDEWAYS regime.
+
+| ID | Condition (LONG) |
+|---|---|
+| C1 | Bias = LONG, and 5m EMA9 > EMA20 for at least the last 6 candles (established trend) |
+| C2 | Price made a new intraday high in the last 12 candles (trend is alive) |
+| C3 | Pullback: a candle's low touches the zone `[EMA20, max(VWAP, EMA9)]` (within `0.2 × ATR5`) |
+| C4 | During the pullback, the pullback candles' average volume ratio < 1.0 (selling is weak) |
+| C5 | No pullback candle closed below VWAP − `0.3 × ATR5` |
+| C6 | **Trigger candle:** a green 5m candle closes above the previous candle's high, with volume ratio ≥ 1.2 |
+| C7 | RSI14 between 40 and 65 at trigger (cooled down, not broken) |
+
+**Entry:** buy-stop at trigger candle high + 1 tick, valid 1 candle.
+
+**Stop:** `pullback low − buffer`.
+
+```ts
+function setupPullback(s: StockState, w: Candle[] /* last 12, oldest first */): SetupResult | null {
+  const c = w[w.length - 1], prev = w[w.length - 2];
+  if (s.bias !== "LONG") return null;                 // SHORT mirror omitted
+  if (!w.slice(-6).every(x => x.ema9 > x.ema20)) return null;            // C1
+  if (Math.max(...w.map(x => x.high)) < s.dayHighBefore(w[0])) return null; // C2
+
+  // find pullback segment: candles after the last swing high
+  const pb = candlesSinceSwingHigh(w);
+  if (pb.length < 2) return null;
+  const pbLow = Math.min(...pb.map(x => x.low));
+  const zoneHi = Math.max(s.vwap, c.ema9) + 0.2 * s.atr5;
+  const zoneLo = c.ema20 - 0.2 * s.atr5;
+  if (pbLow > zoneHi || pbLow < zoneLo) return null;                     // C3
+  if (avg(pb.map(x => x.volRatio)) >= 1.0) return null;                  // C4
+  if (pb.some(x => x.close < s.vwap - 0.3 * s.atr5)) return null;        // C5
+
+  const trigger = c.close > c.open && c.close > prev.high && c.volRatio >= 1.2; // C6
+  if (!trigger || c.rsi14 < 40 || c.rsi14 > 65) return null;             // C7
+
+  return { setup: "VWAP_PULLBACK", side: "BUY",
+           entry: c.high + s.tick, structureStop: pbLow, validCandles: 1 };
+}
+```
+
+### 6.4 Setups not used in v1
+
+Counter-trend reversals, VWAP fades, gap fills and range scalps. They need different risk handling; add them only after v1 has data.
+
+---
+
+## 7. Layer 4: Confirmation filters
+
+Applied to any setup result. All must pass.
+
+| ID | Rule (LONG; mirror for SHORT) | Reason |
+|---|---|---|
+| F1 | RSI14 (5m) < 72 at entry | Avoid buying an exhausted move |
+| F2 | Room to target: `nextResistance(entry) − entry ≥ 1.5 × risk` | No point buying right under a wall |
+| F3 | Distance from VWAP ≤ `2 × ATR5` | Too stretched from fair value |
+| F4 | News gate: effective news score > −0.3 | Don't buy into bad news |
+| F5 | Spread ≤ 0.1% and depth on ask side ≥ 3 × order qty | Fillable |
+| F6 | No other open position in the same sector | Avoid doubling one bet |
+| F7 | Not within 2 candles after a stop-out on this stock | Cooldown |
+| F8 | Previous candle is not a giant candle (range > 2.5 × ATR5) | Chasing a spike |
+
+```ts
+const filters: Filter[] = [rsiOk, roomOk, vwapStretchOk, newsOk, liquidityOk, sectorOk, cooldownOk, noSpikeOk];
+const failed = filters.map(f => f(setup, s)).filter(r => !r.passed);
+if (failed.length) { log("FILTER_REJECT", failed); return null; }
+```
+
+---
+
+## 8. Layer 5: Stop loss
+
+The stop is placed where the trade idea is **proven wrong**, then bounded by ATR so it is neither inside normal noise nor too far.
+
+### 8.1 Calculation
+
+```ts
+function stopLoss(side: Side, entry: number, structureStop: number, atr5: number, tick: number) {
+  const buffer = Math.max(0.1 * atr5, 2 * tick);
+  let stop = side === "BUY" ? structureStop - buffer : structureStop + buffer;
+  let risk = Math.abs(entry - stop);
+
+  const minRisk = 0.5 * atr5;   // tighter than this = noise will hit it
+  const maxRisk = 1.5 * atr5;   // wider than this = setup too loose
+
+  if (risk < minRisk) {         // widen to minimum
+    stop = side === "BUY" ? entry - minRisk : entry + minRisk;
+    risk = minRisk;
+  }
+  if (risk > maxRisk) return null;   // do NOT shrink a wide stop; skip the trade
+
+  return { stop: roundToTick(stop, tick), risk };
+}
+```
+
+### 8.2 Rules
+
+| ID | Rule |
+|---|---|
+| S1 | Every entry has a stop before the order is sent |
+| S2 | Stop = structure (setup low/high or broken level) − buffer |
+| S3 | If risk < 0.5 × ATR5 → widen stop to 0.5 × ATR5 |
+| S4 | If risk > 1.5 × ATR5 → **skip the trade** (never squeeze the stop to fit) |
+| S5 | Risk also must be between 0.3% and 1.5% of price (risk-manager limits) |
+| S6 | Stop is placed at the broker (SL-M) immediately after entry fill |
+| S7 | Stop is only ever moved **in the trade's favour**, never away |
+
+Quantity is not decided here; the risk manager sizes the position so that `risk × qty ≤ 1% of capital`.
+
+---
+
+## 9. Layer 6: Targets
+
+```ts
+function targets(side: Side, entry: number, risk: number, levels: number[]) {
+  const dir = side === "BUY" ? 1 : -1;
+  const t1 = entry + dir * 1.0 * risk;                         // partial exit
+  const rTarget = entry + dir * 2.0 * risk;
+  const lvl = side === "BUY" ? nextResistance(entry, levels) : nextSupport(entry, levels);
+
+  // Final target = whichever comes first: the next level (slightly before it) or 2R
+  const beforeLevel = lvl !== undefined ? lvl - dir * 0.1 * risk : undefined;
+  let t2 = rTarget;
+  if (beforeLevel !== undefined && dir * (beforeLevel - entry) < dir * (rTarget - entry)) t2 = beforeLevel;
+
+  return { t1, t2: roundToTick(t2) };
+}
+```
+
+| ID | Rule |
+|---|---|
+| T1 | First target T1 = entry + 1R: exit **50%** of quantity |
+| T2 | Final target T2 = min(2R, just before next resistance) for longs |
+| T3 | If T2 < 1.5R (level too close) → trade should already have failed filter F2 |
+| T4 | On strong trend days (narrow CPR, regime in trade direction), T2 may be replaced by trailing (section 10) instead of a fixed exit |
+
+---
+
+## 10. Layer 7: Trade management and exits
+
+Runs on every tick for open positions (price checks) and every 5m close (candle checks). Exits are checked in this **priority order**; the first one that fires wins.
+
+```ts
+function manage(p: Position, tick: NormalizedTick, closed?: Candle): Action {
+  // 1. Hard exits (always first)
+  if (p.hitStop(tick.price))                 return exitAll("STOP");      // broker SL usually fills first
+  if (now() >= t("15:15"))                   return exitAll("SQUARE_OFF");
+  if (system.killSwitch)                     return exitAll("KILL_SWITCH");
+
+  // 2. Targets
+  if (!p.t1Done && p.reached(p.t1, tick))    return exitPartial(0.5, "T1");   // then move stop to breakeven
+  if (p.t2 && p.reached(p.t2, tick))         return exitAll("TARGET");
+
+  // 3. Candle-based exits (only on 5m close)
+  if (closed) {
+    if (p.side === "BUY"  && closed.close < s.vwap - 0.2 * s.atr5) return exitAll("VWAP_LOST");
+    if (p.side === "SELL" && closed.close > s.vwap + 0.2 * s.atr5) return exitAll("VWAP_LOST");
+    if (p.candlesOpen >= 12 && p.currentR < 0.5)                   return exitAll("TIME_STOP");
+    if (newsAgainst(p, -0.5))                                       return exitAll("NEWS");
+    if (p.t1Done) return trail(p, closed);                          // move stop up
+  }
+  return HOLD;
+}
+```
+
+### 10.1 Rules
+
+| ID | Rule |
+|---|---|
+| M1 | **Stop hit** → exit all (broker SL-M handles this) |
+| M2 | **15:15** → square off everything |
+| M3 | **T1 (1R) reached** → sell 50%, move stop on the rest to entry (breakeven) + costs |
+| M4 | **T2 reached** → exit rest |
+| M5 | **VWAP lost**: 5m close beyond VWAP by more than 0.2 × ATR5 against the trade → exit all (thesis broken) |
+| M6 | **Time stop**: after 12 candles (1 hour) if trade is below +0.5R → exit (no momentum) |
+| M7 | **Adverse news**: HIGH-impact news against the position → exit all |
+| M8 | **Trailing** (after T1): stop = max(current stop, low of last 2 closed 5m candles − buffer, EMA9 − 0.2 × ATR5) for longs |
+| M9 | **Stall at level**: price reaches within 0.1 × ATR5 of a major level and the next candle closes back → tighten stop to that candle's low |
+| M10 | Never add to a losing position; never widen a stop |
+
+### 10.2 Management as a state machine
+
+```
+ENTRY_PENDING ──fill──► OPEN_FULL ──T1──► OPEN_HALF_BE ──T2/trail/exit──► CLOSED
+      │                     │                   │
+      └─expire─► CANCELLED  └─stop/VWAP/time─►  └─trail stop/VWAP─► CLOSED
+```
+
+```ts
+switch (p.state) {
+  case "ENTRY_PENDING": if (filled) p.state = "OPEN_FULL";
+                        else if (expired) p.state = "CANCELLED"; break;
+  case "OPEN_FULL":     /* M1, M2, M5, M6, M7; on T1 → OPEN_HALF_BE */ break;
+  case "OPEN_HALF_BE":  /* M1 (at breakeven), M2, M4, M5, M7, M8, M9 */ break;
+  case "CLOSED":
+  case "CANCELLED":     cooldown(p.symbol); break;
+}
+```
+
+---
+
+## 11. Conflict resolution and priorities
+
+| Situation | Rule |
+|---|---|
+| Two setups fire on the same candle for the same stock | Priority: `LEVEL_BREAKOUT` > `ORB` > `VWAP_PULLBACK`; take one only |
+| Signals on several stocks on the same candle | Rank by `score = volRatio × roomToTargetR × (1 + |newsScore|)`; take the best that the risk manager approves |
+| Daily bias and 15m bias disagree | `NONE` (no trade) |
+| Stock bias opposite to Nifty regime | `NONE`, unless the HIGH-impact news exception applies (R1-X) |
+| Indicator says go, but price is right under a level | Level wins: skip (filter F2) |
+| Exit rules conflict (e.g. trail vs VWAP exit) | First in priority order of section 10 wins; exits are always taken, never delayed |
+| Any doubt / missing data | No trade |
+
+---
+
+## 12. Full decision flow
+
+```ts
+// Runs on every 5m candle close
+for (const stock of watchlist) {
+  const g = globalGate(now, system);
+  if (!g.ok) { log(stock, g.reason); continue; }
+
+  if (positions.has(stock.symbol)) continue;            // one position per stock
+  if (stock.state !== "IDLE") continue;                 // cooldown etc.
+
+  const regime = niftyRegime(nifty);                    // updated on 15m close
+  const allowed = allowedDirections(regime, stock.news);
+  let bias = stockBias(stock);
+  bias = intersect(bias, allowed);
+  if (bias === "NONE") continue;
+
+  const candidates = [setupLevelBreakout, setupORB, setupPullback]
+    .filter(fn => setupAllowed(fn, regime, stock.dayType, now))
+    .map(fn => fn(stock, lastCandles(stock, 12)))
+    .filter(Boolean) as SetupResult[];
+  if (!candidates.length) continue;
+
+  const setup = candidates[0];                          // already in priority order
+
+  const sl = stopLoss(setup.side, setup.entry, setup.structureStop, stock.atr5, stock.tick);
+  if (!sl) { log(stock, "S4 stop too wide"); continue; }
+
+  const tg = targets(setup.side, setup.entry, sl.risk, stock.levels);
+
+  const f = runFilters(setup, sl, tg, stock);
+  if (!f.ok) { log(stock, f.failed); continue; }
+
+  const signal = buildSignal(stock, setup, sl, tg, allowed.sizeMultiplier ?? 1);
+  bus.emit("signal.created", signal);                   // → risk manager → execution
+}
+```
+
+```
+                     ┌───────────────┐
+ 5m candle close ──► │ Global gates  │── fail ──► skip
+                     └──────┬────────┘
+                            ▼
+                     ┌───────────────┐
+                     │ Nifty regime  │──► allowed directions
+                     └──────┬────────┘
+                            ▼
+                     ┌───────────────┐
+                     │ Stock bias    │── NONE ──► skip
+                     └──────┬────────┘
+                            ▼
+                     ┌───────────────┐
+                     │ Setups A/B/C  │── none ──► skip
+                     └──────┬────────┘
+                            ▼
+                     ┌───────────────┐
+                     │ Stop (ATR)    │── too wide ──► skip
+                     └──────┬────────┘
+                            ▼
+                     ┌───────────────┐
+                     │ Targets       │
+                     └──────┬────────┘
+                            ▼
+                     ┌───────────────┐
+                     │ Filters F1–F8 │── fail ──► skip
+                     └──────┬────────┘
+                            ▼
+                     Signal → Risk manager → Order
+```
+
+---
+
+## 13. Worked examples
+
+Numbers are illustrative.
+
+### Example 1: VWAP pullback long
+
+- Nifty: above VWAP, 15m EMA9 > EMA20, +0.4% → `TREND_UP`, longs allowed.
+- Stock: daily close > daily EMA20, 15m trend up, price above CPR → bias `LONG`.
+- 5m ATR = ₹3.00. VWAP ₹498.20, EMA9 ₹499.10, EMA20 ₹497.90.
+- Pullback low ₹498.00 (inside the zone), pullback volume ratio 0.7.
+- Trigger candle: green, closes ₹500.40 above previous high, volume ratio 1.4, RSI 56. High ₹500.60.
+
+| Step | Value |
+|---|---|
+| Entry (buy-stop) | 500.60 + 0.05 = **₹500.65** |
+| Buffer | max(0.1 × 3, 0.10) = ₹0.30 |
+| Structure stop | 498.00 − 0.30 = **₹497.70** |
+| Risk | ₹2.95 (between 0.5 × ATR = 1.50 and 1.5 × ATR = 4.50 ✓) |
+| T1 (1R) | ₹503.60: sell 50%, stop → ₹500.65 |
+| 2R | ₹506.55 |
+| Next resistance (PDH) | ₹505.80 → T2 = 505.80 − 0.30 = **₹505.50** (1.64R) |
+| Room check F2 | 505.80 − 500.65 = 5.15 ≥ 1.5 × 2.95 = 4.43 ✓ |
+
+### Example 2: ORB skipped
+
+- OR: ORH ₹1,210, ORL ₹1,182 → OR size ₹28. Daily ATR ₹40 → allowed OR size ₹5–12.
+- OR size 28 > 12 → **A2 fails**, no ORB (the range is too wide; a stop at ORL would be too far).
+
+### Example 3: Stop too wide
+
+- Level breakout at ₹820, level L = ₹818, 5m ATR = ₹1.60 → structure stop = 818 − 0.80 = 817.20, risk = ₹2.80.
+- Max risk = 1.5 × 1.60 = ₹2.40 → **S4: skip**. (Do not tighten the stop to make it fit.)
+
+---
+
+## 14. Parameters
+
+```ts
+// src/config/rules.ts
+export const rules = {
+  version: "v1",
+  time: { orbStart: "09:30", orbEnd: "10:30", entryStart: "09:45", lunch: ["12:00", "13:00"],
+          cutoff: "14:45", squareOff: "15:15" },
+  regime: { minNiftyMovePct: 0.25, shockPct15m: 1.5, sidewaysSizeMult: 0.5 },
+  cpr: { narrowPct: 0.25, widePct: 0.75 },
+  orb: { maxGapPct: 2, minOrAtrFrac: 0.125, maxOrAtrFrac: 0.3, maxChaseAtr: 0.5, minVolRatio: 1.5 },
+  breakout: { closeBeyondAtr: 0.1, minVolRatio: 1.8, minBodyPct: 0.5, mode: "RETEST", retestCandles: 3,
+              stopAtr: 0.5 },
+  pullback: { trendCandles: 6, lookback: 12, zoneAtr: 0.2, maxPbVolRatio: 1.0, maxBelowVwapAtr: 0.3,
+              triggerVolRatio: 1.2, rsiMin: 40, rsiMax: 65 },
+  filters: { rsiMax: 72, rsiMinShort: 28, minRoomR: 1.5, maxVwapDistAtr: 2, newsBlock: 0.3,
+             maxSpreadPct: 0.1, depthMult: 3, cooldownCandles: 2, spikeAtr: 2.5 },
+  stop: { bufferAtr: 0.1, bufferTicks: 2, minRiskAtr: 0.5, maxRiskAtr: 1.5 },
+  targets: { t1R: 1, t1ExitFrac: 0.5, t2R: 2, levelOffsetR: 0.1 },
+  manage: { vwapExitAtr: 0.2, timeStopCandles: 12, timeStopMinR: 0.5, trailCandles: 2, trailEmaAtr: 0.2,
+            newsExitScore: 0.5 },
+  atr: { period: 14 },
+  ema: { fast: 9, slow: 20 },
+  rsi: { period: 14 },
+  volume: { smaPeriod: 20 },
+};
+```
+
+Every signal stores `rules.version` so results of different versions can be compared in the dashboard.
+
+---
+
+## 15. Testing the rules
+
+1. **Unit tests** for every rule ID (A1–A6, B1–B7, C1–C7, F1–F8, S1–S7, M1–M10) with hand-made candles: one case that passes, one that fails, one edge case.
+2. **Replay** recorded tick days and check that signals match what you would mark by hand on the chart.
+3. **Backtest** each setup separately first (A only, B only, C only), then combined. Look at expectancy in R after costs per setup, per time bucket and per regime.
+4. **Ablation**: switch one filter off at a time and compare. Keep only filters that improve expectancy out-of-sample.
+5. **Paper trade** several weeks with the exact live code.
+6. Tune on one period, verify on a different period. If a change only helps on the period it was tuned on, drop it.

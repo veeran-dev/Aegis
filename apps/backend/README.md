@@ -52,8 +52,19 @@ docker compose -f infra/docker/compose.yaml exec -T database \
   < apps/backend/migrations/002_fundamental_reports.sql
 docker compose -f infra/docker/compose.yaml exec -T database \
   psql -v ON_ERROR_STOP=1 -U trading -d trading \
-  < apps/backend/migrations/003_market_tick_data.sql
 ```
+
+Alternatively, apply every pending migration (the files are idempotent and
+tracked in `schema_migrations`) using `DATABASE_URL` from `.env`:
+
+```bash
+npm run migrate
+```
+
+Trading-pipeline settings (all optional except `DATABASE_URL`):
+`TRADING_MODE` (`paper` by default; `live` also requires `CONFIRM_LIVE=yes`),
+`LOG_LEVEL` and `EVENT_SPILL_DIR` (local fallback file for events while the
+database is unreachable). Design and milestones: [docs/modules.md](../../docs/modules.md).
 
 ### Fundamental analysis
 
