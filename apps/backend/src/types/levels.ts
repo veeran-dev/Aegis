@@ -18,6 +18,8 @@ export interface LevelsSnapshot {
   s2: number;
   dailySwings: number[];
   atrDaily: number;
+  /** Previous day's 5m ATR14; the estimate used to merge levels into zones. */
+  atr5: number;
   dailyEma20: number;
   dailyTrend: DailyTrend;
   dayType: DayType;

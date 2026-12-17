@@ -1,0 +1,157 @@
+import { SimClock } from '../clock/simClock';
+import { RecordingLogger } from '../../test/mocks/memoryEventStore';
+import type { HistoryBarSource, HistoryInterval, MinuteBar } from './backfill';
+import { MemoryCandleRepository } from './candleRepository';
+import { HistoryLoader } from './historyLoader';
+import { RateLimiter } from './rateLimiter';
+
+const ist = (time: string, date = '2026-12-17') =>
+  new Date(`${date}T${time}.000+05:30`);
+
+function bar(start: Date, price: number): MinuteBar {
+  return {
+    start,
+    open: price,
+    high: price + 1,
+    low: price - 1,
+    close: price + 0.5,
+    volume: 100,
+  };
+}
+
+/** Deterministic exchange history: one bar per interval slot on trading days. */
+function fakeSource(
+  tradingDays: string[],
+  options: { failFor?: string; emptyDaily?: string } = {},
+): HistoryBarSource & { calls: Array<[string, HistoryInterval]> } {
+  const calls: Array<[string, HistoryInterval]> = [];
+  return {
+    calls,
+    async bars(symbol, interval, from, to) {
+      calls.push([symbol, interval]);
+      if (symbol === options.failFor) throw new Error('kite down');
+      if (interval === 'day' && symbol === options.emptyDaily) return [];
+      const out: MinuteBar[] = [];
+      for (const day of tradingDays) {
+        if (interval === 'day') {
+          out.push(bar(ist('00:00:00', day), 100));
+          continue;
+        }
+        const step = interval === '5minute' ? 5 : 15;
+        for (let m = 0; m < 375; m += step) {
+          out.push(
+            bar(new Date(ist('09:15:00', day).getTime() + m * 60_000), 100),
+          );
+        }
+      }
+      return out.filter((b) => b.start >= from && b.start < to);
+    },
+  };
+}
+
+function setup(source: HistoryBarSource) {
+  const clock = new SimClock(ist('08:00:00'));
+  const repository = new MemoryCandleRepository();
+  const alerts: string[] = [];
+  const loader = new HistoryLoader({
+    clock,
+    source,
+    candles: repository,
+    daily: repository,
+    logger: new RecordingLogger(),
+    alert: (_level, message) => alerts.push(message),
+    sleep: async () => undefined,
+  });
+  return { loader, repository, alerts };
+}
+
+const DAYS = [
+  '2026-12-09',
+  '2026-12-10',
+  '2026-12-11',
+  '2026-12-14',
+  '2026-12-15',
+  '2026-12-16',
+];
+
+describe('HistoryLoader', () => {
+  it('stores daily candles and only the previous two trading days of 5m and 15m', async () => {
+    const { loader, repository } = setup(fakeSource([...DAYS, '2026-12-17']));
+
+    const results = await loader.ensure(['NSE:TCS']);
+
+    expect(results).toEqual([{ symbol: 'NSE:TCS', ok: true }]);
+    const daily = await repository.readDaily('NSE:TCS', '2026-12-17', 60);
+    expect(daily.map((d) => d.tradeDate)).toEqual(DAYS); // today excluded
+    const five = repository.all('5m');
+    expect(
+      new Set(five.map((c) => c.start.toISOString().slice(0, 10))),
+    ).toEqual(new Set(['2026-12-15', '2026-12-16']));
+    expect(five).toHaveLength(150);
+    expect(repository.all('15m')).toHaveLength(50);
+    expect(five.every((c) => c.source === 'backfill' && !c.dirty)).toBe(true);
+    expect(five[0].end.getTime() - five[0].start.getTime()).toBe(5 * 60_000);
+  });
+
+  it('is idempotent', async () => {
+    const { loader, repository } = setup(fakeSource(DAYS));
+
+    await loader.ensure(['NSE:TCS']);
+    await loader.ensure(['NSE:TCS']);
+
+    expect(repository.all('5m')).toHaveLength(150);
+  });
+
+  it('alerts for a failing symbol and still loads the others', async () => {
+    const { loader, repository, alerts } = setup(
+      fakeSource(DAYS, { failFor: 'NSE:BAD' }),
+    );
+
+    const results = await loader.ensure(['NSE:BAD', 'NSE:TCS']);
+
+    expect(results).toEqual([
+      { symbol: 'NSE:BAD', ok: false },
+      { symbol: 'NSE:TCS', ok: true },
+    ]);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain('NSE:BAD');
+    expect(repository.all('5m').every((c) => c.symbol === 'NSE:TCS')).toBe(
+      true,
+    );
+  });
+
+  it('treats an empty daily response as a failure instead of storing nothing silently', async () => {
+    const { loader, alerts } = setup(
+      fakeSource(DAYS, { emptyDaily: 'NSE:TCS' }),
+    );
+
+    const results = await loader.ensure(['NSE:TCS']);
+
+    expect(results[0].ok).toBe(false);
+    expect(alerts[0]).toContain('no daily candles');
+  });
+});
+
+describe('RateLimiter', () => {
+  it('spaces calls to at most N per second using the clock', async () => {
+    const clock = new SimClock(ist('08:00:00'));
+    const starts: number[] = [];
+    const limiter = new RateLimiter(clock, 3, async (ms) => {
+      clock.advanceBy(ms);
+    });
+
+    for (let i = 0; i < 4; i += 1) {
+      await limiter.acquire();
+      starts.push(clock.now().getTime());
+    }
+
+    const gaps = starts.slice(1).map((t, i) => t - starts[i]);
+    expect(gaps.every((gap) => gap >= 1000 / 3 - 1)).toBe(true);
+  });
+
+  it('rejects a non-positive rate', () => {
+    expect(() => new RateLimiter(new SimClock(ist('08:00:00')), 0)).toThrow(
+      RangeError,
+    );
+  });
+});

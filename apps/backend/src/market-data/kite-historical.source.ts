@@ -1,14 +1,19 @@
 import { Injectable } from '@nestjs/common';
 import { formatIst } from '../clock/ist';
-import type { HistoricalSource, MinuteBar } from './backfill';
+import type {
+  HistoricalSource,
+  HistoryBarSource,
+  HistoryInterval,
+  MinuteBar,
+} from './backfill';
 import { KiteAuthService } from './kite-auth/kite-auth.service';
 import { MarketDataService } from './market-data.service';
 
-const KITE_INTERVAL = 'minute';
-
-/** 1-minute history from the Kite historical API, used to repair candle gaps. */
+/** Historical bars from the Kite historical API (candle repair and history load). */
 @Injectable()
-export class KiteHistoricalSource implements HistoricalSource {
+export class KiteHistoricalSource
+  implements HistoricalSource, HistoryBarSource
+{
   private readonly tokens = new Map<string, number>();
 
   constructor(
@@ -16,12 +21,21 @@ export class KiteHistoricalSource implements HistoricalSource {
     private readonly marketData: MarketDataService,
   ) {}
 
-  async minuteBars(symbol: string, from: Date, to: Date): Promise<MinuteBar[]> {
+  minuteBars(symbol: string, from: Date, to: Date): Promise<MinuteBar[]> {
+    return this.bars(symbol, 'minute', from, to);
+  }
+
+  async bars(
+    symbol: string,
+    interval: HistoryInterval,
+    from: Date,
+    to: Date,
+  ): Promise<MinuteBar[]> {
     const token = await this.tokenFor(symbol);
     const client = this.auth.marketDataClient();
     const rows: unknown = await client.getHistoricalData(
       token,
-      KITE_INTERVAL,
+      interval,
       kiteTime(from),
       // Kite's `to` is inclusive; step back so the next bucket is not fetched.
       kiteTime(new Date(to.getTime() - 1_000)),

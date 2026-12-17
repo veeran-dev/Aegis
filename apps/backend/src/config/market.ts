@@ -17,6 +17,18 @@ export const marketConfig = deepFreeze({
     retryDelayMs: 5_000,
   },
   indicators: { historySize: 50, seedDays: 2 },
+  levels: {
+    /** Daily candles loaded per symbol. */
+    dailyHistoryCandles: 60,
+    /** Below this many daily candles a symbol is excluded for the day. */
+    minDailyCandles: 25,
+    /** A swing high/low beats this many days on each side. */
+    swingSpan: 2,
+    /** Levels closer than this fraction of ATR5 merge into one zone. */
+    zoneMergeAtrFraction: 0.25,
+    /** The opening range is the first N five-minute candles (09:15-09:30). */
+    openingRangeCandles: 3,
+  },
 });
 
 export type MarketConfig = typeof marketConfig;

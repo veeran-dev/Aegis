@@ -25,3 +25,14 @@ export interface CandleRepaired {
   from: Date;
   to: Date;
 }
+
+/** One exchange trading day. `tradeDate` is the IST calendar date. */
+export interface DailyCandle {
+  symbol: string;
+  tradeDate: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}

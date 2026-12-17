@@ -8,6 +8,7 @@ import { aggregateComplete15m } from './aggregate15m';
 import type { GapWindow } from './candleBuilder';
 import type { CandleRepository } from './candleRepository';
 import { bucketStartFor, sessionFor } from './sessionBuckets';
+import { RateLimiter } from './rateLimiter';
 
 const MINUTE_MS = 60_000;
 
@@ -25,6 +26,19 @@ export interface MinuteBar {
 export interface HistoricalSource {
   /** Minute bars with `from <= start < to`. */
   minuteBars(symbol: string, from: Date, to: Date): Promise<MinuteBar[]>;
+}
+
+export type HistoryInterval = 'minute' | '5minute' | '15minute' | 'day';
+
+/** Bars of any interval; `MinuteBar` is the shared bar shape. */
+export interface HistoryBarSource {
+  /** Bars with `from <= start < to`, oldest first. */
+  bars(
+    symbol: string,
+    interval: HistoryInterval,
+    from: Date,
+    to: Date,
+  ): Promise<MinuteBar[]>;
 }
 
 export interface RepairRange {
@@ -128,7 +142,7 @@ export class CandleBackfiller {
   private chain: Promise<void> = Promise.resolve();
   private readonly timers = new Set<Cancel>();
   private readonly sleep: (ms: number) => Promise<void>;
-  private lastCall = Number.NEGATIVE_INFINITY;
+  private readonly limiter: RateLimiter;
 
   constructor(private readonly deps: BackfillDeps) {
     this.config = deps.config ?? marketConfig;
@@ -138,6 +152,11 @@ export class CandleBackfiller {
         new Promise<void>((resolve) => {
           deps.clock.after(ms, resolve);
         }));
+    this.limiter = new RateLimiter(
+      deps.clock,
+      this.config.backfill.maxRequestsPerSecond,
+      this.sleep,
+    );
   }
 
   /** Schedules a repair of every symbol for `gap`. */
@@ -205,7 +224,7 @@ export class CandleBackfiller {
   }
 
   private async repairOnce(symbol: string, range: RepairRange): Promise<void> {
-    await this.throttle();
+    await this.limiter.acquire();
     const now = this.deps.clock.now();
     const bars = await this.deps.source.minuteBars(
       symbol,
@@ -230,12 +249,5 @@ export class CandleBackfiller {
     await this.deps.repository.upsert([...candles5, ...candles15]);
     await this.deps.repository.clearDirty(symbol, range.from, coveredTo);
     this.deps.emitRepaired({ symbol, from: range.from, to: coveredTo });
-  }
-
-  private async throttle(): Promise<void> {
-    const minInterval = 1000 / this.config.backfill.maxRequestsPerSecond;
-    const wait = this.lastCall + minInterval - this.deps.clock.now().getTime();
-    if (wait > 0) await this.sleep(wait);
-    this.lastCall = this.deps.clock.now().getTime();
   }
 }
