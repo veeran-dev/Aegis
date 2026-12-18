@@ -2,7 +2,19 @@ import { deepFreeze } from './deepFreeze';
 
 export const newsConfig = deepFreeze({
   pollIntervalMs: 150_000,
-  llm: { temperature: 0, timeoutMs: 20_000, retries: 1 },
+  llm: {
+    /** Overridable with ANTHROPIC_MODEL. */
+    model: 'claude-haiku-4-5',
+    temperature: 0,
+    timeoutMs: 20_000,
+    retries: 1,
+    maxTokens: 500,
+  },
+  /** Polling happens only between these IST times. */
+  window: { start: '08:30', end: '15:30' },
+  /** Announcement text sent to the LLM is cut to this many characters. */
+  maxTextChars: 4_000,
+  impactWeight: { LOW: 0.3, MEDIUM: 0.6, HIGH: 1.0 },
   /** Effective score decays with this half-life. */
   halfLifeMinutes: 90,
   /** Routine filings skipped without an LLM call (case-insensitive substrings). */

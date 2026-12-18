@@ -142,3 +142,12 @@ Open items (go to M8):
 - Restart mid-day loses paper positions (no Pg `OpenPositionReader` yet).
 
 Not done in M8 (needs M7 schema work): domain table writers (signals, risk_decisions, orders, positions, rule_evaluations); every event is already persisted in `event_log`. The multi-week paper run is operational, not code.
+
+## M6 News
+
+- `src/news/`: `NseAnnouncementSource` (NSE API with session cookie), `SymbolMapper` (watched stocks only), `isRoutine` keyword filter, `buildUserPrompt` (text in `"""` delimiters, delimiter inside text neutralised), `NewsScorer` (zod validation, one retry, neutral confidence-0 fallback, never throws), `NewsService` (poll 08:30-15:30 IST, dedupe by hash, restores today's ids on restart), `NewsBook` (effective score: sentiment x impact weight x confidence x 90-min half-life decay, clamped).
+- The LLM sits behind `LlmClient`; `AnthropicClient` uses the Messages API via `fetch` (model `claude-haiku-4-5`, override `ANTHROPIC_MODEL`). It needs a billed API key (`ANTHROPIC_API_KEY`); a Claude Pro subscription does not include API access. Without the key, news stays neutral.
+- News only informs: risk and execution already react to `news.scored`; static tests keep news from importing risk/execution.
+- Migration 005 adds `news_scores.raw_response` (audit).
+- `npm run news:eval` scores `src/news/evalSet.ts` with the real model. The 24 cases are hand-written starters; replace them with ~50 real filings you have labelled before trusting the accuracy number.
+- Not done: company context (market cap, revenue) is not passed to the prompt yet; BSE feed not implemented (NSE only); NSE may block server requests, which only means no news (logged, neutral).

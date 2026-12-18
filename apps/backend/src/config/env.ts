@@ -9,6 +9,8 @@ const envSchema = z
     CONFIRM_LIVE: z.string().optional(),
     LOG_LEVEL: z.enum(LOG_LEVELS).default('info'),
     DATABASE_URL: z.string().url(),
+    ANTHROPIC_API_KEY: z.string().min(1).optional(),
+    ANTHROPIC_MODEL: z.string().min(1).optional(),
     TRADING_ENABLED: z.enum(['true', 'false']).default('false'),
     MARKET_DATA_WATCHLIST: z.string().default('NSE:TCS'),
     EVENT_SPILL_DIR: z.string().min(1).default('data/event-spill'),
@@ -30,6 +32,9 @@ export interface TradingEnv {
   readonly eventSpillDir: string;
   /** The trading pipeline only runs when explicitly enabled. */
   readonly tradingEnabled: boolean;
+  /** News scoring runs only when a key is set; otherwise news stays neutral. */
+  readonly anthropicApiKey?: string;
+  readonly anthropicModel?: string;
   readonly watchlist: readonly string[];
 }
 
@@ -57,6 +62,10 @@ export function loadTradingEnv(
     databaseUrl: env.DATABASE_URL,
     eventSpillDir: env.EVENT_SPILL_DIR,
     tradingEnabled: env.TRADING_ENABLED === 'true',
+    ...(env.ANTHROPIC_API_KEY
+      ? { anthropicApiKey: env.ANTHROPIC_API_KEY }
+      : {}),
+    ...(env.ANTHROPIC_MODEL ? { anthropicModel: env.ANTHROPIC_MODEL } : {}),
     watchlist: Object.freeze(
       env.MARKET_DATA_WATCHLIST.split(',')
         .map((symbol) => symbol.trim())

@@ -23,6 +23,10 @@ import { PgCandleRepository } from '../market-data/candleRepository';
 import { KiteHistoricalSource } from '../market-data/kite-historical.source';
 import { MarketDataCollector } from '../market-data/market-data-collector.service';
 import { MarketDataService } from '../market-data/market-data.service';
+import { AnthropicClient } from '../news/anthropicClient';
+import { NseAnnouncementSource } from '../news/nseSource';
+import { PgScoreStore } from '../news/pgScoreStore';
+import { newsConfig } from '../config/news';
 import { PgDailyStateStore } from '../risk-manager/dailyStateStore';
 import { createTradingSystem, type TradingSystem } from './tradingSystem';
 
@@ -98,7 +102,20 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
       dailyStateStore: new PgDailyStateStore(pool, env.mode),
       circuits: this.marketData,
       newId: uuidv7,
+      news: env.anthropicApiKey
+        ? {
+            source: new NseAnnouncementSource(),
+            llm: new AnthropicClient(
+              env.anthropicApiKey,
+              env.anthropicModel ?? newsConfig.llm.model,
+            ),
+            store: new PgScoreStore(pool, env.mode, () => clock.now()),
+          }
+        : undefined,
     });
+    if (!env.anthropicApiKey) {
+      this.nest.warn('ANTHROPIC_API_KEY is not set; news stays neutral.');
+    }
     this.system = system;
 
     this.eventLogger = new EventLogger(

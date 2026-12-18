@@ -41,6 +41,11 @@ import {
   ConfigTickSizes,
   NeutralNews,
 } from '../signal-engine/staticInputs';
+import { NewsBook } from '../news/effectiveScore';
+import { NewsService } from '../news/newsService';
+import type { AnnouncementSource, LlmClient, ScoreStore } from '../news/ports';
+import { NewsScorer } from '../news/scorer';
+import { SymbolMapper } from '../news/symbolMapper';
 import { loadCircuits, type CircuitSource } from './circuits';
 import { scheduleDay } from './daySchedule';
 
@@ -61,6 +66,8 @@ export interface TradingSystemDeps {
   /** Omit for the PaperBroker; a live broker is only accepted when mode is live. */
   broker?: Broker;
   recovery?: OpenPositionReader;
+  /** News is optional: without all three, signals see a neutral score. */
+  news?: { source: AnnouncementSource; llm: LlmClient; store: ScoreStore };
   /** Waits for rate limits; defaults to Clock timers (tests pass an instant one). */
   sleep?: (ms: number) => Promise<void>;
 }
@@ -144,11 +151,24 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     store: deps.snapshotStore,
     logger,
   });
+  const newsBook = new NewsBook();
+  const news = deps.news
+    ? new NewsService({
+        clock,
+        bus: hub.forModule('news'),
+        source: deps.news.source,
+        scorer: new NewsScorer(deps.news.llm, clock, logger),
+        store: deps.news.store,
+        mapper: new SymbolMapper(deps.watchlist),
+        book: newsBook,
+        logger,
+      })
+    : undefined;
   const signals = new SignalEngine({
     clock,
     bus: hub.forModule('signal-engine'),
     history: indicators,
-    news: new NeutralNews(),
+    news: deps.news ? newsBook : new NeutralNews(),
     tickSizes,
     sectors: new ConfigSectors(),
     events: new ConfigEventCalendar(),
@@ -211,6 +231,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
       await executor.recover();
       await loadCircuits(deps.circuits, quotes, deps.watchlist, logger);
       pipeline.start(symbols);
+      await news?.start();
       cancelSchedule = scheduleDay(
         clock,
         { squareOff: rules.time.squareOff, close: marketConfig.session.close },
@@ -226,6 +247,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     async endDay(): Promise<void> {
       cancelSchedule?.();
       running = false;
+      news?.stop();
       signals.stop();
       risk.stop();
       executor.stop();
