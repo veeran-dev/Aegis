@@ -8,7 +8,10 @@ import {
 import { randomBytes } from 'crypto';
 import { Connect, KiteConnect } from 'kiteconnect';
 
-export type MarketDataClient = Pick<Connect, 'getLTP' | 'getHistoricalData'>;
+export type MarketDataClient = Pick<
+  Connect,
+  'getLTP' | 'getQuote' | 'getHistoricalData'
+>;
 
 @Injectable()
 export class KiteAuthService {

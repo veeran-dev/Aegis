@@ -27,12 +27,10 @@ interface PaperOrder extends BrokerOrder {
   triggered: boolean;
 }
 
-const toBrokerOrder = ({
-  triggered: _,
-  ...order
-}: PaperOrder): BrokerOrder => ({
-  ...order,
-});
+const toBrokerOrder = (paperOrder: PaperOrder): BrokerOrder => {
+  const { triggered, ...order } = paperOrder;
+  return triggered ? order : { ...order };
+};
 
 /**
  * Simulated broker for paper trading. Orders fill from ticks:

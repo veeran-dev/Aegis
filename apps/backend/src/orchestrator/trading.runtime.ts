@@ -1,0 +1,151 @@
+import {
+  Injectable,
+  Logger,
+  OnApplicationShutdown,
+  OnModuleInit,
+} from '@nestjs/common';
+import { Pool } from 'pg';
+import { v7 as uuidv7 } from 'uuid';
+import { RealClock } from '../clock/realClock';
+import { instrumentConfig } from '../config/instruments';
+import {
+  isTradingEnabled,
+  loadTradingEnv,
+  type TradingEnv,
+} from '../config/env';
+import { PgSnapshotStore } from '../indicators/snapshotStore';
+import { PgLevelsStore } from '../levels/levelsStore';
+import { createAppLogger, type AppLogger } from '../logger/appLogger';
+import { EventLogger } from '../logger/eventLogger';
+import { PgEventSink } from '../logger/eventSink';
+import { NdjsonSpillStore } from '../logger/ndjsonSpillStore';
+import { PgCandleRepository } from '../market-data/candleRepository';
+import { KiteHistoricalSource } from '../market-data/kite-historical.source';
+import { MarketDataCollector } from '../market-data/market-data-collector.service';
+import { MarketDataService } from '../market-data/market-data.service';
+import { PgDailyStateStore } from '../risk-manager/dailyStateStore';
+import { createTradingSystem, type TradingSystem } from './tradingSystem';
+
+export interface TradingHealth {
+  enabled: boolean;
+  mode: string;
+  running: boolean;
+  killSwitch: boolean;
+  openPositions: number;
+  watchlist: readonly string[];
+  events?: ReturnType<EventLogger['stats']>;
+}
+
+/**
+ * Nest lifecycle around the trading system. It is opt-in
+ * (`TRADING_ENABLED=true`) and starts the day when the market-data collector
+ * first reports a connected feed, which is after the Kite login. Paper mode
+ * only: live needs a KiteBroker that does not exist yet.
+ */
+@Injectable()
+export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
+  private readonly nest = new Logger(TradingRuntime.name);
+  private env?: TradingEnv;
+  private pool?: Pool;
+  private eventLogger?: EventLogger;
+  private system?: TradingSystem;
+  private starting?: Promise<void>;
+  private unsubscribe?: () => void;
+  private logger?: AppLogger;
+
+  constructor(
+    private readonly collector: MarketDataCollector,
+    private readonly marketData: MarketDataService,
+    private readonly history: KiteHistoricalSource,
+  ) {}
+
+  async onModuleInit(): Promise<void> {
+    if (!isTradingEnabled()) {
+      this.nest.log('Trading pipeline disabled (TRADING_ENABLED is not true).');
+      return;
+    }
+    const env = loadTradingEnv();
+    this.env = env;
+    if (env.mode !== 'paper') {
+      throw new Error(
+        'Only TRADING_MODE=paper is supported until a live broker is added.',
+      );
+    }
+    const clock = new RealClock();
+    const logger = createAppLogger({ level: env.logLevel, mode: env.mode });
+    this.logger = logger;
+    const pool = new Pool({ connectionString: env.databaseUrl });
+    this.pool = pool;
+    const candles = new PgCandleRepository(pool);
+    const watchlist = env.watchlist.filter(
+      (symbol) => symbol !== instrumentConfig.indexSymbol,
+    );
+    if (watchlist.length === env.watchlist.length) {
+      this.nest.warn(
+        `${instrumentConfig.indexSymbol} is missing from MARKET_DATA_WATCHLIST; the market regime needs it.`,
+      );
+    }
+
+    const system = createTradingSystem({
+      clock,
+      logger,
+      mode: env.mode,
+      watchlist,
+      candles,
+      history: this.history,
+      snapshotStore: new PgSnapshotStore(pool),
+      levelsStore: new PgLevelsStore(pool),
+      dailyStateStore: new PgDailyStateStore(pool, env.mode),
+      circuits: this.marketData,
+      newId: uuidv7,
+    });
+    this.system = system;
+
+    this.eventLogger = new EventLogger(
+      clock,
+      new PgEventSink(pool),
+      new NdjsonSpillStore(env.eventSpillDir),
+      logger,
+    );
+    this.eventLogger.attach(system.hub);
+    await this.eventLogger.start();
+
+    this.unsubscribe = this.collector.subscribe((event) => {
+      if (event.type === 'status' && event.status === 'connected') {
+        this.starting ??= this.startDay(system);
+      }
+      system.ingest(event);
+    });
+  }
+
+  health(): TradingHealth {
+    return {
+      enabled: this.env?.tradingEnabled ?? false,
+      mode: this.env?.mode ?? 'paper',
+      running: this.system?.running ?? false,
+      killSwitch: this.system?.risk.isKillSwitchOn ?? false,
+      openPositions: this.system?.executor.openPositionCount() ?? 0,
+      watchlist: this.env?.watchlist ?? [],
+      events: this.eventLogger?.stats(),
+    };
+  }
+
+  async onApplicationShutdown(): Promise<void> {
+    this.unsubscribe?.();
+    await this.system?.endDay();
+    await this.eventLogger?.stop();
+    await this.pool?.end();
+  }
+
+  private async startDay(system: TradingSystem): Promise<void> {
+    try {
+      await system.startDay();
+      this.nest.log('Trading day started (paper).');
+    } catch (error) {
+      this.starting = undefined;
+      this.logger?.error('Trading day failed to start', {
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+}

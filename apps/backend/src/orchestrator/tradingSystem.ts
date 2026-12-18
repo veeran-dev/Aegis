@@ -1,0 +1,246 @@
+import { InProcessBus } from '../bus/inProcessBus';
+import type { Clock } from '../clock/clock';
+import { instrumentConfig } from '../config/instruments';
+import { marketConfig } from '../config/market';
+import { restrictedConfig } from '../config/restricted';
+import { riskConfig } from '../config/risk';
+import { rules } from '../config/rules';
+import { IndicatorEngine } from '../indicators/engine';
+import type { SnapshotStore } from '../indicators/snapshotStore';
+import { LevelsService } from '../levels/service';
+import type { LevelsStore } from '../levels/levelsStore';
+import type { AppLogger } from '../logger/appLogger';
+import type { TradingMode } from '../types/core';
+import type {
+  CandleReader,
+  CandleRepository,
+  DailyCandleStore,
+} from '../market-data/candleRepository';
+import {
+  CandleBackfiller,
+  type HistoricalSource,
+  type HistoryBarSource,
+} from '../market-data/backfill';
+import { HistoryLoader } from '../market-data/historyLoader';
+import {
+  MarketPipeline,
+  type PipelineInput,
+} from '../market-data/marketPipeline';
+import type { Broker } from '../execution/broker';
+import { Executor, type OpenPositionReader } from '../execution/executor';
+import { OrderGateway } from '../execution/orderGateway';
+import { PaperBroker } from '../execution/paperBroker';
+import { attachPaperFeed } from '../execution/paperFeed';
+import type { DailyStateStore } from '../risk-manager/ports';
+import { TickQuoteCache, ConfigRestrictedList } from '../risk-manager/quotes';
+import { RiskManager } from '../risk-manager/riskManager';
+import { SignalEngine } from '../signal-engine/engine';
+import {
+  ConfigEventCalendar,
+  ConfigSectors,
+  ConfigTickSizes,
+  NeutralNews,
+} from '../signal-engine/staticInputs';
+import { loadCircuits, type CircuitSource } from './circuits';
+import { scheduleDay } from './daySchedule';
+
+/** Everything the trading system needs from the outside world. */
+export interface TradingSystemDeps {
+  clock: Clock;
+  logger: AppLogger;
+  mode: TradingMode;
+  /** Stocks to trade; the regime index is added automatically. */
+  watchlist: readonly string[];
+  candles: CandleRepository & CandleReader & DailyCandleStore;
+  history: HistoryBarSource & HistoricalSource;
+  snapshotStore: SnapshotStore;
+  levelsStore: LevelsStore;
+  dailyStateStore: DailyStateStore;
+  circuits: CircuitSource;
+  newId: () => string;
+  /** Omit for the PaperBroker; a live broker is only accepted when mode is live. */
+  broker?: Broker;
+  recovery?: OpenPositionReader;
+  /** Waits for rate limits; defaults to Clock timers (tests pass an instant one). */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/** Paper margin: intraday leverage of 5x. */
+const PAPER_MARGIN_FACTOR = 0.2;
+
+/**
+ * Composition root of the trading pipeline: builds every module with its
+ * ports, attached to one in-process bus. No I/O of its own, so it runs the
+ * same in the app, in replay and in tests.
+ */
+export function createTradingSystem(deps: TradingSystemDeps) {
+  const { clock, logger, mode } = deps;
+  if (mode !== 'paper' && !deps.broker) {
+    throw new Error('Live mode needs an explicit broker; none is configured.');
+  }
+  const symbols = [
+    ...new Set([...deps.watchlist, instrumentConfig.indexSymbol]),
+  ];
+  const hub = new InProcessBus(clock, mode, logger);
+  const tickSizes = new ConfigTickSizes();
+
+  const paper =
+    mode === 'paper'
+      ? new PaperBroker({
+          clock,
+          logger,
+          tickSize: (symbol) => tickSizes.tickSize(symbol),
+          capital: riskConfig.capital,
+          marginFactor: PAPER_MARGIN_FACTOR,
+        })
+      : undefined;
+  const broker = deps.broker ?? paper;
+  if (!broker) throw new Error('No broker available.');
+  const gateway = new OrderGateway({ clock, broker, sleep: deps.sleep });
+
+  const quotes = new TickQuoteCache();
+  quotes.attach(hub.forModule('risk-manager'));
+  if (paper) attachPaperFeed(hub.forModule('execution'), paper);
+
+  const alert = hub.forModule('orchestrator');
+  const market = hub.forModule('market-data');
+  const repairs = new CandleBackfiller({
+    clock,
+    source: deps.history,
+    repository: deps.candles,
+    emitRepaired: (event) => market.emit('candle.repaired', event),
+    alert: (level, message) => alert.emit('system.alert', { level, message }),
+    logger,
+    sleep: deps.sleep,
+  });
+  const pipeline = new MarketPipeline({
+    clock,
+    bus: market,
+    repository: deps.candles,
+    logger,
+    repairs,
+  });
+  const loader = new HistoryLoader({
+    clock,
+    sleep: deps.sleep,
+    source: deps.history,
+    candles: deps.candles,
+    daily: deps.candles,
+    logger,
+    alert: (level, message) => alert.emit('system.alert', { level, message }),
+  });
+  const levels = new LevelsService({
+    clock,
+    bus: hub.forModule('levels'),
+    daily: deps.candles,
+    intraday: deps.candles,
+    store: deps.levelsStore,
+    logger,
+  });
+  const indicators = new IndicatorEngine({
+    clock,
+    bus: hub.forModule('indicators'),
+    reader: deps.candles,
+    store: deps.snapshotStore,
+    logger,
+  });
+  const signals = new SignalEngine({
+    clock,
+    bus: hub.forModule('signal-engine'),
+    history: indicators,
+    news: new NeutralNews(),
+    tickSizes,
+    sectors: new ConfigSectors(),
+    events: new ConfigEventCalendar(),
+    logger,
+    newId: deps.newId,
+  });
+  const risk = new RiskManager({
+    clock,
+    bus: hub.forModule('risk-manager'),
+    quotes,
+    margin: { availableMargin: () => gateway.availableMargin() },
+    restricted: new ConfigRestrictedList(restrictedConfig),
+    store: deps.dailyStateStore,
+    logger,
+  });
+  const executor = new Executor({
+    clock,
+    bus: hub.forModule('execution'),
+    gateway,
+    tickSizes,
+    logger,
+    newId: deps.newId,
+    recovery: deps.recovery,
+  });
+
+  let cancelSchedule: (() => void) | undefined;
+  let running = false;
+
+  return {
+    hub,
+    symbols,
+    quotes,
+    executor,
+    risk,
+    signals,
+    pipeline,
+    get running(): boolean {
+      return running;
+    },
+
+    /** Raw feed events in (from the Kite collector). */
+    ingest(input: PipelineInput): void {
+      if (running) pipeline.handleEvent(input);
+    },
+
+    /** Pre-market preparation, then live processing for the rest of the day. */
+    async startDay(): Promise<void> {
+      if (running) return;
+      const failed = (await loader.ensure(symbols)).filter((r) => !r.ok);
+      if (failed.length > 0) {
+        logger.warn('Trading without history for some symbols', {
+          symbols: failed.map((r) => r.symbol),
+        });
+      }
+      await levels.run(symbols);
+      await indicators.start(symbols);
+      signals.start(deps.watchlist, instrumentConfig.indexSymbol);
+      await risk.start();
+      executor.start();
+      await executor.recover();
+      await loadCircuits(deps.circuits, quotes, deps.watchlist, logger);
+      pipeline.start(symbols);
+      cancelSchedule = scheduleDay(
+        clock,
+        { squareOff: rules.time.squareOff, close: marketConfig.session.close },
+        {
+          onSquareOff: () => void executor.squareOffAll(),
+          onClose: () => void this.endDay(),
+        },
+      );
+      running = true;
+    },
+
+    /** Stops every module after the session; also used on shutdown. */
+    async endDay(): Promise<void> {
+      cancelSchedule?.();
+      running = false;
+      signals.stop();
+      risk.stop();
+      executor.stop();
+      await pipeline.stop();
+      await this.settle();
+    },
+
+    async settle(): Promise<void> {
+      await pipeline.settle();
+      await levels.settle();
+      await indicators.settle();
+      await risk.settle();
+      await executor.settle();
+    },
+  };
+}
+
+export type TradingSystem = ReturnType<typeof createTradingSystem>;

@@ -9,6 +9,8 @@ const envSchema = z
     CONFIRM_LIVE: z.string().optional(),
     LOG_LEVEL: z.enum(LOG_LEVELS).default('info'),
     DATABASE_URL: z.string().url(),
+    TRADING_ENABLED: z.enum(['true', 'false']).default('false'),
+    MARKET_DATA_WATCHLIST: z.string().default('NSE:TCS'),
     EVENT_SPILL_DIR: z.string().min(1).default('data/event-spill'),
   })
   .superRefine((env, ctx) => {
@@ -26,6 +28,9 @@ export interface TradingEnv {
   readonly logLevel: (typeof LOG_LEVELS)[number];
   readonly databaseUrl: string;
   readonly eventSpillDir: string;
+  /** The trading pipeline only runs when explicitly enabled. */
+  readonly tradingEnabled: boolean;
+  readonly watchlist: readonly string[];
 }
 
 export class EnvValidationError extends Error {}
@@ -51,5 +56,18 @@ export function loadTradingEnv(
     logLevel: env.LOG_LEVEL,
     databaseUrl: env.DATABASE_URL,
     eventSpillDir: env.EVENT_SPILL_DIR,
+    tradingEnabled: env.TRADING_ENABLED === 'true',
+    watchlist: Object.freeze(
+      env.MARKET_DATA_WATCHLIST.split(',')
+        .map((symbol) => symbol.trim())
+        .filter((symbol) => symbol.length > 0),
+    ),
   });
+}
+
+/** Cheap pre-check so a disabled pipeline does not need the full environment. */
+export function isTradingEnabled(
+  source: Record<string, string | undefined> = process.env,
+): boolean {
+  return source.TRADING_ENABLED === 'true';
 }

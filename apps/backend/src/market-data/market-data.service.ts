@@ -116,6 +116,25 @@ export class MarketDataService {
     });
   }
 
+  /** Circuit limits from the Kite quote API; instruments Kite omits are left out. */
+  async circuitLimits(
+    instruments: readonly string[],
+  ): Promise<Record<string, { upper: number; lower: number }>> {
+    const client = this.auth.marketDataClient();
+    const quotes = await client.getQuote([...instruments]);
+    const limits: Record<string, { upper: number; lower: number }> = {};
+    for (const instrument of instruments) {
+      const quote = quotes?.[instrument];
+      if (quote) {
+        limits[instrument] = {
+          upper: quote.upper_circuit_limit,
+          lower: quote.lower_circuit_limit,
+        };
+      }
+    }
+    return limits;
+  }
+
   // Fetched server-side so the Kite access token never leaves the backend.
   async referenceCandles(
     instrument: unknown,

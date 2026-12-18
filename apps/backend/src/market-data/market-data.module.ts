@@ -20,5 +20,6 @@ import { KiteHistoricalSource } from './kite-historical.source';
     KiteHistoricalSource,
   ],
   controllers: [KiteAuthController, MarketDataController],
+  exports: [MarketDataCollector, MarketDataService, KiteHistoricalSource],
 })
 export class MarketDataModule {}

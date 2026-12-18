@@ -132,3 +132,13 @@ Open items (go to M8):
 - No DB persistence for `orders`/`positions`/`position.closed`; no Pg `OpenPositionReader` yet.
 - PaperBroker margin and circuit limits are not yet fed to Risk (`TickQuoteCache.setCircuits`, a margin provider via `gateway.availableMargin`).
 - Manual flag-file kill switch is not implemented (`tripManually` hook only).
+
+## M8 Orchestrator (paper wiring)
+
+- `src/orchestrator/tradingSystem.ts` is the composition root (no I/O of its own): builds every module on one `InProcessBus`, attaches the quote cache and PaperBroker feed before Risk/Execution, and runs `startDay()` = history load, levels, indicators, signal engine, risk, executor, circuits, pipeline, then schedules square-off (rules `time.squareOff`) and close (`market.session.close`). A time already past at start is skipped, never fired late.
+- `TradingRuntime` (Nest) is opt-in: `TRADING_ENABLED=true`. It starts the day when the collector first reports `connected` (after the Kite login). Paper only; any other `TRADING_MODE` refuses to start until a live broker exists.
+- Circuit limits come from the Kite quote API (`MarketDataService.circuitLimits`) at day start. A symbol without valid limits stays unset, so Risk keeps rejecting it.
+- `MARKET_DATA_WATCHLIST` must include `NSE:NIFTY 50` (regime) and drives both the collector and the traded stocks. `/health` reports feed, running state, kill switch, open positions and event-logger stats.
+- Restart mid-day loses paper positions (no Pg `OpenPositionReader` yet).
+
+Not done in M8 (needs M7 schema work): domain table writers (signals, risk_decisions, orders, positions, rule_evaluations); every event is already persisted in `event_log`. The multi-week paper run is operational, not code.

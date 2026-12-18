@@ -1,0 +1,154 @@
+import { SimClock } from '../clock/simClock';
+import { istTime } from '../../test/factories/risk';
+import { kiteTickEvent } from '../../test/factories/tick';
+import { MemoryDailyStateStore } from '../../test/mocks/memoryDailyStateStore';
+import { RecordingLogger } from '../../test/mocks/memoryEventStore';
+import { MemoryLevelsStore } from '../../test/mocks/memoryLevelsStore';
+import { MemorySnapshotStore } from '../../test/mocks/memorySnapshotStore';
+import { MemoryCandleRepository } from '../market-data/candleRepository';
+import { loadCircuits, type CircuitSource } from './circuits';
+import { scheduleDay } from './daySchedule';
+import { createTradingSystem } from './tradingSystem';
+
+const circuits: CircuitSource = {
+  circuitLimits: async () => ({
+    'NSE:TCS': { upper: 110, lower: 90 },
+    'NSE:BAD': { upper: 90, lower: 110 },
+  }),
+};
+
+function setup(at = '08:50:00') {
+  const clock = new SimClock(istTime(at));
+  const logger = new RecordingLogger();
+  let id = 0;
+  const system = createTradingSystem({
+    clock,
+    logger,
+    mode: 'paper',
+    watchlist: ['NSE:TCS'],
+    candles: new MemoryCandleRepository(),
+    history: { bars: async () => [], minuteBars: async () => [] },
+    snapshotStore: new MemorySnapshotStore(),
+    levelsStore: new MemoryLevelsStore(),
+    dailyStateStore: new MemoryDailyStateStore(),
+    circuits,
+    sleep: async () => undefined,
+    newId: () => `id-${(id += 1)}`,
+  });
+  return { clock, logger, system };
+}
+
+describe('createTradingSystem', () => {
+  it('starts the day, feeds ticks to the risk quotes, and loads circuit limits', async () => {
+    const { clock, system } = setup();
+
+    await system.startDay();
+    clock.advanceBy(26 * 60_000);
+    system.ingest(kiteTickEvent('09:16:00', { lastPrice: 100.5 }));
+    await system.settle();
+
+    expect(system.running).toBe(true);
+    expect(system.quotes.quote('NSE:TCS')).toMatchObject({
+      ltp: 100.5,
+      upperCircuit: 110,
+      lowerCircuit: 90,
+    });
+    expect(system.symbols).toEqual(['NSE:TCS', 'NSE:NIFTY 50']);
+  });
+
+  it('ignores feed events before the day has started', () => {
+    const { system } = setup();
+
+    system.ingest(kiteTickEvent('09:16:00'));
+
+    expect(system.quotes.quote('NSE:TCS')).toBeUndefined();
+  });
+
+  it('squares off at 15:15 and winds down at the close', async () => {
+    const { clock, system } = setup('09:00:00');
+    const squareOff = jest.spyOn(system.executor, 'squareOffAll');
+    await system.startDay();
+
+    clock.advanceBy((15 * 60 + 14) * 60_000 - 9 * 60 * 60_000);
+    expect(squareOff).not.toHaveBeenCalled();
+    clock.advanceBy(60_000);
+    expect(squareOff).toHaveBeenCalledTimes(1);
+
+    clock.advanceBy(15 * 60_000);
+    await system.settle();
+    expect(system.running).toBe(false);
+  });
+
+  it('refuses live mode without an explicit broker', () => {
+    expect(() =>
+      createTradingSystem({
+        ...({} as Parameters<typeof createTradingSystem>[0]),
+        mode: 'live',
+        watchlist: [],
+      }),
+    ).toThrow('Live mode needs an explicit broker');
+  });
+});
+
+describe('loadCircuits', () => {
+  it('skips symbols with missing or inverted limits and survives a failing source', async () => {
+    const logger = new RecordingLogger();
+    const set: string[] = [];
+    const sink = { setCircuits: (symbol: string) => set.push(symbol) };
+
+    const loaded = await loadCircuits(
+      circuits,
+      sink,
+      ['NSE:TCS', 'NSE:BAD', 'NSE:NONE'],
+      logger,
+    );
+    const failed = await loadCircuits(
+      {
+        circuitLimits: async () => {
+          throw new Error('quote API down');
+        },
+      },
+      sink,
+      ['NSE:TCS'],
+      logger,
+    );
+
+    expect(loaded).toEqual(['NSE:TCS']);
+    expect(set).toEqual(['NSE:TCS']);
+    expect(failed).toEqual([]);
+  });
+});
+
+describe('scheduleDay', () => {
+  it('does not fire a time that has already passed when the day starts late', () => {
+    const clock = new SimClock(istTime('15:20:00'));
+    const fired: string[] = [];
+
+    scheduleDay(
+      clock,
+      { squareOff: '15:15', close: '15:30' },
+      {
+        onSquareOff: () => fired.push('squareOff'),
+        onClose: () => fired.push('close'),
+      },
+    );
+    clock.advanceBy(11 * 60_000);
+
+    expect(fired).toEqual(['close']);
+  });
+
+  it('can be cancelled', () => {
+    const clock = new SimClock(istTime('09:00:00'));
+    const fired: string[] = [];
+    const cancel = scheduleDay(
+      clock,
+      { squareOff: '15:15', close: '15:30' },
+      { onSquareOff: () => fired.push('a'), onClose: () => fired.push('b') },
+    );
+
+    cancel();
+    clock.advanceBy(7 * 60 * 60_000);
+
+    expect(fired).toEqual([]);
+  });
+});
