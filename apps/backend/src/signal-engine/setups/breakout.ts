@@ -5,7 +5,7 @@ import type { RuleResult } from '../../types/signal';
 import type { SetupEvaluation, StockContext } from '../context';
 import { failedRequired, fmt, rule } from '../rule';
 import { roundToTick } from '../tick';
-import { directionOf, type Direction } from './mirror';
+import { directionOf, type Direction } from '../../shared/direction';
 
 /** Absorbs floating-point noise when a price sits exactly on a boundary. */
 const EPSILON = 1e-9;

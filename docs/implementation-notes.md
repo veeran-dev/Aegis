@@ -117,3 +117,18 @@ sectors and the event calendar are static config (`config/instruments.ts`).
   imports, no override/force/bypass switch, and no way to clear the kill switch.
 - `risk.approved`/`risk.rejected` carry `correlationId = signal.id`; the Logger table writers
   (`signals`, `risk_decisions`, ...) are still to be added with the orchestrator.
+
+## M5 Execution (paper)
+
+- Orders only leave through `OrderGateway` (idempotent by tag `signalId:KIND`, one rate limiter, retries for stops). Static test `execution/safety.spec.ts` enforces it, plus no LLM/News imports.
+- The broker's order book is the truth: broker updates are only hints and trigger a re-read (`applyTruth`); `planReconcile` compares positions and orders after a feed recovery.
+- Entry = SL (trigger = entry, limit = +0.1%) or LIMIT. Protective stop = SL-M `signalId:STOP`. A stop that cannot be placed after retries closes the position at market (`UNPROTECTED`) with a critical alert.
+- Breakeven after T1 = entry + `breakevenCostPct` (0.06%).
+- Positions the executor did not open are emitted as `position.opened` with a `manual:` signalId so Risk counts them.
+- `Executor.settle()` waits until the work chain is quiet (work enqueues more work).
+- Long/short mirror helper moved to `src/shared/direction.ts` (used by signal-engine and execution).
+
+Open items (go to M8):
+- No DB persistence for `orders`/`positions`/`position.closed`; no Pg `OpenPositionReader` yet.
+- PaperBroker margin and circuit limits are not yet fed to Risk (`TickQuoteCache.setCircuits`, a margin provider via `gateway.availableMargin`).
+- Manual flag-file kill switch is not implemented (`tripManually` hook only).

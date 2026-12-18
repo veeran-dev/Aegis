@@ -5,7 +5,7 @@ import type { RuleResult } from '../../types/signal';
 import type { SetupEvaluation, StockContext } from '../context';
 import { failedRequired, fmt, rule } from '../rule';
 import { roundToTick } from '../tick';
-import { directionOf } from './mirror';
+import { directionOf } from '../../shared/direction';
 
 /**
  * Setup A: Opening Range Breakout (rules section 6.1, rules A1-A6).

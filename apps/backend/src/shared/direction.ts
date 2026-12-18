@@ -1,5 +1,5 @@
-import type { Bias } from '../../types/signal';
-import type { Side } from '../../types/core';
+import type { Bias } from '../types/signal';
+import type { Side } from '../types/core';
 
 interface Extremes {
   high: number;

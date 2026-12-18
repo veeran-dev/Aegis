@@ -1,4 +1,4 @@
-import type { Direction } from './setups/mirror';
+import type { Direction } from '../shared/direction';
 
 /** `nextResistance` for longs / `nextSupport` for shorts (rules section 2.4). */
 export function nextLevelBeyond(

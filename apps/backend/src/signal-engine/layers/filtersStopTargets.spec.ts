@@ -1,6 +1,6 @@
 import { contextFrom } from '../../../test/factories/context';
 import { exampleOneInput, snapshot5m } from '../../../test/factories/signals';
-import { directionOf } from '../setups/mirror';
+import { directionOf } from '../../shared/direction';
 import { runFilters, type FilterInput } from './filters';
 import { computeStop } from './stop';
 import { computeTargets } from './targets';

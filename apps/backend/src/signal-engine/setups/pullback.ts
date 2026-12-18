@@ -6,7 +6,7 @@ import type { RuleResult } from '../../types/signal';
 import type { SetupEvaluation, StockContext } from '../context';
 import { failedRequired, fmt, rule } from '../rule';
 import { roundToTick } from '../tick';
-import { directionOf, mirrorRsi, type Direction } from './mirror';
+import { directionOf, mirrorRsi, type Direction } from '../../shared/direction';
 
 /**
  * Index of the latest swing extreme among `candles` (the highest high for

@@ -2,7 +2,7 @@ import { rules, type RulesConfig } from '../../config/rules';
 import type { RuleResult } from '../../types/signal';
 import { nextLevelBeyond } from '../levelsUtil';
 import { fmt, rule } from '../rule';
-import type { Direction } from '../setups/mirror';
+import type { Direction } from '../../shared/direction';
 import { roundToTick } from '../tick';
 
 export interface Targets {

@@ -1,0 +1,28 @@
+import { deepFreeze } from './deepFreeze';
+
+export const executionConfig = deepFreeze({
+  /** Entry stop orders are SL (stop-limit): limit this far beyond the trigger. */
+  entryProtectionPct: 0.001,
+  /** Retries of the protective stop before the position is closed at market. */
+  stopPlacement: { retries: 2, retryDelayMs: 500 },
+  reconcileIntervalMs: 60_000,
+  /** `pnl.updated` is emitted at most this often. */
+  pnlMinIntervalMs: 1_000,
+  /** Broker order calls per second (Kite allows 10). */
+  brokerMaxRequestsPerSecond: 8,
+  /** Positions must be flat this many minutes after the square-off time. */
+  flatDeadlineMinutes: 5,
+  /**
+   * The stop moves to entry plus this fraction of the price after T1, to cover
+   * round-trip charges ("breakeven + costs", rules M3).
+   */
+  breakevenCostPct: 0.0006,
+  paper: {
+    /** Adverse fill slippage for market and stop-market orders, in ticks. */
+    slippageTicks: 1,
+    /** Fraction of the remaining quantity filled per match (1 = all at once). */
+    fillFraction: 1,
+  },
+});
+
+export type ExecutionConfig = typeof executionConfig;

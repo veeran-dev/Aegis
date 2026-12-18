@@ -141,8 +141,8 @@ describe('rules section 13, Example 3: stop too wide', () => {
       './layers/stop',
     ) as typeof import('./layers/stop');
     const { directionOf } = jest.requireActual(
-      './setups/mirror',
-    ) as typeof import('./setups/mirror');
+      '../shared/direction',
+    ) as typeof import('../shared/direction');
 
     const outcome = computeStop(directionOf('BUY'), 820, 818, 1.6, 0.05, {
       buffer: 0.5 * 1.6,

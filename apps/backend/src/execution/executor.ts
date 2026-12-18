@@ -1,0 +1,996 @@
+import type { Bus } from '../bus/bus';
+import type { Cancel, Clock } from '../clock/clock';
+import { executionConfig, type ExecutionConfig } from '../config/execution';
+import { rules } from '../config/rules';
+import type { AppLogger } from '../logger/appLogger';
+import { directionOf } from '../shared/direction';
+import { roundToTick } from '../signal-engine/tick';
+import type { AlertLevel } from '../types/core';
+import type { IndicatorSnapshot } from '../types/indicators';
+import type { NewsScore } from '../types/news';
+import type {
+  ExitReason,
+  Order,
+  OrderKind,
+  OrderStatus,
+  OrderType,
+  Position,
+} from '../types/order';
+import type { RiskDecision } from '../types/risk';
+import type { Signal } from '../types/signal';
+import type { NormalizedTick } from '../types/tick';
+import { isTerminal, type BrokerOrder } from './broker';
+import type { OrderGateway } from './orderGateway';
+import {
+  newPosition,
+  pnlOf,
+  step,
+  type PositionAction,
+  type PositionCtx,
+  type PositionEvent,
+} from './positionMachine';
+import { planReconcile } from './reconcile';
+
+export interface TickSizeSource {
+  tickSize(symbol: string): number;
+}
+
+/** Positions saved by a previous run, for recovery after a restart. */
+export interface OpenPositionReader {
+  loadOpen(): Promise<Position[]>;
+}
+
+export interface ExecutorDeps {
+  clock: Clock;
+  /** Bus handle scoped to `execution`. */
+  bus: Bus;
+  gateway: OrderGateway;
+  tickSizes: TickSizeSource;
+  logger: AppLogger;
+  newId: () => string;
+  config?: ExecutionConfig;
+  recovery?: OpenPositionReader;
+}
+
+interface Managed {
+  ctx: PositionCtx;
+  positionId: string;
+  openedAt: Date | undefined;
+  closedAt: Date | undefined;
+  /** Filled quantity and average price already applied, per order tag. */
+  seen: Map<string, { filled: number; avg: number }>;
+  exitReasons: Map<string, ExitReason>;
+  orders: Map<string, Order>;
+  /** The stop is being cancelled or resized by us; do not re-protect on that. */
+  stopBusy: boolean;
+  expiry: Cancel | undefined;
+  validUntil: Date;
+}
+
+const entryTag = (signalId: string) => `${signalId}:ENTRY`;
+const stopTag = (signalId: string) => `${signalId}:STOP`;
+const exitTag = (signalId: string, reason: ExitReason) =>
+  `${signalId}:EXIT:${reason}`;
+
+function parseTag(tag: string): { signalId: string; kind: string } | undefined {
+  const [signalId, kind] = tag.split(':');
+  return signalId && kind ? { signalId, kind } : undefined;
+}
+
+/**
+ * Execution and position monitor. It turns `risk.approved` signals into broker
+ * orders, keeps every position protected by a broker-side stop, manages exits
+ * through the pure position state machine, and keeps its view in sync with the
+ * broker.
+ *
+ * Only an approved decision (with matching correlation id) can open a
+ * position. Broker calls are awaited on one serial queue through the rate
+ * limited `OrderGateway`; broker order updates are treated as hints and the
+ * order book is re-read for the truth.
+ */
+export class Executor {
+  private readonly config: ExecutionConfig;
+  private readonly positions = new Map<string, Managed>();
+  private readonly manualAlerted = new Set<string>();
+  private readonly recent = new Map<string, IndicatorSnapshot[]>();
+  private readonly zones = new Map<string, number[]>();
+  private chain: Promise<void> = Promise.resolve();
+  private killSwitch = false;
+  private closedRealized = 0;
+  private lastPnlAt = Number.NEGATIVE_INFINITY;
+  private stopReconcile: Cancel | undefined;
+  private started = false;
+  private feed: string | undefined;
+
+  constructor(private readonly deps: ExecutorDeps) {
+    this.config = deps.config ?? executionConfig;
+  }
+
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    const { bus, gateway } = this.deps;
+    gateway.onOrderUpdate((update) =>
+      this.enqueue(() => this.refreshOrder(update)),
+    );
+    bus.on('risk.approved', (e) =>
+      this.onApproved(e.payload.signal, e.payload.decision, e.correlationId),
+    );
+    bus.on('tick', (e) => this.onTick(e.payload));
+    bus.on('indicators.updated', (e) => this.onIndicators(e.payload));
+    bus.on('news.scored', (e) => this.onNews(e.payload));
+    bus.on('levels.ready', (e) => this.onLevels(e.payload));
+    bus.on('levels.updated', (e) => this.onLevels(e.payload));
+    bus.on('killswitch.tripped', () => this.onKillSwitch());
+    bus.on('feed.health', (e) => {
+      if (this.feed === 'DOWN' && e.payload.state !== 'DOWN')
+        this.reconcileSoon();
+      this.feed = e.payload.state;
+    });
+    this.stopReconcile = this.deps.clock.every(
+      this.config.reconcileIntervalMs,
+      () => this.reconcileSoon(),
+    );
+  }
+
+  stop(): void {
+    this.stopReconcile?.();
+    for (const managed of this.positions.values()) managed.expiry?.();
+  }
+
+  /** Resolves when all broker work queued so far has finished. */
+  async settle(): Promise<void> {
+    let seen: Promise<void>;
+    do {
+      seen = this.chain;
+      await seen;
+    } while (seen !== this.chain);
+  }
+
+  /** Current state of a signal's position (for health checks and tests). */
+  stateOf(signalId: string): PositionCtx | undefined {
+    return this.positions.get(signalId)?.ctx;
+  }
+
+  openPositionCount(): number {
+    return [...this.positions.values()].filter((m) => isOpen(m.ctx)).length;
+  }
+
+  /**
+   * 15:15: cancel working entries and exit every open position at market.
+   * Flatness is verified `flatDeadlineMinutes` later (alert if not flat).
+   */
+  squareOffAll(): Promise<void> {
+    for (const managed of this.positions.values()) {
+      this.apply(managed, { type: 'SQUARE_OFF' });
+    }
+    this.deps.clock.after(this.config.flatDeadlineMinutes * 60_000, () =>
+      this.enqueue(() => this.verifyFlat()),
+    );
+    return this.settle();
+  }
+
+  /** Restores open positions after a restart using the broker as the truth. */
+  async recover(): Promise<void> {
+    const reader = this.deps.recovery;
+    if (!reader) return;
+    await this.enqueue(async () => {
+      const saved = await reader.loadOpen();
+      const broker = await this.deps.gateway.positions();
+      for (const position of saved) {
+        if (position.state === 'ENTRY_PENDING') {
+          await this.cancelStaleEntry(position);
+          continue;
+        }
+        const netQty = Math.abs(
+          broker.find((b) => b.symbol === position.symbol)?.netQty ?? 0,
+        );
+        if (netQty === 0) {
+          this.alert(
+            'warn',
+            `Position ${position.symbol} was closed while Execution was offline`,
+          );
+          this.deps.bus.emit(
+            'position.closed',
+            { ...position, state: 'CLOSED', closedAt: this.deps.clock.now() },
+            { correlationId: position.signalId },
+          );
+          continue;
+        }
+        const managed = this.restore(position, netQty);
+        this.positions.set(position.signalId, managed);
+        await this.ensureStop(managed);
+      }
+    });
+  }
+
+  // ---- event handlers -----------------------------------------------------
+
+  private onApproved(
+    signal: Signal,
+    decision: RiskDecision,
+    correlationId: string | undefined,
+  ): void {
+    const valid =
+      decision.approved &&
+      decision.quantity > 0 &&
+      decision.signalId === signal.id &&
+      correlationId === signal.id;
+    if (!valid) {
+      this.alert(
+        'critical',
+        `Ignored risk.approved for ${signal.id}: not an approved decision with a matching correlation id`,
+      );
+      return;
+    }
+    if (this.killSwitch) {
+      this.alert(
+        'warn',
+        `Kill switch is on; not placing the entry for ${signal.id}`,
+      );
+      this.deps.bus.emit('signal.expired', {
+        signalId: signal.id,
+        reason: 'kill switch',
+      });
+      return;
+    }
+    if (this.positions.has(signal.id)) return;
+
+    const managed: Managed = {
+      ctx: newPosition(
+        signal,
+        decision.quantity,
+        this.deps.tickSizes.tickSize(signal.symbol),
+      ),
+      positionId: this.deps.newId(),
+      openedAt: undefined,
+      closedAt: undefined,
+      seen: new Map(),
+      exitReasons: new Map(),
+      orders: new Map(),
+      stopBusy: false,
+      expiry: undefined,
+      validUntil: signal.validUntil,
+    };
+    this.positions.set(signal.id, managed);
+    this.enqueue(() => this.placeEntry(managed, signal));
+  }
+
+  private onTick(tick: NormalizedTick): void {
+    for (const managed of this.positions.values()) {
+      if (managed.ctx.symbol === tick.symbol) {
+        this.apply(managed, { type: 'TICK', price: tick.price });
+      }
+    }
+    this.emitPnl(false);
+  }
+
+  private onIndicators(snapshot: IndicatorSnapshot): void {
+    if (snapshot.timeframe !== '5m' || snapshot.dirty) return;
+    const recent = [
+      ...(this.recent.get(snapshot.symbol) ?? []),
+      snapshot,
+    ].slice(-rules.manage.trailCandles);
+    this.recent.set(snapshot.symbol, recent);
+    for (const managed of this.positions.values()) {
+      if (managed.ctx.symbol !== snapshot.symbol || !isOpen(managed.ctx))
+        continue;
+      this.apply(managed, {
+        type: 'CANDLE',
+        candle: {
+          close: snapshot.close,
+          high: snapshot.high,
+          low: snapshot.low,
+          vwap: snapshot.vwap,
+          ema9: snapshot.ema9,
+          atr5: snapshot.atr14,
+          recentLows: recent.map((s) => s.low),
+          recentHighs: recent.map((s) => s.high),
+          zones: this.zones.get(snapshot.symbol) ?? [],
+        },
+      });
+    }
+  }
+
+  private onNews(score: NewsScore): void {
+    if (score.impact !== 'HIGH') return;
+    for (const managed of this.positions.values()) {
+      if (managed.ctx.symbol === score.symbol) {
+        this.apply(managed, { type: 'NEWS', sentiment: score.sentiment });
+      }
+    }
+  }
+
+  private onLevels(
+    list: ReadonlyArray<{ symbol: string; zones: number[] }>,
+  ): void {
+    for (const levels of list) this.zones.set(levels.symbol, levels.zones);
+  }
+
+  private onKillSwitch(): void {
+    this.killSwitch = true;
+    for (const managed of this.positions.values()) {
+      this.apply(managed, { type: 'KILL_SWITCH' });
+    }
+  }
+
+  // ---- state machine bridge -------------------------------------------------
+
+  /** Runs the machine, publishes lifecycle events, queues the broker actions. */
+  private apply(managed: Managed, event: PositionEvent): void {
+    const before = managed.ctx;
+    const { ctx, actions } = step(before, event);
+    managed.ctx = ctx;
+    this.publishLifecycle(managed, before);
+    if (actions.length > 0) this.enqueue(() => this.perform(managed, actions));
+  }
+
+  private publishLifecycle(managed: Managed, before: PositionCtx): void {
+    const after = managed.ctx;
+    const { bus, clock } = this.deps;
+    const correlationId = after.signalId;
+
+    if (before.state === 'ENTRY_PENDING' && after.state === 'OPEN_FULL') {
+      managed.openedAt = clock.now();
+      bus.emit('position.opened', this.toPosition(managed), { correlationId });
+      return;
+    }
+    if (before.state === 'ENTRY_PENDING' && after.state === 'CANCELLED') {
+      managed.expiry?.();
+      bus.emit('signal.expired', {
+        signalId: after.signalId,
+        reason: 'entry order ended without a fill',
+      });
+      this.positions.delete(after.signalId);
+      return;
+    }
+    if (before.state !== 'CLOSED' && after.state === 'CLOSED') {
+      managed.closedAt = clock.now();
+      managed.expiry?.();
+      this.closedRealized += after.realizedPnl;
+      bus.emit('position.closed', this.toPosition(managed), { correlationId });
+      this.emitPnl(true);
+      this.enqueue(() => this.cleanupOrders(managed));
+      return;
+    }
+    if (
+      isOpen(after) &&
+      (before.stop !== after.stop ||
+        before.openQty !== after.openQty ||
+        before.state !== after.state)
+    ) {
+      bus.emit('position.updated', this.toPosition(managed), { correlationId });
+    }
+  }
+
+  private toPosition(managed: Managed): Position {
+    const { ctx } = managed;
+    return {
+      id: managed.positionId,
+      signalId: ctx.signalId,
+      symbol: ctx.symbol,
+      side: ctx.side,
+      state: ctx.state,
+      quantity: ctx.entryQty,
+      entryPrice: ctx.entryPrice,
+      stopLoss: ctx.stop,
+      t1: ctx.t1,
+      t2: ctx.t2,
+      realizedPnl: ctx.realizedPnl,
+      openedAt: managed.openedAt ?? this.deps.clock.now(),
+      ...(ctx.exitPrice !== undefined ? { exitPrice: ctx.exitPrice } : {}),
+      ...(ctx.exitReason ? { exitReason: ctx.exitReason } : {}),
+      ...(managed.closedAt ? { closedAt: managed.closedAt } : {}),
+    };
+  }
+
+  // ---- broker actions ---------------------------------------------------------
+
+  private enqueue(work: () => Promise<void>): Promise<void> {
+    const run = this.chain.then(work).catch((error: unknown) => {
+      const reason = describe(error);
+      this.deps.logger.error('Execution task failed', { reason });
+      this.alert('error', `Execution task failed: ${reason}`);
+    });
+    this.chain = run;
+    return run;
+  }
+
+  private async placeEntry(managed: Managed, signal: Signal): Promise<void> {
+    const { ctx } = managed;
+    const dir = directionOf(ctx.side);
+    const tick = ctx.tickSize;
+    const protection = this.config.entryProtectionPct;
+    const stopLimit = roundToTick(
+      dir.shift(signal.entry, signal.entry * protection),
+      tick,
+    );
+    const type: OrderType = signal.entryType === 'STOP' ? 'SL' : 'LIMIT';
+    const tag = entryTag(ctx.signalId);
+    try {
+      const order = await this.deps.gateway.ensureOrder({
+        symbol: ctx.symbol,
+        side: ctx.side,
+        quantity: ctx.plannedQty,
+        orderType: type,
+        price: type === 'SL' ? stopLimit : signal.entry,
+        ...(type === 'SL' ? { triggerPrice: signal.entry } : {}),
+        tag,
+      });
+      this.recordOrder(managed, order, 'ENTRY');
+      const wait = Math.max(
+        0,
+        managed.validUntil.getTime() - this.deps.clock.now().getTime(),
+      );
+      managed.expiry = this.deps.clock.after(wait, () =>
+        this.enqueue(() => this.cancelEntryOrder(managed)),
+      );
+      await this.applyTruth(order);
+    } catch (error) {
+      this.emitRejected(managed, 'ENTRY', type, error);
+      this.apply(managed, { type: 'ENTRY_CLOSED' });
+    }
+  }
+
+  private async perform(
+    managed: Managed,
+    actions: PositionAction[],
+  ): Promise<void> {
+    for (const action of actions) {
+      switch (action.type) {
+        case 'PLACE_STOP':
+          await this.placeStop(managed, action.qty, action.trigger);
+          break;
+        case 'MODIFY_STOP':
+          await this.modifyStop(managed, action.qty, action.trigger);
+          break;
+        case 'EXIT':
+          await this.exitPosition(managed, action.qty, action.reason);
+          break;
+        case 'CANCEL_ENTRY':
+          await this.cancelEntryOrder(managed);
+          break;
+      }
+    }
+  }
+
+  private stopRequest(managed: Managed, qty: number, trigger: number) {
+    const { ctx } = managed;
+    return {
+      symbol: ctx.symbol,
+      side:
+        directionOf(ctx.side).sign === 1 ? ('SELL' as const) : ('BUY' as const),
+      quantity: qty,
+      orderType: 'SL-M' as const,
+      triggerPrice: trigger,
+      tag: stopTag(ctx.signalId),
+    };
+  }
+
+  private async placeStop(
+    managed: Managed,
+    qty: number,
+    trigger: number,
+  ): Promise<void> {
+    try {
+      const order = await this.deps.gateway.ensureOrderWithRetry(
+        this.stopRequest(managed, qty, trigger),
+      );
+      this.recordOrder(managed, order, 'STOP');
+    } catch (error) {
+      this.alert(
+        'critical',
+        `Protective stop for ${managed.ctx.symbol} failed (${describe(
+          error,
+        )}); closing the position at market`,
+      );
+      this.apply(managed, { type: 'STOP_FAILED' });
+    }
+  }
+
+  private async modifyStop(
+    managed: Managed,
+    qty: number,
+    trigger: number,
+  ): Promise<void> {
+    const tag = stopTag(managed.ctx.signalId);
+    const live = (await this.deps.gateway.orders()).find(
+      (o) => o.tag === tag && !isTerminal(o.status),
+    );
+    if (!live) {
+      if (isOpen(managed.ctx)) await this.placeStop(managed, qty, trigger);
+      return;
+    }
+    try {
+      await this.deps.gateway.modify(live.brokerOrderId, {
+        quantity: qty,
+        triggerPrice: trigger,
+      });
+    } catch (error) {
+      this.deps.logger.warn(
+        'Stop modification failed; re-reading the order book',
+        { reason: describe(error) },
+      );
+      await this.syncTag(tag);
+      if (isOpen(managed.ctx)) await this.ensureStop(managed);
+    }
+  }
+
+  /** Places the protective stop if the book has none for an open position. */
+  private async ensureStop(managed: Managed): Promise<void> {
+    if (!isOpen(managed.ctx) || managed.ctx.exiting) return;
+    const tag = stopTag(managed.ctx.signalId);
+    const live = (await this.deps.gateway.orders()).find(
+      (o) => o.tag === tag && !isTerminal(o.status),
+    );
+    if (!live)
+      await this.placeStop(managed, managed.ctx.openQty, managed.ctx.stop);
+  }
+
+  private async exitPosition(
+    managed: Managed,
+    qty: number,
+    reason: ExitReason,
+  ): Promise<void> {
+    const { ctx } = managed;
+    const full = qty >= ctx.openQty;
+    const tag = stopTag(ctx.signalId);
+    const stop = (await this.deps.gateway.orders()).find(
+      (o) => o.tag === tag && !isTerminal(o.status),
+    );
+
+    managed.stopBusy = true;
+    try {
+      if (stop) {
+        try {
+          if (full) await this.deps.gateway.cancel(stop.brokerOrderId);
+          else
+            await this.deps.gateway.modify(stop.brokerOrderId, {
+              quantity: ctx.openQty - qty,
+            });
+        } catch (error) {
+          // The stop may just have filled: the book tells.
+          await this.syncTag(tag);
+          if (!isOpen(managed.ctx)) return;
+          throw error;
+        }
+      }
+      const retries = this.config.stopPlacement.retries;
+      let placed = false;
+      for (let attempt = 0; attempt <= retries && !placed; attempt += 1) {
+        try {
+          const request = {
+            symbol: ctx.symbol,
+            side:
+              directionOf(ctx.side).sign === 1
+                ? ('SELL' as const)
+                : ('BUY' as const),
+            quantity: qty,
+            orderType: 'MARKET' as const,
+            tag: exitTag(ctx.signalId, reason),
+          };
+          managed.exitReasons.set(request.tag, reason);
+          const order = await this.deps.gateway.ensureOrder(request);
+          this.recordOrder(
+            managed,
+            order,
+            reason === 'T1' || reason === 'TARGET' ? 'TARGET' : 'SQUARE_OFF',
+          );
+          placed = true;
+          await this.applyTruth(order);
+        } catch (error) {
+          this.deps.logger.warn('Exit order failed', {
+            reason: describe(error),
+            attempt,
+          });
+        }
+      }
+      if (!placed)
+        throw new Error(`exit order for ${ctx.symbol} could not be placed`);
+    } catch (error) {
+      this.alert(
+        'critical',
+        `Exit (${reason}) for ${ctx.symbol} failed: ${describe(
+          error,
+        )}; re-protecting the position`,
+      );
+      this.apply(managed, { type: 'EXIT_FAILED', reason });
+      await this.restoreStop(managed);
+    } finally {
+      managed.stopBusy = false;
+    }
+  }
+
+  private async restoreStop(managed: Managed): Promise<void> {
+    if (!isOpen(managed.ctx)) return;
+    const tag = stopTag(managed.ctx.signalId);
+    const live = (await this.deps.gateway.orders()).find(
+      (o) => o.tag === tag && !isTerminal(o.status),
+    );
+    if (live) {
+      await this.deps.gateway
+        .modify(live.brokerOrderId, {
+          quantity: managed.ctx.openQty,
+          triggerPrice: managed.ctx.stop,
+        })
+        .catch((e: unknown) =>
+          this.alert('critical', `Could not restore the stop: ${describe(e)}`),
+        );
+    } else {
+      await this.placeStop(managed, managed.ctx.openQty, managed.ctx.stop);
+    }
+  }
+
+  private async cancelEntryOrder(managed: Managed): Promise<void> {
+    const tag = entryTag(managed.ctx.signalId);
+    const live = (await this.deps.gateway.orders()).find(
+      (o) => o.tag === tag && !isTerminal(o.status),
+    );
+    if (!live) return;
+    try {
+      await this.deps.gateway.cancel(live.brokerOrderId);
+    } catch (error) {
+      this.deps.logger.warn('Entry cancel failed; re-reading the order book', {
+        reason: describe(error),
+      });
+      await this.syncTag(tag);
+    }
+  }
+
+  private async cancelStaleEntry(position: Position): Promise<void> {
+    const orders = await this.deps.gateway.orders();
+    const live = orders.find(
+      (o) => o.tag === entryTag(position.signalId) && !isTerminal(o.status),
+    );
+    if (live) await this.deps.gateway.cancel(live.brokerOrderId);
+    this.alert(
+      'warn',
+      `Cancelled an entry left over from a previous run for ${position.symbol}`,
+    );
+    this.deps.bus.emit('signal.expired', {
+      signalId: position.signalId,
+      reason: 'cancelled on restart',
+    });
+  }
+
+  /** After a position closes, leave nothing live at the broker for it. */
+  private async cleanupOrders(managed: Managed): Promise<void> {
+    const prefix = `${managed.ctx.signalId}:`;
+    for (const order of await this.deps.gateway.orders()) {
+      if (order.tag.startsWith(prefix) && !isTerminal(order.status)) {
+        await this.deps.gateway
+          .cancel(order.brokerOrderId)
+          .catch(() => undefined);
+      }
+    }
+    this.positions.delete(managed.ctx.signalId);
+  }
+
+  // ---- order truth -------------------------------------------------------------
+
+  /** A broker update is a hint: re-read the order book and apply what it says. */
+  private async refreshOrder(update: BrokerOrder): Promise<void> {
+    if (
+      !parseTag(update.tag) ||
+      !this.positions.has(parseTag(update.tag)?.signalId ?? '')
+    )
+      return;
+    await this.syncTag(update.tag);
+  }
+
+  private async syncTag(tag: string): Promise<void> {
+    // The latest order with this tag (a failed stop may have been re-placed).
+    const matching = (await this.deps.gateway.orders()).filter(
+      (o) => o.tag === tag,
+    );
+    const order = matching[matching.length - 1];
+    if (order) await this.applyTruth(order);
+  }
+
+  private async applyTruth(order: BrokerOrder): Promise<void> {
+    const parsed = parseTag(order.tag);
+    const managed = parsed ? this.positions.get(parsed.signalId) : undefined;
+    if (!parsed || !managed) return;
+
+    const kind =
+      parsed.kind === 'ENTRY'
+        ? 'ENTRY'
+        : parsed.kind === 'STOP'
+        ? 'STOP'
+        : 'EXIT';
+    this.recordOrder(
+      managed,
+      order,
+      kind === 'EXIT'
+        ? managed.exitReasons.get(order.tag) === 'T1' ||
+          managed.exitReasons.get(order.tag) === 'TARGET'
+          ? 'TARGET'
+          : 'SQUARE_OFF'
+        : kind,
+    );
+
+    const seen = managed.seen.get(order.tag) ?? { filled: 0, avg: 0 };
+    const delta = order.filledQty - seen.filled;
+    const price =
+      delta > 0
+        ? ((order.avgPrice ?? 0) * order.filledQty - seen.avg * seen.filled) /
+          delta
+        : 0;
+    if (delta > 0)
+      managed.seen.set(order.tag, {
+        filled: order.filledQty,
+        avg: order.avgPrice ?? 0,
+      });
+
+    if (kind === 'ENTRY') {
+      if (delta > 0)
+        this.apply(managed, { type: 'ENTRY_FILL', qty: delta, price });
+      if (isTerminal(order.status) && managed.ctx.entryWorking) {
+        this.apply(managed, { type: 'ENTRY_CLOSED' });
+      }
+    } else if (kind === 'STOP') {
+      if (delta > 0)
+        this.apply(managed, { type: 'STOP_FILLED', qty: delta, price });
+      else if (
+        isTerminal(order.status) &&
+        order.status !== 'COMPLETE' &&
+        !managed.stopBusy &&
+        isOpen(managed.ctx) &&
+        !managed.ctx.exiting
+      ) {
+        await this.placeStop(managed, managed.ctx.openQty, managed.ctx.stop);
+      }
+    } else if (delta > 0) {
+      const reason =
+        managed.exitReasons.get(order.tag) ??
+        managed.ctx.exiting ??
+        'SQUARE_OFF';
+      this.apply(managed, { type: 'EXIT_FILL', qty: delta, price, reason });
+    }
+  }
+
+  private recordOrder(
+    managed: Managed,
+    broker: BrokerOrder,
+    kind: OrderKind,
+  ): void {
+    const previous = managed.orders.get(broker.tag);
+    const status: OrderStatus = broker.status;
+    if (
+      previous &&
+      previous.status === status &&
+      previous.filledQty === broker.filledQty &&
+      previous.triggerPrice === broker.triggerPrice &&
+      previous.quantity === broker.quantity
+    ) {
+      return;
+    }
+    const order: Order = {
+      id: previous?.id ?? this.deps.newId(),
+      signalId: managed.ctx.signalId,
+      brokerOrderId: broker.brokerOrderId,
+      symbol: broker.symbol,
+      side: broker.side,
+      kind,
+      orderType: broker.orderType,
+      quantity: broker.quantity,
+      status,
+      filledQty: broker.filledQty,
+      createdAt: previous?.createdAt ?? broker.updatedAt,
+      updatedAt: broker.updatedAt,
+      ...(broker.price !== undefined ? { price: broker.price } : {}),
+      ...(broker.triggerPrice !== undefined
+        ? { triggerPrice: broker.triggerPrice }
+        : {}),
+      ...(broker.avgPrice !== undefined ? { avgPrice: broker.avgPrice } : {}),
+    };
+    managed.orders.set(broker.tag, order);
+    this.deps.bus.emit('order.updated', order, {
+      correlationId: managed.ctx.signalId,
+    });
+  }
+
+  private emitRejected(
+    managed: Managed,
+    kind: OrderKind,
+    orderType: OrderType,
+    error: unknown,
+  ): void {
+    const now = this.deps.clock.now();
+    this.alert(
+      'error',
+      `${kind} order for ${managed.ctx.symbol} rejected: ${describe(error)}`,
+    );
+    this.deps.bus.emit(
+      'order.updated',
+      {
+        id: this.deps.newId(),
+        signalId: managed.ctx.signalId,
+        symbol: managed.ctx.symbol,
+        side: managed.ctx.side,
+        kind,
+        orderType,
+        quantity: managed.ctx.plannedQty,
+        status: 'REJECTED',
+        filledQty: 0,
+        createdAt: now,
+        updatedAt: now,
+      },
+      { correlationId: managed.ctx.signalId },
+    );
+  }
+
+  // ---- reconciliation, P&L, flat check ---------------------------------------
+
+  private reconcileSoon(): void {
+    this.enqueue(() => this.reconcile());
+  }
+
+  private async reconcile(): Promise<void> {
+    const brokerOrders = await this.deps.gateway.orders();
+    // Order updates are only hints and can be missed: re-apply the book's truth.
+    for (const order of brokerOrders) {
+      const signalId = parseTag(order.tag)?.signalId;
+      if (signalId && this.positions.has(signalId))
+        await this.applyTruth(order);
+    }
+    const brokerPositions = await this.deps.gateway.positions();
+    const tracked = [...this.positions.values()].map((m) => m.ctx);
+    const plan = planReconcile(tracked, brokerPositions, brokerOrders);
+
+    for (const signalId of plan.missingStops) {
+      const managed = this.positions.get(signalId);
+      if (managed && !managed.ctx.exiting) {
+        this.alert(
+          'warn',
+          `Position ${managed.ctx.symbol} had no live stop; placing one`,
+        );
+        await this.placeStop(managed, managed.ctx.openQty, managed.ctx.stop);
+      }
+    }
+    for (const mismatch of plan.quantityMismatches) {
+      this.alert(
+        'error',
+        `Quantity mismatch for ${mismatch.signalId}: Execution ${mismatch.ours}, broker ${mismatch.broker}`,
+      );
+    }
+    for (const signalId of plan.closedAtBroker) {
+      const managed = this.positions.get(signalId);
+      if (!managed) continue;
+      this.alert(
+        'error',
+        `${managed.ctx.symbol} is flat at the broker but still open here; closing it locally`,
+      );
+      this.apply(managed, {
+        type: 'STOP_FILLED',
+        qty: managed.ctx.openQty,
+        price: managed.ctx.stop,
+      });
+    }
+    for (const unknown of plan.unknownPositions) {
+      this.includeManualPosition(
+        unknown.symbol,
+        unknown.netQty,
+        unknown.avgPrice,
+      );
+    }
+  }
+
+  /** A position we did not open: alert once and let Risk count it. */
+  private includeManualPosition(
+    symbol: string,
+    netQty: number,
+    avgPrice: number,
+  ): void {
+    if (this.manualAlerted.has(symbol)) return;
+    this.manualAlerted.add(symbol);
+    this.alert(
+      'critical',
+      `Unknown broker position in ${symbol} (${netQty}); treating it as a manual trade and counting it in risk`,
+    );
+    const now = this.deps.clock.now();
+    this.deps.bus.emit('position.opened', {
+      id: `manual:${symbol}`,
+      signalId: `manual:${symbol}`,
+      symbol,
+      side: netQty > 0 ? 'BUY' : 'SELL',
+      state: 'OPEN_FULL',
+      quantity: Math.abs(netQty),
+      entryPrice: avgPrice,
+      stopLoss: 0,
+      t1: 0,
+      t2: 0,
+      realizedPnl: 0,
+      openedAt: now,
+    });
+  }
+
+  private async verifyFlat(): Promise<void> {
+    const open = (await this.deps.gateway.positions()).filter(
+      (p) => p.netQty !== 0,
+    );
+    if (open.length > 0) {
+      this.alert(
+        'critical',
+        `Not flat after square-off: ${open
+          .map((p) => `${p.symbol} ${p.netQty}`)
+          .join(', ')}`,
+      );
+    }
+  }
+
+  private emitPnl(force: boolean): void {
+    const now = this.deps.clock.now().getTime();
+    if (!force && now - this.lastPnlAt < this.config.pnlMinIntervalMs) return;
+    this.lastPnlAt = now;
+    let realized = this.closedRealized;
+    let unrealized = 0;
+    for (const managed of this.positions.values()) {
+      if (managed.ctx.state === 'CLOSED') continue;
+      const pnl = pnlOf(managed.ctx);
+      realized += pnl.realized;
+      unrealized += pnl.unrealized;
+    }
+    this.deps.bus.emit('pnl.updated', { realized, unrealized });
+  }
+
+  private restore(position: Position, openQty: number): Managed {
+    const ctx = newPositionFromSaved(
+      position,
+      openQty,
+      this.deps.tickSizes.tickSize(position.symbol),
+    );
+    return {
+      ctx,
+      positionId: position.id,
+      openedAt: position.openedAt,
+      closedAt: undefined,
+      seen: new Map(),
+      exitReasons: new Map(),
+      orders: new Map(),
+      stopBusy: false,
+      expiry: undefined,
+      validUntil: position.openedAt,
+    };
+  }
+
+  private alert(level: AlertLevel, message: string): void {
+    this.deps.bus.emit('system.alert', { level, message });
+  }
+}
+
+const isOpen = (ctx: PositionCtx): boolean =>
+  ctx.state === 'OPEN_FULL' || ctx.state === 'OPEN_HALF_BE';
+
+const describe = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
+function newPositionFromSaved(
+  position: Position,
+  openQty: number,
+  tickSize: number,
+): PositionCtx {
+  const risk = Math.abs(position.entryPrice - position.stopLoss);
+  return {
+    signalId: position.signalId,
+    symbol: position.symbol,
+    side: position.side,
+    state: position.state === 'OPEN_HALF_BE' ? 'OPEN_HALF_BE' : 'OPEN_FULL',
+    plannedQty: position.quantity,
+    entryQty: position.quantity,
+    openQty,
+    entryPrice: position.entryPrice,
+    stop: position.stopLoss,
+    t1: position.t1,
+    t2: position.t2,
+    riskPerShare: risk,
+    tickSize,
+    entryWorking: false,
+    t1Done: position.state === 'OPEN_HALF_BE',
+    exiting: undefined,
+    candlesOpen: 0,
+    realizedPnl: position.realizedPnl,
+    lastPrice: undefined,
+    stall: undefined,
+  };
+}

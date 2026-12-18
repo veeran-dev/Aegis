@@ -3,7 +3,7 @@ import type { RuleResult } from '../../types/signal';
 import type { StockContext } from '../context';
 import { nextLevelBeyond } from '../levelsUtil';
 import { fmt, rule } from '../rule';
-import { mirrorRsi, type Direction } from '../setups/mirror';
+import { mirrorRsi, type Direction } from '../../shared/direction';
 
 export interface FilterInput {
   ctx: StockContext;

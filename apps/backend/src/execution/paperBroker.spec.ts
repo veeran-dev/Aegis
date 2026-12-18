@@ -1,0 +1,285 @@
+import { SimClock } from '../clock/simClock';
+import { tick } from '../../test/factories/tick';
+import { RecordingLogger } from '../../test/mocks/memoryEventStore';
+import type { BrokerOrderUpdate, OrderRequest } from './broker';
+import { PaperBroker } from './paperBroker';
+
+function setup(
+  options: { fillFraction?: number; slippageTicks?: number } = {},
+) {
+  const clock = new SimClock(new Date('2026-12-17T04:30:00.000Z'));
+  const broker = new PaperBroker({
+    clock,
+    logger: new RecordingLogger(),
+    tickSize: () => 0.05,
+    capital: 200_000,
+    marginFactor: 0.2,
+    config: {
+      slippageTicks: options.slippageTicks ?? 1,
+      fillFraction: options.fillFraction ?? 1,
+    },
+  });
+  const updates: BrokerOrderUpdate[] = [];
+  broker.onOrderUpdate((u) => updates.push(u));
+  const price = (value: number, at = '10:00:00') =>
+    broker.onTick(tick(at, { price: value }));
+  const place = (
+    request: Partial<OrderRequest> & Pick<OrderRequest, 'orderType'>,
+  ) =>
+    broker.placeOrder({
+      symbol: 'NSE:TCS',
+      side: 'BUY',
+      quantity: 10,
+      tag: 'sig:ENTRY',
+      ...request,
+    });
+  const order = async (id: string) =>
+    (await broker.getOrders()).find((o) => o.brokerOrderId === id);
+  return { broker, updates, price, place, order };
+}
+
+describe('PaperBroker order matching', () => {
+  it('MARKET fills at the last price plus slippage against the order', async () => {
+    const { price, place, order } = setup();
+    price(100);
+
+    const { brokerOrderId } = await place({ orderType: 'MARKET' });
+
+    expect(await order(brokerOrderId)).toMatchObject({
+      status: 'COMPLETE',
+      filledQty: 10,
+      avgPrice: 100.05,
+    });
+    const sell = await place({
+      orderType: 'MARKET',
+      side: 'SELL',
+      tag: 'sig:EXIT',
+    });
+    expect((await order(sell.brokerOrderId))?.avgPrice).toBe(99.95);
+  });
+
+  it('MARKET waits for the first tick when no price is known yet', async () => {
+    const { price, place, order } = setup();
+
+    const { brokerOrderId } = await place({ orderType: 'MARKET' });
+    expect((await order(brokerOrderId))?.status).toBe('OPEN');
+
+    price(100);
+    expect((await order(brokerOrderId))?.status).toBe('COMPLETE');
+  });
+
+  it.each([
+    [
+      'BUY fills at the limit once the price reaches it',
+      'BUY' as const,
+      99.9,
+      100.1,
+      99.9,
+    ],
+    [
+      'SELL fills at the limit once the price reaches it',
+      'SELL' as const,
+      100.1,
+      99.9,
+      100.1,
+    ],
+  ])('LIMIT: %s', async (_name, side, limit, away, expected) => {
+    const { price, place, order } = setup();
+    price(100);
+    const { brokerOrderId } = await place({
+      orderType: 'LIMIT',
+      side,
+      price: limit,
+    });
+    expect((await order(brokerOrderId))?.status).toBe('OPEN');
+
+    price(away === 100.1 ? 100.0 : 100.05); // not there yet
+    expect((await order(brokerOrderId))?.status).toBe('OPEN');
+    price(limit);
+
+    expect(await order(brokerOrderId)).toMatchObject({
+      status: 'COMPLETE',
+      avgPrice: expected,
+    });
+  });
+
+  it('SL-M sell (protective stop) triggers when the price falls to the trigger and fills with slippage', async () => {
+    const { price, place, order } = setup();
+    price(100);
+    const { brokerOrderId } = await place({
+      orderType: 'SL-M',
+      side: 'SELL',
+      triggerPrice: 98,
+    });
+
+    price(98.5);
+    expect((await order(brokerOrderId))?.status).toBe('OPEN');
+    price(97.5); // gap through the trigger
+
+    expect(await order(brokerOrderId)).toMatchObject({
+      status: 'COMPLETE',
+      avgPrice: 97.45,
+    });
+  });
+
+  it('SL-M buy mirrors: triggers on a rise', async () => {
+    const { price, place, order } = setup();
+    price(100);
+    const { brokerOrderId } = await place({
+      orderType: 'SL-M',
+      side: 'BUY',
+      triggerPrice: 102,
+    });
+
+    price(102.5);
+
+    expect(await order(brokerOrderId)).toMatchObject({
+      status: 'COMPLETE',
+      avgPrice: 102.55,
+    });
+  });
+
+  it('SL (stop-limit) buy triggers on the cross, then only fills within its limit', async () => {
+    const { price, place, order } = setup();
+    price(100);
+    const { brokerOrderId } = await place({
+      orderType: 'SL',
+      side: 'BUY',
+      triggerPrice: 101,
+      price: 101.2,
+    });
+
+    price(101.5); // crossed the trigger but gapped above the limit
+    expect((await order(brokerOrderId))?.status).toBe('OPEN');
+    price(101.1); // back within the limit: fills
+
+    expect(await order(brokerOrderId)).toMatchObject({
+      status: 'COMPLETE',
+      avgPrice: 101.1,
+    });
+  });
+
+  it('fills partially when configured, completing on later ticks', async () => {
+    const { price, place, order, updates } = setup({ fillFraction: 0.5 });
+    price(100);
+
+    const { brokerOrderId } = await place({
+      orderType: 'MARKET',
+      quantity: 10,
+    });
+    expect(await order(brokerOrderId)).toMatchObject({
+      status: 'PARTIAL',
+      filledQty: 5,
+    });
+    price(100.2);
+    expect(await order(brokerOrderId)).toMatchObject({
+      status: 'PARTIAL',
+      filledQty: 7,
+    });
+    price(100.3);
+    price(100.4);
+    price(100.5);
+
+    expect(await order(brokerOrderId)).toMatchObject({
+      status: 'COMPLETE',
+      filledQty: 10,
+    });
+    expect(updates.map((u) => u.status)[0]).toBe('OPEN');
+  });
+
+  it('streams every state change to listeners in order', async () => {
+    const { price, place, broker, updates } = setup();
+    price(100);
+    const { brokerOrderId } = await place({ orderType: 'LIMIT', price: 99 });
+
+    await broker.cancelOrder(brokerOrderId);
+
+    expect(updates.map((u) => u.status)).toEqual(['OPEN', 'CANCELLED']);
+    expect(updates[0].tag).toBe('sig:ENTRY');
+  });
+});
+
+describe('PaperBroker rules', () => {
+  it.each([
+    ['zero quantity', { orderType: 'MARKET' as const, quantity: 0 }],
+    ['fractional quantity', { orderType: 'MARKET' as const, quantity: 1.5 }],
+    ['LIMIT without a price', { orderType: 'LIMIT' as const }],
+    ['SL-M without a trigger', { orderType: 'SL-M' as const }],
+    [
+      'SL without a limit price',
+      { orderType: 'SL' as const, triggerPrice: 100 },
+    ],
+  ])('rejects %s', async (_name, request) => {
+    const { place } = setup();
+
+    await expect(place(request)).rejects.toThrow(/rejected/);
+  });
+
+  it('cannot cancel or modify an order that is already complete', async () => {
+    const { price, place, broker } = setup();
+    price(100);
+    const { brokerOrderId } = await place({ orderType: 'MARKET' });
+
+    await expect(broker.cancelOrder(brokerOrderId)).rejects.toThrow(/COMPLETE/);
+    await expect(
+      broker.modifyOrder(brokerOrderId, { quantity: 5 }),
+    ).rejects.toThrow(/COMPLETE/);
+  });
+
+  it('modifies an open stop (e.g. moving it to breakeven) and re-evaluates it', async () => {
+    const { price, place, broker, order } = setup();
+    price(100);
+    const { brokerOrderId } = await place({
+      orderType: 'SL-M',
+      side: 'SELL',
+      triggerPrice: 95,
+    });
+
+    await broker.modifyOrder(brokerOrderId, { triggerPrice: 99.5 });
+    price(99.4);
+
+    expect(await order(brokerOrderId)).toMatchObject({
+      status: 'COMPLETE',
+      triggerPrice: 99.5,
+    });
+  });
+
+  it('rejects unknown orders', async () => {
+    const { broker } = setup();
+
+    await expect(broker.cancelOrder('NOPE')).rejects.toThrow(/unknown order/);
+  });
+});
+
+describe('PaperBroker positions and margin', () => {
+  it('tracks net quantity and average price, and flattens on the closing fill', async () => {
+    const { price, place, broker } = setup({ slippageTicks: 0 });
+    price(100);
+    await place({ orderType: 'MARKET', quantity: 10 });
+    price(102);
+    await place({ orderType: 'MARKET', quantity: 10, tag: 'sig:ENTRY2' });
+
+    expect(await broker.getPositions()).toEqual([
+      { symbol: 'NSE:TCS', netQty: 20, avgPrice: 101 },
+    ]);
+
+    price(103);
+    await place({
+      orderType: 'MARKET',
+      side: 'SELL',
+      quantity: 20,
+      tag: 'sig:EXIT',
+    });
+    expect(await broker.getPositions()).toEqual([]);
+  });
+
+  it('reports the margin left after open positions', async () => {
+    const { price, place, broker } = setup({ slippageTicks: 0 });
+    price(1_000);
+
+    await place({ orderType: 'MARKET', quantity: 50 });
+
+    // 50 x 1,000 x 0.2 = 10,000 used
+    expect(await broker.getMargins()).toEqual({ available: 190_000 });
+  });
+});

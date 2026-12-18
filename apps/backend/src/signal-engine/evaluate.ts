@@ -22,7 +22,7 @@ import { computeStop } from './layers/stop';
 import { computeTargets } from './layers/targets';
 import { failedRequired, rule } from './rule';
 import { evaluateBreakout } from './setups/breakout';
-import { directionOf } from './setups/mirror';
+import { directionOf } from '../shared/direction';
 import { evaluateOrb } from './setups/orb';
 import { evaluatePullback } from './setups/pullback';
 import type { SymbolState } from './stateMachine';

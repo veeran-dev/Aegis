@@ -44,7 +44,9 @@ export type ExitReason =
   | 'VWAP_LOST'
   | 'TIME_STOP'
   | 'NEWS'
-  | 'TRAIL';
+  | 'TRAIL'
+  /** The protective stop could not be placed, so the position was closed at market. */
+  | 'UNPROTECTED';
 
 export interface Position {
   id: string;
