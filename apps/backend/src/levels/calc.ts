@@ -41,23 +41,28 @@ export function computePivots(
 
 /**
  * Swing highs and lows: a high above the `span` days on each side, and a low
- * below them. Returns the values sorted ascending (duplicates removed).
+ * below them. Each list is sorted ascending with duplicates removed.
  */
-export function findSwings(daily: readonly Bar[], span: number): number[] {
-  const swings = new Set<number>();
+export function findSwings(
+  daily: readonly Bar[],
+  span: number,
+): { highs: number[]; lows: number[] } {
+  const highs = new Set<number>();
+  const lows = new Set<number>();
   for (let i = span; i < daily.length - span; i += 1) {
     const neighbours = [
       ...daily.slice(i - span, i),
       ...daily.slice(i + 1, i + 1 + span),
     ];
     if (neighbours.every((bar) => daily[i].high > bar.high)) {
-      swings.add(daily[i].high);
+      highs.add(daily[i].high);
     }
     if (neighbours.every((bar) => daily[i].low < bar.low)) {
-      swings.add(daily[i].low);
+      lows.add(daily[i].low);
     }
   }
-  return [...swings].sort((a, b) => a - b);
+  const ascending = (values: Set<number>) => [...values].sort((a, b) => a - b);
+  return { highs: ascending(highs), lows: ascending(lows) };
 }
 
 /** Wilder ATR over `bars`, or undefined if there are not enough bars. */
@@ -179,6 +184,7 @@ export function buildLevelsSnapshot(
   }
 
   const previous = daily[daily.length - 1];
+  const swings = findSwings(daily, swingSpan);
   const pivots = computePivots(previous.high, previous.low, previous.close);
   const snapshot: LevelsSnapshot = {
     symbol: input.symbol,
@@ -187,7 +193,9 @@ export function buildLevelsSnapshot(
     pdl: previous.low,
     pdc: previous.close,
     ...pivots,
-    dailySwings: findSwings(daily, swingSpan),
+    dailySwings: [...swings.highs, ...swings.lows].sort((a, b) => a - b),
+    swingHighs: swings.highs,
+    swingLows: swings.lows,
     atrDaily,
     atr5: input.atr5,
     dailyEma20: ema.last,

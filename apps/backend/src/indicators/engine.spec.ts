@@ -2,6 +2,7 @@ import { InProcessBus } from '../bus/inProcessBus';
 import type { AnyEnvelope, TypedEnvelope } from '../bus/envelope';
 import type { BusEventType } from '../bus/events';
 import { SimClock } from '../clock/simClock';
+import { marketConfig } from '../config/market';
 import { MemoryCandleRepository } from '../market-data/candleRepository';
 import type { Candle } from '../types/candle';
 import { sessionCandles } from '../../test/factories/candle';
@@ -123,14 +124,14 @@ describe('IndicatorEngine', () => {
     expect(JSON.stringify(actual)).toBe(JSON.stringify(expected));
   });
 
-  it('serves the last n snapshots and caps history at 50', async () => {
+  it('serves the last n snapshots and caps history at the configured size', async () => {
     const { clock, engine, marketBus } = await setup();
     await engine.start(['NSE:TCS']);
     const live = sessionCandles({
       date: TODAY,
       timeframe: '5m',
       seed: 5,
-      count: 60,
+      count: 75,
     });
 
     for (const candle of live) {
@@ -141,8 +142,10 @@ describe('IndicatorEngine', () => {
 
     const last10 = engine.getHistory('NSE:TCS', '5m', 10);
     expect(last10).toHaveLength(10);
-    expect(last10[9].ts).toEqual(live[59].end);
-    expect(engine.getHistory('NSE:TCS', '5m', 1_000)).toHaveLength(50);
+    expect(last10[9].ts).toEqual(live[74].end);
+    expect(engine.getHistory('NSE:TCS', '5m', 1_000)).toHaveLength(
+      marketConfig.indicators.historySize,
+    );
     expect(engine.getHistory('NSE:OTHER', '5m', 5)).toEqual([]);
   });
 

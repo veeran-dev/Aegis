@@ -10,8 +10,19 @@ export const rules = deepFreeze({
     lunch: ['12:00', '13:00'],
     cutoff: '14:45',
     squareOff: '15:15',
+    /** Level breakout and pullback setups stop at 14:30 (rules sections 6.2, 6.3). */
+    setupEnd: '14:30',
   },
-  regime: { minNiftyMovePct: 0.25, shockPct15m: 1.5, sidewaysSizeMult: 0.5 },
+  regime: {
+    minNiftyMovePct: 0.25,
+    shockPct15m: 1.5,
+    sidewaysSizeMult: 0.5,
+    /** Pause after a Nifty shock candle (rules G8). */
+    shockPauseMinutes: 15,
+    /** |news score| at or above this lets a stock trade against the regime (R1-X). */
+    newsExceptionScore: 0.5,
+    newsExceptionSizeMult: 0.5,
+  },
   cpr: { narrowPct: 0.25, widePct: 0.75 },
   orb: {
     maxGapPct: 2,
@@ -19,6 +30,8 @@ export const rules = deepFreeze({
     maxOrAtrFrac: 0.3,
     maxChaseAtr: 0.5,
     minVolRatio: 1.5,
+    /** Entry order stays valid for this many candles. */
+    validCandles: 2,
   },
   breakout: {
     closeBeyondAtr: 0.1,
@@ -27,6 +40,12 @@ export const rules = deepFreeze({
     mode: 'RETEST',
     retestCandles: 3,
     stopAtr: 0.5,
+    /** Entry offset beyond the level in RETEST mode, in ATR5. */
+    retestOffsetAtr: 0.1,
+    /** A level counts as "tested" when a candle came this close, in ATR5. */
+    testToleranceAtr: 0.1,
+    /** Validity of the BREAK-mode buy-stop, in candles. */
+    breakValidCandles: 2,
   },
   pullback: {
     trendCandles: 6,
@@ -37,6 +56,7 @@ export const rules = deepFreeze({
     triggerVolRatio: 1.2,
     rsiMin: 40,
     rsiMax: 65,
+    validCandles: 1,
   },
   filters: {
     rsiMax: 72,
@@ -58,6 +78,10 @@ export const rules = deepFreeze({
     trailCandles: 2,
     trailEmaAtr: 0.2,
     newsExitScore: 0.5,
+  },
+  engine: {
+    /** Wait this long for every symbol's candle before ranking signals. */
+    batchWindowMs: 2000,
   },
   atr: { period: 14 },
   ema: { fast: 9, slow: 20 },

@@ -25,3 +25,9 @@ export function parseHhmm(hhmm: string): number {
   if (!match) throw new RangeError(`Invalid HH:MM time: ${hhmm}`);
   return Number(match[1]) * 60 + Number(match[2]);
 }
+
+/** Minutes after midnight IST (fractions of a minute are kept). */
+export function istMinutesOfDay(date: Date): number {
+  const local = date.getTime() + IST_OFFSET_MS;
+  return (((local % DAY_MS) + DAY_MS) % DAY_MS) / 60_000;
+}

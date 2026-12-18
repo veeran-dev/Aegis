@@ -17,7 +17,8 @@ export interface RuleEvaluation {
   symbol: string;
   ts: Date;
   layer: RuleLayer;
-  regime: Regime;
+  /** Undefined when the Nifty regime was not available. */
+  regime?: Regime;
   bias: Bias;
   setupTried: string[];
   results: RuleResult[];

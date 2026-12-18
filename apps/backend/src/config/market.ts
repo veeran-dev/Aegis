@@ -16,7 +16,8 @@ export const marketConfig = deepFreeze({
     retries: 2,
     retryDelayMs: 5_000,
   },
-  indicators: { historySize: 50, seedDays: 2 },
+  /** One full session of 5m candles, so rules can see all of today. */
+  indicators: { historySize: 75, seedDays: 2 },
   levels: {
     /** Daily candles loaded per symbol. */
     dailyHistoryCandles: 60,

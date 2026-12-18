@@ -1,0 +1,263 @@
+import { istAt } from '../../test/factories/signals';
+import {
+  exampleOneInput,
+  exampleOneWindow,
+  levels,
+  snapshot5m,
+} from '../../test/factories/signals';
+import { evaluateStock } from './evaluate';
+
+describe('rules section 13, Example 1: VWAP pullback long', () => {
+  it('produces entry 500.65, stop 497.70, T1 503.60, T2 505.50 to the tick', () => {
+    const { signal, evaluation } = evaluateStock(exampleOneInput());
+
+    expect(evaluation.outcome).toBe('SIGNAL');
+    expect(signal).toMatchObject({
+      symbol: 'NSE:TCS',
+      side: 'BUY',
+      setup: 'VWAP_PULLBACK',
+      entryType: 'STOP',
+      entry: 500.65,
+      stopLoss: 497.7,
+      riskPerShare: 2.95,
+      t1: 503.6,
+      t2: 505.5,
+      sizeMultiplier: 1,
+      regime: 'TREND_UP',
+      rulesVersion: 'v1',
+    });
+    // buy-stop valid for one candle after the 11:00 close
+    expect(signal?.validUntil).toEqual(istAt('11:05:00'));
+  });
+
+  it("records every layer's rule IDs in the signal", () => {
+    const { signal } = evaluateStock(exampleOneInput());
+
+    const ids = new Set(signal?.rules.map((r) => r.id));
+    for (const id of [
+      'G1',
+      'G2',
+      'G3',
+      'G4',
+      'G5',
+      'G6',
+      'G7',
+      'G8',
+      'R1',
+      'C1',
+      'C2',
+      'C3',
+      'C4',
+      'C5',
+      'C6',
+      'C7',
+      'S1',
+      'S2',
+      'S3',
+      'S4',
+      'S5',
+      'T1',
+      'T2',
+      'T3',
+      'F1',
+      'F2',
+      'F3',
+      'F4',
+      'F5',
+      'F6',
+      'F7',
+      'F8',
+    ]) {
+      expect(ids).toContain(id);
+    }
+    expect(signal?.rules.every((r) => r.passed || !r.required)).toBe(true);
+  });
+
+  it('ranks by volRatio x room-to-T2 in R x (1 + |news|)', () => {
+    const result = evaluateStock(exampleOneInput({ newsScore: 0.2 }));
+
+    // volRatio 1.4, T2 = (505.50 - 500.65) / 2.95 R
+    expect(result.score).toBeCloseTo(1.4 * (4.85 / 2.95) * 1.2, 6);
+  });
+
+  it('skips the setup when the trigger candle is not strong enough (C6 boundary)', () => {
+    const window = exampleOneWindow();
+    const trigger = { ...window[11], volRatio: 1.19 };
+    const input = exampleOneInput({
+      window: [...window.slice(0, 11), trigger],
+      snapshot: trigger,
+    });
+
+    const { signal, evaluation } = evaluateStock(input);
+
+    expect(signal).toBeUndefined();
+    expect(evaluation.reason).toBe('no setup fired');
+    expect(evaluation.results.find((r) => r.id === 'C6')?.passed).toBe(false);
+  });
+});
+
+describe('rules section 13, Example 2: ORB skipped', () => {
+  it('fails A2 when the opening range is too wide (28 vs allowed 5-12)', () => {
+    const candle = snapshot5m('09:50', {
+      close: 1_215,
+      high: 1_216,
+      low: 1_205,
+      open: 1_208,
+      vwap: 1_200,
+      volRatio: 2,
+      atr14: 4,
+      ema9: 1_205,
+      ema20: 1_200,
+    });
+    const input = exampleOneInput({
+      snapshot: candle,
+      window: [candle],
+      levels: levels({
+        orh: 1_210,
+        orl: 1_182,
+        orSize: 28,
+        atrDaily: 40,
+        gapPct: 0.5,
+        pdh: 1_300,
+        zones: [1_100, 1_300],
+      }),
+    });
+
+    const { signal, evaluation } = evaluateStock(input);
+
+    expect(signal).toBeUndefined();
+    const a2 = evaluation.results.find((r) => r.id === 'A2');
+    expect(a2?.passed).toBe(false);
+    expect(a2?.detail).toContain('5');
+    expect(a2?.detail).toContain('12');
+  });
+});
+
+describe('rules section 13, Example 3: stop too wide', () => {
+  it('skips with S4 when the level-breakout risk (2.80) exceeds 1.5 x ATR5 (2.40)', () => {
+    // BREAK mode is not the default, so build the candidate through the stop
+    // layer directly with the example's numbers.
+    const { computeStop } = jest.requireActual(
+      './layers/stop',
+    ) as typeof import('./layers/stop');
+    const { directionOf } = jest.requireActual(
+      './setups/mirror',
+    ) as typeof import('./setups/mirror');
+
+    const outcome = computeStop(directionOf('BUY'), 820, 818, 1.6, 0.05, {
+      buffer: 0.5 * 1.6,
+    });
+
+    expect(outcome.ok).toBe(false);
+    const s4 = outcome.results.find((r) => r.id === 'S4');
+    expect(s4?.passed).toBe(false);
+    expect(s4?.detail).toContain('2.8'); // risk 820 - 817.20
+    expect(s4?.detail).toContain('2.4');
+  });
+});
+
+describe('evaluateStock layer ordering and skip reasons', () => {
+  it('skips a dirty snapshot first', () => {
+    const base = exampleOneInput();
+    const dirty = { ...base.snapshot, dirty: true };
+
+    const { evaluation } = evaluateStock({ ...base, snapshot: dirty });
+
+    expect(evaluation).toMatchObject({
+      outcome: 'SKIPPED',
+      reason: 'dirty snapshot, evaluation skipped',
+      layer: 0,
+    });
+  });
+
+  it('records and stops when the symbol is not IDLE', () => {
+    const { evaluation } = evaluateStock(
+      exampleOneInput({ machineState: 'IN_POSITION' }),
+    );
+
+    expect(evaluation.reason).toBe('symbol state IN_POSITION');
+    expect(evaluation.results).toEqual([]);
+  });
+
+  it('stops at layer 0 and lists every failed gate', () => {
+    const base = exampleOneInput();
+
+    const { evaluation } = evaluateStock({
+      ...base,
+      gates: { ...base.gates, killSwitch: true, feed: 'DEGRADED' },
+    });
+
+    expect(evaluation.layer).toBe(0);
+    expect(evaluation.reason).toBe('gates failed: G1,G2');
+    expect(evaluation.results.filter((r) => r.id.startsWith('G'))).toHaveLength(
+      8,
+    );
+  });
+
+  it('skips at layer 1 when the Nifty regime is not available', () => {
+    const { evaluation } = evaluateStock(
+      exampleOneInput({ regime: undefined }),
+    );
+
+    expect(evaluation).toMatchObject({
+      layer: 1,
+      reason: 'Nifty regime unavailable',
+    });
+    expect(evaluation.regime).toBeUndefined();
+  });
+
+  it('skips at layer 2 when the regime forbids the bias', () => {
+    const { evaluation } = evaluateStock(
+      exampleOneInput({ regime: 'TREND_DOWN', bias: 'LONG' }),
+    );
+
+    expect(evaluation).toMatchObject({ layer: 2, outcome: 'SKIPPED' });
+    expect(evaluation.bias).toBe('NONE');
+  });
+
+  it('rejects a trade whose stop is too wide at layer 5 without tightening it', () => {
+    // ATR5 2.0: zone [497.5, 499.5], max risk 3.0. Pullback low 497.6 gives a
+    // stop at 497.4 (buffer 0.2) and a risk of 3.25.
+    const window = exampleOneWindow().map((c, i) => ({
+      ...c,
+      atr14: 2,
+      ema9: 499.1,
+      ema20: 497.9,
+      low: i === 8 ? 497.6 : c.low,
+    }));
+
+    const { evaluation } = evaluateStock(
+      exampleOneInput({ window, snapshot: window[11] }),
+    );
+
+    expect(evaluation.reason).toBe('stop rejected: S4');
+    expect(evaluation.layer).toBe(5);
+  });
+
+  it('fails at layer 4 and lists the failing filters', () => {
+    const window = exampleOneWindow();
+    const hot = { ...window[11], rsi14: 64 };
+    const input = exampleOneInput({
+      window: [...window.slice(0, 11), hot],
+      snapshot: hot,
+      newsScore: -0.4,
+    });
+
+    const { evaluation, signal } = evaluateStock(input);
+
+    expect(signal).toBeUndefined();
+    expect(evaluation).toMatchObject({
+      layer: 4,
+      reason: 'filters failed: F4',
+    });
+  });
+
+  it('halves the size in a SIDEWAYS regime and only allows the pullback setup', () => {
+    const { signal, evaluation } = evaluateStock(
+      exampleOneInput({ regime: 'SIDEWAYS' }),
+    );
+
+    expect(signal?.sizeMultiplier).toBe(0.5);
+    expect(evaluation.setupTried).toEqual(['VWAP_PULLBACK']);
+  });
+});

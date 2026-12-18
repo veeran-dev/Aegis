@@ -16,7 +16,12 @@ export interface LevelsSnapshot {
   r2: number;
   s1: number;
   s2: number;
+  /** Swing highs and lows combined, sorted. */
   dailySwings: number[];
+  /** Daily pivot highs (resistance candidates for breakouts). */
+  swingHighs: number[];
+  /** Daily pivot lows (support candidates for breakdowns). */
+  swingLows: number[];
   atrDaily: number;
   /** Previous day's 5m ATR14; the estimate used to merge levels into zones. */
   atr5: number;

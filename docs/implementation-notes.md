@@ -50,3 +50,38 @@ ambiguous. Review these; none of them changes a risk limit.
 ## Persistence conventions
 - Candles, snapshots: persist, then emit. A database failure raises `system.alert` but still emits.
 - `candles` upsert never lets a live candle overwrite a backfilled one.
+
+## Signal engine (M3)
+Decisions confirmed with the owner: Nifty VWAP = mean typical price of the index; signals are
+batched per candle and ranked; Setup B RETEST = LIMIT right after the breakout candle; tick size,
+sectors and the event calendar are static config (`config/instruments.ts`).
+
+- **Order of layers** is exactly `state -> L0 gates -> L1 regime -> L2 bias -> L3 setups -> L5 stop
+  -> L6 targets -> L4 filters`; `rule.evaluated` is emitted for every evaluation with all results.
+- **Batching:** snapshots of one candle are collected until every enabled stock and the index have
+  reported (and their 15m on quarter hours) or 2 s pass; then bias/regime update first, stocks are
+  evaluated in symbol order, and signals are emitted best score first
+  (`volRatio x roomToT2InR x (1 + |news|)`). This also guarantees the 15m bias/regime is fresh on
+  15m boundaries, where the 5m and 15m snapshots arrive back to back.
+- **Re-emitted (repaired) snapshots never trigger an evaluation**; a dirty 5m snapshot is skipped
+  with a logged reason and a dirty 15m snapshot does not update the bias or regime.
+- **Added rule parameters** that the rule text states in prose (all in `config/rules.ts`):
+  `time.setupEnd` 14:30 (B and C setups), `regime.shockPauseMinutes`, `regime.newsExceptionScore`
+  and size (R1-X), `orb.validCandles` 2, `pullback.validCandles` 1, `breakout.retestOffsetAtr`,
+  `breakout.testToleranceAtr`, `breakout.breakValidCandles` 2, `engine.batchWindowMs`.
+- **Setup B stop:** `L - 0.5 x ATR5` is the structure with a 0.5 ATR buffer (not an additional
+  buffer on top), matching rules section 8 and Example 3.
+- **B3 "tested":** an earlier candle today reached within `0.1 x ATR5` of the level and no earlier
+  candle closed beyond it.
+- **F8 "previous candle":** the candle that just closed (the signal candle) is checked for a spike.
+- **F5, S5:** spread/depth and the 0.3%-1.5% stop-distance limits need the order quantity or are the
+  risk manager's `SPREAD_CHECK` / `MIN|MAX_STOP_DISTANCE`; the engine records them as informational
+  results. **F6** passes when a symbol's sector is unknown. S6, S7, T4 and M1-M10 belong to
+  execution (`ruleOwnership.ts`; a test checks every rule ID in `docs/rules.md` is implemented or owned).
+- `indicators.historySize` is 75 (one full session) so rules can see all of today.
+- `LevelsSnapshot` gained `swingHighs` / `swingLows` (breakout levels need the highs only).
+- `RuleEvaluation.regime` is optional (the Nifty regime may not exist yet).
+- Short setups are generated from the long rules through `setups/mirror.ts`; a property test
+  mirrors every long scenario and requires identical rule outcomes and mirrored prices.
+- The engine is not started by the app yet (the orchestrator does that in M8) and the news score is
+  neutral until M6.

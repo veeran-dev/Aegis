@@ -73,7 +73,7 @@ describe('findSwings', () => {
   it('finds highs and lows that beat two days on each side, sorted', () => {
     // highs at index 2 (15) and 6 (20); lows 5 below them are not swing lows
     // because their neighbours have lower lows. Index 4 (11) is a swing low (6).
-    expect(findSwings(bars, 2)).toEqual([6, 15, 20]);
+    expect(findSwings(bars, 2)).toEqual({ highs: [15, 20], lows: [6] });
   });
 
   it('ignores the first and last `span` days and equal values', () => {
@@ -83,8 +83,8 @@ describe('findSwings', () => {
       close: 7,
     }));
 
-    expect(findSwings(flat, 2)).toEqual([]);
-    expect(findSwings(bars.slice(0, 4), 2)).toEqual([]);
+    expect(findSwings(flat, 2)).toEqual({ highs: [], lows: [] });
+    expect(findSwings(bars.slice(0, 4), 2)).toEqual({ highs: [], lows: [] });
   });
 });
 
@@ -156,6 +156,8 @@ describe('buildLevelsSnapshot', () => {
       dailyTrend: 'FLAT',
       dayType: 'TREND_LIKELY',
       dailySwings: [],
+      swingHighs: [],
+      swingLows: [],
       zones: [95, 100, 105, 110, 115],
     });
     expect(snapshot.orh).toBeUndefined();
