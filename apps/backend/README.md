@@ -64,7 +64,7 @@ npm run migrate
 Trading-pipeline settings (all optional except `DATABASE_URL`):
 `TRADING_MODE` (`paper` by default; `live` also requires `CONFIRM_LIVE=yes`),
 `LOG_LEVEL` and `EVENT_SPILL_DIR` (local fallback file for events while the
-database is unreachable). Design and milestones: [docs/modules.md](../../docs/modules.md).
+database is unreachable). Design and milestones: [docs/modules.md](../../docs/modules.md). Setup, daily use and reading results: [docs/user-manual.md](../../docs/user-manual.md).
 
 ### Fundamental analysis
 
