@@ -1,6 +1,13 @@
 import type { Position } from './order';
 import type { Signal } from './signal';
 
+/** An approved signal whose entry order has not filled yet; it still holds a slot. */
+export interface PendingEntry {
+  signalId: string;
+  symbol: string;
+  expiresAt: Date;
+}
+
 export interface AccountState {
   /** Starting capital for the day. */
   capital: number;
@@ -8,6 +15,8 @@ export interface AccountState {
   realizedPnl: number;
   unrealizedPnl: number;
   openPositions: Position[];
+  /** Approved but unfilled entries; they count against position and trade limits. */
+  pending: PendingEntry[];
   tradesToday: number;
   lossesInARow: number;
   killSwitch: boolean;

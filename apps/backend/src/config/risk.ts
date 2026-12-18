@@ -22,12 +22,14 @@ export const riskConfig = deepFreeze({
   minRewardRisk: 1.5,
   maxEntryDeviationPct: 0.005,
   maxSpreadPct: 0.001,
+  /** Visible depth on the side we trade against must be at least this multiple of the quantity. */
+  depthMultiple: 3,
   circuitBufferPct: 0.02,
   signalFreshCandles: 1,
   symbolCooldownMinutes: 15,
   highImpactNewsLookbackMinutes: 30,
   /** Feed DOWN for this long with open positions trips the kill switch. */
-  feedDownKillSwitchSeconds: 120,
+  feedDownKillSwitchSeconds: 60,
   /** Repeated broker rejections that trip the kill switch. */
   maxBrokerRejections: 3,
 });

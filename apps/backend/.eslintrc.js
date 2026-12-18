@@ -31,7 +31,8 @@ const MARKET_DATA_PIPELINE_FILES = [
 ].map((name) => `src/market-data/${name}.ts`);
 
 const noDateNow = {
-  selector: "CallExpression[callee.object.name='Date'][callee.property.name='now']",
+  selector:
+    "CallExpression[callee.object.name='Date'][callee.property.name='now']",
   message: 'Use the injected Clock instead of Date.now().',
 };
 const noNewDate = {
@@ -48,7 +49,7 @@ module.exports = {
   parser: '@typescript-eslint/parser',
   parserOptions: {
     project: 'tsconfig.json',
-    tsconfigRootDir : __dirname, 
+    tsconfigRootDir: __dirname,
     sourceType: 'module',
   },
   plugins: ['@typescript-eslint/eslint-plugin'],
@@ -108,10 +109,14 @@ module.exports = {
                   '@google/*',
                   '@langchain/*',
                   'ai',
-                  '**/news',
-                  '**/news/*',
+                  // The News module itself (shared types under src/types are fine).
+                  '../news',
+                  '../news/*',
+                  '../../news',
+                  '../../news/*',
                 ],
-                message: 'LLM clients are forbidden in risk-manager and execution.',
+                message:
+                  'LLM clients are forbidden in risk-manager and execution.',
               },
             ],
           },

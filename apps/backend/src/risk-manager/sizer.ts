@@ -1,0 +1,52 @@
+import type { RiskConfig } from '../config/risk';
+import type { AccountState } from '../types/risk';
+import type { Signal } from '../types/signal';
+
+export interface SizeBreakdown {
+  /** Final quantity: the smallest of the three caps (0 if any cap is 0). */
+  quantity: number;
+  byRisk: number;
+  byValue: number;
+  byMargin: number;
+  /** Per-share loss used for sizing: |entry - stop|, never the signal's own claim. */
+  riskPerShare: number;
+}
+
+const floorSafe = (value: number): number =>
+  Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+
+/**
+ * Position size: the smallest of what the risk budget, the maximum position
+ * value and the available margin allow.
+ *
+ *   byRisk   = floor(capital x riskPct x sizeMultiplier / riskPerShare)
+ *   byValue  = floor(capital x maxPositionValuePct / entry)
+ *   byMargin = floor(availableMargin / (entry x marginFactor))
+ *
+ * The per-share risk is recomputed from entry and stop, and the size
+ * multiplier is clamped to [0, 1], so no signal can enlarge its own size.
+ */
+export function positionSize(
+  signal: Pick<Signal, 'entry' | 'stopLoss' | 'sizeMultiplier'>,
+  account: Pick<AccountState, 'capital' | 'availableMargin'>,
+  cfg: RiskConfig,
+): SizeBreakdown {
+  const riskPerShare = Math.abs(signal.entry - signal.stopLoss);
+  const multiplier = Math.min(1, Math.max(0, signal.sizeMultiplier));
+  const byRisk = floorSafe(
+    (account.capital * cfg.riskPerTradePct * multiplier) / riskPerShare,
+  );
+  const byValue = floorSafe(
+    (account.capital * cfg.maxPositionValuePct) / signal.entry,
+  );
+  const byMargin = floorSafe(
+    account.availableMargin / (signal.entry * cfg.marginFactor),
+  );
+  return {
+    quantity: Math.min(byRisk, byValue, byMargin),
+    byRisk,
+    byValue,
+    byMargin,
+    riskPerShare,
+  };
+}

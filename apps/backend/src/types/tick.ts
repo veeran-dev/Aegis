@@ -9,6 +9,9 @@ export interface NormalizedTick {
   bestAsk?: number;
   buyQty: number;
   sellQty: number;
+  /** Quantity visible in the 5-level order book (buy side / sell side). */
+  depthBuyQty?: number;
+  depthSellQty?: number;
   /**
    * Exchange-reported session open/high/low (absent when the packet has none
    * or the exchange reports 0). The high and low let candle builders catch

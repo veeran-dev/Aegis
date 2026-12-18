@@ -85,3 +85,35 @@ sectors and the event calendar are static config (`config/instruments.ts`).
   mirrors every long scenario and requires identical rule outcomes and mirrored prices.
 - The engine is not started by the app yet (the orchestrator does that in M8) and the news score is
   neutral until M6.
+
+## Risk manager (M4)
+- **All checks always run**; a rejection lists every failed check, and `QTY_POSITIVE` is the last one.
+  Checks: KILL_SWITCH, DAILY_LOSS_LIMIT, MAX_TRADES_DAY, MAX_OPEN_POSITIONS, ONE_POSITION_PER_SYMBOL,
+  LOSS_STREAK, TIME_WINDOW, STOP_LOSS_PRESENT, MIN/MAX_STOP_DISTANCE, MIN_REWARD_RISK, RISK_PER_TRADE,
+  MAX_POSITION_VALUE, MARGIN_AVAILABLE, PRICE_SANITY, SPREAD_CHECK, DEPTH_CHECK, CIRCUIT_CHECK,
+  ASM_GSM, HIGH_IMPACT_NEWS, SIGNAL_FRESH, COOLDOWN, FEED_HEALTH.
+- **Added beyond the spec table:** `DEPTH_CHECK` (the depth half of rule F5, which needs the quantity
+  the signal engine does not have) and a consistency rule inside `STOP_LOSS_PRESENT`: the signal's
+  `riskPerShare` must equal `|entry - stop|`. Sizing always uses the recomputed risk and clamps
+  `sizeMultiplier` to [0, 1], so a signal can never enlarge its own size.
+- **Pending approvals:** an approved signal holds a slot (open positions, trades, symbol) until its
+  position opens, `signal.expired`, a cancelled/rejected ENTRY order, or `validUntil`. Without this,
+  two signals decided back to back could together exceed MAX_OPEN_POSITIONS. `AccountState.pending` was added.
+- **Fail closed:** unknown margin, missing quote, missing bid/ask, unknown circuit limits, unknown feed
+  state all reject. **Circuit limits are not in the tick stream**, so until the orchestrator loads them
+  (Kite quote API via `TickQuoteCache.setCircuits`, or the PaperBroker in M5) every signal is rejected by
+  `CIRCUIT_CHECK`. This is deliberate; say so if you would rather skip that check in paper mode.
+- **Kill switch:** trips on daily loss (realized + unrealized >= 2% of capital), loss streak (3),
+  repeated broker rejections (3 distinct orders), feed DOWN for 60 s with an open position
+  (`feedDownKillSwitchSeconds` was changed from my placeholder 120 to the spec's 60), or `tripManually`.
+  It is persisted in `daily_state` (the SQL upsert can only turn it on), restored and re-announced after
+  a restart, and has no off switch. The README's "manual flag file" is not implemented; `tripManually` is
+  the hook an operator endpoint can call in M8.
+- Read ports for market data: `TickQuoteCache` (from `tick` events), `ConfigRestrictedList`
+  (`config/restricted.ts`, ASM/GSM list maintained by hand), `MarginProvider` (Execution/broker, M5).
+- `NormalizedTick` gained `depthBuyQty` / `depthSellQty` (5-level book totals).
+- ESLint: the risk/execution LLM ban now targets the `news` *module* only, so shared types under
+  `src/types` can still be imported. A static test also checks the module has no LLM/News/broker
+  imports, no override/force/bypass switch, and no way to clear the kill switch.
+- `risk.approved`/`risk.rejected` carry `correlationId = signal.id`; the Logger table writers
+  (`signals`, `risk_decisions`, ...) are still to be added with the orchestrator.

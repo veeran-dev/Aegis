@@ -28,6 +28,10 @@ export function toNormalizedTick(event: KiteTickEvent): NormalizedTick | null {
   const bestAsk = bestPrice(event.depth?.sell);
   if (bestBid !== undefined) tick.bestBid = bestBid;
   if (bestAsk !== undefined) tick.bestAsk = bestAsk;
+  if (event.depth) {
+    tick.depthBuyQty = totalQuantity(event.depth.buy);
+    tick.depthSellQty = totalQuantity(event.depth.sell);
+  }
   const ohlc = event.quote?.ohlc;
   if (ohlc && ohlc.open > 0) tick.dayOpen = ohlc.open;
   if (ohlc && ohlc.high > 0) tick.dayHigh = ohlc.high;
@@ -40,4 +44,8 @@ function bestPrice(
 ): number | undefined {
   const top = levels?.[0];
   return top && top.quantity > 0 && top.price > 0 ? top.price : undefined;
+}
+
+function totalQuantity(levels: ReadonlyArray<{ quantity: number }>): number {
+  return levels.reduce((sum, level) => sum + level.quantity, 0);
 }

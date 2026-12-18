@@ -45,6 +45,8 @@ describe('toNormalizedTick', () => {
       dayOpen: 3_240,
       dayHigh: 3_260,
       dayLow: 3_235,
+      depthBuyQty: 10,
+      depthSellQty: 7,
     });
   });
 
