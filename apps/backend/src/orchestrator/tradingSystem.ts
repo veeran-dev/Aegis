@@ -68,6 +68,8 @@ export interface TradingSystemDeps {
   recovery?: OpenPositionReader;
   /** News is optional: without all three, signals see a neutral score. */
   news?: { source: AnnouncementSource; llm: LlmClient; store: ScoreStore };
+  /** Runs after the session is wound down (for example the analytics ETL). */
+  onDayEnded?: () => Promise<void>;
   /** Waits for rate limits; defaults to Clock timers (tests pass an instant one). */
   sleep?: (ms: number) => Promise<void>;
 }
@@ -253,6 +255,13 @@ export function createTradingSystem(deps: TradingSystemDeps) {
       executor.stop();
       await pipeline.stop();
       await this.settle();
+      try {
+        await deps.onDayEnded?.();
+      } catch (error) {
+        logger.error('End-of-day task failed', {
+          reason: error instanceof Error ? error.message : String(error),
+        });
+      }
     },
 
     async settle(): Promise<void> {

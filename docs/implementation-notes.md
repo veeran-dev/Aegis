@@ -151,3 +151,12 @@ Not done in M8 (needs M7 schema work): domain table writers (signals, risk_decis
 - Migration 005 adds `news_scores.raw_response` (audit).
 - `npm run news:eval` scores `src/news/evalSet.ts` with the real model. The 24 cases are hand-written starters; replace them with ~50 real filings you have labelled before trusting the accuracy number.
 - Not done: company context (market cap, revenue) is not passed to the prompt yet; BSE feed not implemented (NSE only); NSE may block server requests, which only means no news (logged, neutral).
+
+## M7 Analytics
+
+- `logger/DomainWriter` writes `signals`, `risk_decisions`, `orders`, `positions`, `rule_evaluations` from bus events, serialised in event order. A failed write is logged, never thrown. Positions/orders of manual (non-UUID) signals are skipped (FK).
+- `src/analytics/`: pure `computeCosts`/`ratesFor` (effective-dated rates in `config/costs.ts`), `buildTradeFact` (R, slippage, MAE/MFE, time/news/alignment buckets), `summarize`, `equityCurve`, `maxDrawdown`, `dailySharpe`, `breakdown`. `AnalyticsEtl.runDay` rebuilds one day's rows in `analytics.trade_facts` in one transaction (migration 006). It runs automatically after the 15:30 wind-down and on demand via `POST /api/analytics/etl?date=&mode=`.
+- API (in the same Nest app): `GET /api/analytics/{summary,equity,breakdown?by=,trades}` with `mode, from, to, symbol, setup` filters, validated with zod. Modes are never mixed. Dashboard: `/chart/dashboard.html`.
+- Decisions: gross P&L is the executor's `realizedPnl` (it already handles partial exits); regime and news bucket come from the stored signal, so there is no look-ahead; the STOP exit slippage uses the stop in force at close, so breakeven stops are not counted as slippage.
+- Verify `config/costs.ts` against your broker's charges page before reading net P&L.
+- Not built: Fastify/React/Vite (Nest + a static page instead), read-only DB role, `signal_facts` funnel, trade replay chart, backtest runs, daily_state cash-flow rows, materialised views.

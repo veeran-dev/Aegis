@@ -27,6 +27,9 @@ import { AnthropicClient } from '../news/anthropicClient';
 import { NseAnnouncementSource } from '../news/nseSource';
 import { PgScoreStore } from '../news/pgScoreStore';
 import { newsConfig } from '../config/news';
+import { DomainWriter } from '../logger/domainWriter';
+import { AnalyticsService } from '../analytics/analytics.service';
+import { istDate } from '../clock/ist';
 import { PgDailyStateStore } from '../risk-manager/dailyStateStore';
 import { createTradingSystem, type TradingSystem } from './tradingSystem';
 
@@ -56,11 +59,13 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
   private starting?: Promise<void>;
   private unsubscribe?: () => void;
   private logger?: AppLogger;
+  private domainWriter?: DomainWriter;
 
   constructor(
     private readonly collector: MarketDataCollector,
     private readonly marketData: MarketDataService,
     private readonly history: KiteHistoricalSource,
+    private readonly analytics: AnalyticsService,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -90,8 +95,14 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
       );
     }
 
+    const domainWriter = new DomainWriter(pool, env.mode, logger);
+    this.domainWriter = domainWriter;
     const system = createTradingSystem({
       clock,
+      onDayEnded: async () => {
+        await domainWriter.settle();
+        await this.analytics.runDay(istDate(clock.now()), env.mode);
+      },
       logger,
       mode: env.mode,
       watchlist,
@@ -118,6 +129,7 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
     }
     this.system = system;
 
+    domainWriter.attach(system.hub);
     this.eventLogger = new EventLogger(
       clock,
       new PgEventSink(pool),
@@ -150,6 +162,7 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
   async onApplicationShutdown(): Promise<void> {
     this.unsubscribe?.();
     await this.system?.endDay();
+    await this.domainWriter?.settle();
     await this.eventLogger?.stop();
     await this.pool?.end();
   }

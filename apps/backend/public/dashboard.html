@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Trading analytics</title>
+    <style>
+      body { font: 14px system-ui, sans-serif; margin: 0; background: #0f1419; color: #e6e9ee; }
+      main { max-width: 1100px; margin: 0 auto; padding: 16px; }
+      h1 { font-size: 18px; margin: 0 0 12px; }
+      form { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+      input, select, button { background: #1a212b; color: inherit; border: 1px solid #2e3846; border-radius: 6px; padding: 6px 8px; }
+      button { cursor: pointer; }
+      .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin-bottom: 16px; }
+      .card { background: #1a212b; border-radius: 8px; padding: 10px; }
+      .card small { color: #8b97a8; display: block; }
+      .card b { font-size: 18px; }
+      .pos { color: #3fb950; } .neg { color: #f85149; }
+      table { border-collapse: collapse; width: 100%; margin-bottom: 16px; }
+      th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid #222b37; }
+      th:first-child, td:first-child { text-align: left; }
+      svg { width: 100%; height: 220px; background: #1a212b; border-radius: 8px; margin-bottom: 16px; }
+      .note { color: #d29922; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Trading analytics</h1>
+      <form id="filters">
+        <select name="mode"><option>paper</option><option>live</option><option>backtest</option></select>
+        <input type="date" name="from" title="From" />
+        <input type="date" name="to" title="To" />
+        <input name="symbol" placeholder="NSE:TCS" />
+        <input name="setup" placeholder="setup" />
+        <button type="submit">Apply</button>
+        <input type="date" id="etlDate" title="Rebuild day" />
+        <button type="button" id="etl">Rebuild day</button>
+      </form>
+      <div id="status" class="note"></div>
+      <div class="cards" id="cards"></div>
+      <svg id="chart" viewBox="0 0 1000 220" preserveAspectRatio="none"></svg>
+      <label>Breakdown by
+        <select id="by">
+          <option>setup</option><option>symbol</option><option>timeBucket</option>
+          <option>weekday</option><option>regime</option><option>alignment</option>
+          <option>newsBucket</option><option>exitReason</option><option>side</option>
+        </select>
+      </label>
+      <table id="breakdown"></table>
+      <h1>Trades</h1>
+      <table id="trades"></table>
+    </main>
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const filters = () => {
+        const params = new URLSearchParams();
+        for (const [key, value] of new FormData($('filters'))) if (value) params.set(key, value);
+        return params;
+      };
+      const get = async (path, params) => {
+        const response = await fetch(`/api/analytics/${path}?${params}`);
+        if (!response.ok) throw new Error(`${path}: HTTP ${response.status}`);
+        return response.json();
+      };
+      const num = (value, digits = 2) => (value === null || value === undefined ? '-' : Number(value).toFixed(digits));
+      const sign = (value) => (value > 0 ? 'pos' : value < 0 ? 'neg' : '');
+      const cell = (row, text, cls) => {
+        const td = row.insertCell();
+        td.textContent = text;
+        if (cls) td.className = cls;
+      };
+      const header = (table, names) => {
+        table.replaceChildren();
+        const row = table.createTHead().insertRow();
+        for (const name of names) { const th = document.createElement('th'); th.textContent = name; row.appendChild(th); }
+        return table.createTBody();
+      };
+
+      function cards(data) {
+        const s = data.summary;
+        const items = [
+          ['Trades', s.n + (s.lowSample ? ' (low sample)' : '')],
+          ['Net P&L', num(s.netPnl), sign(s.netPnl)],
+          ['Expectancy (R)', num(s.expectancyR), sign(s.expectancyR)],
+          ['Win rate', num(s.winRate * 100, 1) + '%'],
+          ['Profit factor', num(s.profitFactor)],
+          ['Avg win / loss R', `${num(s.avgWinR)} / ${num(s.avgLossR)}`],
+          ['Cost drag', s.costDrag === null ? '-' : num(s.costDrag * 100, 1) + '%'],
+          ['Slippage', num(s.totalSlippage)],
+          ['Max drawdown', `${num(data.maxDrawdown.amount)} (${num(data.maxDrawdown.pct)}%)`, 'neg'],
+          ['Losing streak', s.longestLosingStreak],
+          ['Profitable days', num(data.profitableDaysPct, 0) + '%'],
+          ['Sharpe (approx.)', num(data.dailySharpe)],
+        ];
+        $('cards').replaceChildren(...items.map(([label, value, cls]) => {
+          const div = document.createElement('div'); div.className = 'card';
+          const small = document.createElement('small'); small.textContent = label;
+          const b = document.createElement('b'); b.textContent = value; if (cls) b.className = cls;
+          div.append(small, b); return div;
+        }));
+      }
+
+      function equity(points) {
+        const svg = $('chart');
+        svg.replaceChildren();
+        if (points.length === 0) return;
+        const values = points.map((p) => p.equity);
+        const min = Math.min(...values), max = Math.max(...values);
+        const span = max - min || 1;
+        const x = (i) => (points.length === 1 ? 500 : (i / (points.length - 1)) * 1000);
+        const y = (v) => 200 - ((v - min) / span) * 180;
+        const line = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+        line.setAttribute('points', points.map((p, i) => `${x(i)},${y(p.equity)}`).join(' '));
+        line.setAttribute('fill', 'none'); line.setAttribute('stroke', '#58a6ff'); line.setAttribute('stroke-width', '2');
+        svg.appendChild(line);
+      }
+
+      async function load() {
+        $('status').textContent = '';
+        try {
+          const params = filters();
+          const [summary, curve, groups, trades] = await Promise.all([
+            get('summary', params), get('equity', params),
+            get('breakdown', new URLSearchParams([...params, ['by', $('by').value]])), get('trades', params),
+          ]);
+          cards(summary); equity(curve);
+          const body = header($('breakdown'), ['Group', 'n', 'Win %', 'Expectancy R', 'Net P&L', 'PF']);
+          for (const g of groups) {
+            const row = body.insertRow();
+            cell(row, g.key + (g.summary.lowSample ? ' *' : '')); cell(row, g.summary.n);
+            cell(row, num(g.summary.winRate * 100, 0)); cell(row, num(g.summary.expectancyR), sign(g.summary.expectancyR));
+            cell(row, num(g.summary.netPnl), sign(g.summary.netPnl)); cell(row, num(g.summary.profitFactor));
+          }
+          const tBody = header($('trades'), ['Date', 'Symbol', 'Side', 'Setup', 'Exit', 'R', 'Net P&L', 'MAE R', 'MFE R']);
+          for (const t of trades.slice().reverse().slice(0, 200)) {
+            const row = tBody.insertRow();
+            cell(row, t.tradeDate); cell(row, t.symbol); cell(row, t.side); cell(row, t.setup); cell(row, t.exitReason);
+            cell(row, num(t.rMultiple), sign(t.rMultiple)); cell(row, num(t.netPnl), sign(t.netPnl));
+            cell(row, num(t.maeR)); cell(row, num(t.mfeR));
+          }
+        } catch (error) {
+          $('status').textContent = error.message;
+        }
+      }
+
+      $('filters').addEventListener('submit', (event) => { event.preventDefault(); load(); });
+      $('by').addEventListener('change', load);
+      $('etl').addEventListener('click', async () => {
+        const date = $('etlDate').value;
+        if (!date) return;
+        const mode = new FormData($('filters')).get('mode');
+        const response = await fetch(`/api/analytics/etl?mode=${mode}&date=${date}`, { method: 'POST' });
+        $('status').textContent = response.ok ? `Rebuilt ${date}` : `Rebuild failed: HTTP ${response.status}`;
+        load();
+      });
+      load();
+    </script>
+  </body>
+</html>
