@@ -1,6 +1,32 @@
 import { deepFreeze } from './deepFreeze';
 
+export type MarketProtection =
+  | { readonly mode: 'AUTO' }
+  | { readonly mode: 'PERCENT'; readonly value: number };
+
+export function marketProtectionValue(protection: MarketProtection): number {
+  if (protection.mode === 'AUTO') return -1;
+  if (
+    protection.mode !== 'PERCENT' ||
+    !Number.isFinite(protection.value) ||
+    protection.value <= 0 ||
+    protection.value > 10
+  ) {
+    throw new Error('market protection percent must be in (0, 10]');
+  }
+  return protection.value;
+}
+
 export const executionConfig = deepFreeze({
+  marketProtection: { mode: 'AUTO' } as MarketProtection,
+  /** Paper-only approximation of Zerodha's published equity AUTO bands. */
+  paperAutoProtection: {
+    lowPriceExclusive: 100,
+    midPriceInclusive: 500,
+    lowPercent: 2,
+    midPercent: 1,
+    highPercent: 0.5,
+  },
   /** Entry stop orders are SL (stop-limit): limit this far beyond the trigger. */
   entryProtectionPct: 0.001,
   /** Retries of the protective stop before the position is closed at market. */

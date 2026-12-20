@@ -1,6 +1,10 @@
 import type { Bus } from '../bus/bus';
 import type { Cancel, Clock } from '../clock/clock';
-import { executionConfig, type ExecutionConfig } from '../config/execution';
+import {
+  executionConfig,
+  marketProtectionValue,
+  type ExecutionConfig,
+} from '../config/execution';
 import { rules } from '../config/rules';
 import type { AppLogger } from '../logger/appLogger';
 import { directionOf } from '../shared/direction';
@@ -107,6 +111,7 @@ const matchesStop = (tag: string, signalId: string) =>
  */
 export class Executor {
   private readonly config: ExecutionConfig;
+  private readonly marketProtection: number;
   private readonly positions = new Map<string, Managed>();
   private readonly signalIds = new Map<string, string>();
   private readonly manualAlerted = new Set<string>();
@@ -122,6 +127,7 @@ export class Executor {
 
   constructor(private readonly deps: ExecutorDeps) {
     this.config = deps.config ?? executionConfig;
+    this.marketProtection = marketProtectionValue(this.config.marketProtection);
   }
 
   start(): void {
@@ -548,6 +554,7 @@ export class Executor {
         directionOf(ctx.side).sign === 1 ? ('SELL' as const) : ('BUY' as const),
       quantity: qty,
       orderType: 'SL-M' as const,
+      marketProtection: this.marketProtection,
       triggerPrice: trigger,
       tag: stopTag(ctx.signalId),
     };
@@ -563,6 +570,7 @@ export class Executor {
         this.stopRequest(managed, qty, trigger),
       );
       this.recordOrder(managed, order, 'STOP');
+      await this.applyTruth(order);
     } catch (error) {
       this.alert(
         'critical',
@@ -590,6 +598,7 @@ export class Executor {
       await this.deps.gateway.modify(live.brokerOrderId, {
         quantity: qty,
         triggerPrice: trigger,
+        marketProtection: this.marketProtection,
       });
     } catch (error) {
       this.deps.logger.warn(
@@ -630,6 +639,7 @@ export class Executor {
           else
             await this.deps.gateway.modify(stop.brokerOrderId, {
               quantity: ctx.openQty - qty,
+              marketProtection: this.marketProtection,
             });
         } catch (error) {
           // The stop may just have filled: the book tells.
@@ -637,6 +647,8 @@ export class Executor {
           if (!isOpen(managed.ctx)) return;
           throw error;
         }
+        await this.syncTag(stop.tag);
+        if (!isOpen(managed.ctx)) return;
       }
       const retries = this.config.stopPlacement.retries;
       let placed = false;
@@ -648,17 +660,20 @@ export class Executor {
               directionOf(ctx.side).sign === 1
                 ? ('SELL' as const)
                 : ('BUY' as const),
-            quantity: qty,
+            quantity: Math.min(qty, managed.ctx.openQty),
             orderType: 'MARKET' as const,
+            marketProtection: this.marketProtection,
             tag: exitTag(ctx.signalId, reason),
           };
           managed.exitReasons.set(request.tag, reason);
           const order = await this.deps.gateway.ensureOrder(request);
-          this.recordOrder(
-            managed,
-            order,
-            reason === 'T1' || reason === 'TARGET' ? 'TARGET' : 'SQUARE_OFF',
-          );
+          if (order.status === 'REJECTED' || order.status === 'CANCELLED') {
+            throw new Error(
+              `exit order ${order.brokerOrderId} ${order.status}: ${
+                order.reason ?? 'no reason'
+              }`,
+            );
+          }
           placed = true;
           await this.applyTruth(order);
         } catch (error) {
@@ -694,6 +709,7 @@ export class Executor {
         .modify(live.brokerOrderId, {
           quantity: managed.ctx.openQty,
           triggerPrice: managed.ctx.stop,
+          marketProtection: this.marketProtection,
         })
         .catch((e: unknown) =>
           this.alert('critical', `Could not restore the stop: ${describe(e)}`),
@@ -774,6 +790,7 @@ export class Executor {
 
     const kind =
       parsed.kind === 'E' ? 'ENTRY' : parsed.kind === 'S' ? 'STOP' : 'EXIT';
+    const previousReason = managed.orders.get(order.tag)?.reason;
     this.recordOrder(
       managed,
       order,
@@ -807,7 +824,20 @@ export class Executor {
     } else if (kind === 'STOP') {
       if (delta > 0)
         this.apply(managed, { type: 'STOP_FILLED', qty: delta, price });
-      else if (
+      if (
+        order.reason === 'MARKET_PROTECTION' &&
+        !isTerminal(order.status) &&
+        isOpen(managed.ctx) &&
+        !managed.ctx.exiting &&
+        !managed.stopBusy
+      ) {
+        this.alert(
+          'error',
+          `Protective stop for ${managed.ctx.symbol} cannot fill within market protection; closing at market`,
+        );
+        this.apply(managed, { type: 'STOP_FAILED' });
+      } else if (
+        delta === 0 &&
         isTerminal(order.status) &&
         order.status !== 'COMPLETE' &&
         !managed.stopBusy &&
@@ -824,6 +854,17 @@ export class Executor {
         'SQUARE_OFF';
       this.apply(managed, { type: 'EXIT_FILL', qty: delta, price, reason });
     }
+    if (
+      kind === 'EXIT' &&
+      order.reason === 'MARKET_PROTECTION' &&
+      previousReason !== order.reason &&
+      isOpen(managed.ctx)
+    ) {
+      this.alert(
+        'critical',
+        `Market exit for ${managed.ctx.symbol} cannot fill within market protection`,
+      );
+    }
   }
 
   private recordOrder(
@@ -837,6 +878,7 @@ export class Executor {
       previous &&
       previous.status === status &&
       previous.filledQty === broker.filledQty &&
+      previous.reason === broker.reason &&
       previous.triggerPrice === broker.triggerPrice &&
       previous.quantity === broker.quantity
     ) {
@@ -852,6 +894,7 @@ export class Executor {
       orderType: broker.orderType,
       quantity: broker.quantity,
       status,
+      ...(broker.reason !== undefined ? { reason: broker.reason } : {}),
       filledQty: broker.filledQty,
       createdAt: previous?.createdAt ?? broker.updatedAt,
       updatedAt: broker.updatedAt,

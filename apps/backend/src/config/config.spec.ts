@@ -1,6 +1,7 @@
 import { EnvValidationError, loadTradingEnv } from './env';
 import { riskConfig } from './risk';
 import { rules } from './rules';
+import { marketProtectionValue } from './execution';
 
 const VALID = { DATABASE_URL: 'postgresql://u:p@127.0.0.1:5432/db' };
 
@@ -68,5 +69,24 @@ describe('config immutability', () => {
     expect(() => {
       (riskConfig as { capital: number }).capital = 1;
     }).toThrow(TypeError);
+  });
+
+  describe('market protection configuration', () => {
+    it('maps AUTO and accepts valid percent boundaries', () => {
+      expect(marketProtectionValue({ mode: 'AUTO' })).toBe(-1);
+      expect(marketProtectionValue({ mode: 'PERCENT', value: 0.01 })).toBe(
+        0.01,
+      );
+      expect(marketProtectionValue({ mode: 'PERCENT', value: 10 })).toBe(10);
+    });
+
+    it.each([0, -1, 10.01, NaN, Infinity])(
+      'rejects invalid percent %s',
+      (value) => {
+        expect(() => marketProtectionValue({ mode: 'PERCENT', value })).toThrow(
+          /market protection/,
+        );
+      },
+    );
   });
 });

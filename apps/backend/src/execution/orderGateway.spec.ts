@@ -86,6 +86,7 @@ describe('OrderGateway', () => {
         ...request,
         tag: 'sig1STOP',
         orderType: 'SL-M',
+        marketProtection: -1,
         price: undefined,
         triggerPrice: 500.03,
       }),

@@ -2,6 +2,7 @@ import { InProcessBus } from '../bus/inProcessBus';
 import type { AnyEnvelope, TypedEnvelope } from '../bus/envelope';
 import type { BusEventType } from '../bus/events';
 import { SimClock } from '../clock/simClock';
+import { executionConfig, type MarketProtection } from '../config/execution';
 import type { Position } from '../types/order';
 import type { RiskDecision } from '../types/risk';
 import type { Signal } from '../types/signal';
@@ -43,6 +44,7 @@ function setup(
     fillFraction?: number;
     recovery?: OpenPositionReader;
     tagStore?: SignalTagStore;
+    marketProtection?: MarketProtection;
   } = {},
 ) {
   const clock = new SimClock(istTime('10:30:00'));
@@ -74,6 +76,9 @@ function setup(
     newId: () => `id-${(counter += 1)}`,
     recovery: options.recovery,
     tagStore: options.tagStore,
+    config: options.marketProtection
+      ? { ...executionConfig, marketProtection: options.marketProtection }
+      : executionConfig,
   });
   executor.start();
 
@@ -152,6 +157,123 @@ async function openPosition(h: Harness, signal = longSignal(), quantity = 50) {
 }
 
 describe('Executor: the full trade (paper)', () => {
+  it('carries configured protection on stops, breakeven modifications and target exits', async () => {
+    const h = setup({ marketProtection: { mode: 'PERCENT', value: 2 } });
+    const modify = jest.spyOn(h.paper, 'modifyOrder');
+    await openPosition(h);
+    expect(await h.live('S')).toMatchObject({ marketProtection: 2 });
+    await h.price(503.6);
+    expect(modify).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ triggerPrice: 501, marketProtection: 2 }),
+    );
+    expect(
+      (await h.bookOf()).find((order) => parseTag(order.tag)?.kind === 'T'),
+    ).toMatchObject({
+      orderType: 'MARKET',
+      marketProtection: 2,
+    });
+  });
+
+  it.each(['square-off', 'kill switch'] as const)(
+    'uses automatic protection for %s exits',
+    async (operation) => {
+      const h = setup();
+      await openPosition(h);
+      if (operation === 'square-off') await h.executor.squareOffAll();
+      else {
+        h.risk.emit('killswitch.tripped', {
+          reason: 'test',
+          at: h.clock.now(),
+        });
+        await h.executor.settle();
+      }
+      expect(
+        (await h.bookOf()).find((order) => parseTag(order.tag)?.kind === 'X'),
+      ).toMatchObject({
+        orderType: 'MARKET',
+        marketProtection: -1,
+      });
+    },
+  );
+
+  it('escalates a stop blocked by its band and closes only the open position', async () => {
+    const h = setup();
+    await openPosition(h);
+    await h.price(490);
+    expect(h.alerts()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          level: 'error',
+          message: expect.stringContaining(
+            'cannot fill within market protection',
+          ),
+        }),
+      ]),
+    );
+    expect(
+      h
+        .ofType('order.updated')
+        .some(
+          (event) =>
+            event.payload.kind === 'STOP' &&
+            event.payload.reason === 'MARKET_PROTECTION',
+        ),
+    ).toBe(true);
+    expect(h.ofType('position.closed')[0].payload.exitReason).toBe(
+      'UNPROTECTED',
+    );
+    expect(await h.paper.getPositions()).toEqual([]);
+    expect(
+      (await h.bookOf()).find((order) => parseTag(order.tag)?.kind === 'X'),
+    ).toMatchObject({
+      quantity: 50,
+      marketProtection: -1,
+      status: 'COMPLETE',
+    });
+  });
+
+  it('accounts for a stop fill racing its cancellation before placing the emergency exit', async () => {
+    const h = setup({ fillFraction: 0.5 });
+    await h.approve(longSignal(), 4);
+    await h.price(500.7);
+    await h.price(500.8);
+    h.clock.advanceTo(istTime('10:35:01'));
+    await h.executor.settle();
+    expect(h.executor.stateOf('sig-1')?.openQty).toBe(3);
+
+    const cancel = h.paper.cancelOrder.bind(h.paper);
+    jest.spyOn(h.paper, 'cancelOrder').mockImplementationOnce(async (id) => {
+      h.paper.onTick(tick('10:35:02', { symbol: SYMBOL, price: 497.6 }));
+      await cancel(id);
+    });
+    await h.price(490);
+    const exit = (await h.bookOf()).find(
+      (order) => parseTag(order.tag)?.kind === 'X',
+    );
+    expect(exit).toMatchObject({ quantity: 2, status: 'PARTIAL' });
+    await h.price(497.6);
+    expect(await h.paper.getPositions()).toEqual([]);
+  });
+
+  it('alerts critically and keeps the position open when the market exit is blocked', async () => {
+    const h = setup({ marketProtection: { mode: 'PERCENT', value: 0.001 } });
+    await openPosition(h);
+    await h.executor.squareOffAll();
+    expect(h.alerts()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          level: 'critical',
+          message: expect.stringContaining('Market exit'),
+        }),
+      ]),
+    );
+    expect(await h.paper.getPositions()).toHaveLength(1);
+    expect(
+      (await h.bookOf()).find((order) => parseTag(order.tag)?.kind === 'X'),
+    ).toMatchObject({ status: 'OPEN', reason: 'MARKET_PROTECTION' });
+  });
+
   it('places a stop-limit entry, protects the fill with a broker stop, scales out at T1, exits at T2', async () => {
     const h = setup();
 
@@ -698,6 +820,7 @@ describe('Executor: reconciliation', () => {
       side: 'BUY',
       quantity: 10,
       orderType: 'MARKET',
+      marketProtection: -1,
       tag: 'manual',
     });
     h.paper.onTick(tick('10:30:00', { symbol: 'NSE:INFY', price: 1_500 }));
@@ -730,6 +853,7 @@ describe('Executor: reconciliation', () => {
       side: 'SELL',
       quantity: 50,
       orderType: 'MARKET',
+      marketProtection: -1,
       tag: 'manualexit',
     });
     h.broker.dropUpdates = false;
@@ -837,6 +961,7 @@ describe('Executor: P&L and recovery', () => {
       side: 'BUY',
       quantity: 40,
       orderType: 'MARKET',
+      marketProtection: -1,
       tag: buildTag(shortId('sig-9'), 'E'),
     });
 

@@ -8,6 +8,7 @@ import {
   type BrokerOrder,
   type BrokerOrderUpdate,
   type BrokerPosition,
+  type OrderChanges,
   type OrderRequest,
 } from './broker';
 import { isValidBrokerTag } from './orderTag';
@@ -24,12 +25,14 @@ export interface PaperBrokerDeps {
 }
 
 interface PaperOrder extends BrokerOrder {
-  /** SL orders become limit orders once the trigger price is crossed. */
+  /** Stop orders remain triggered after crossing their trigger. */
   triggered: boolean;
+  marketReference?: number;
 }
 
 const toBrokerOrder = (paperOrder: PaperOrder): BrokerOrder => {
   const { triggered, ...order } = paperOrder;
+  delete order.marketReference;
   return triggered ? order : { ...order };
 };
 
@@ -60,6 +63,9 @@ export class PaperBroker implements Broker {
   async placeOrder(request: OrderRequest): Promise<{ brokerOrderId: string }> {
     this.validate(request);
     const invalidTag = !isValidBrokerTag(request.tag);
+    const invalidProtection =
+      (request.orderType === 'MARKET' || request.orderType === 'SL-M') &&
+      !validProtection(request.marketProtection);
     const invalidTick = [request.price, request.triggerPrice].some(
       (price) =>
         price !== undefined &&
@@ -77,8 +83,17 @@ export class PaperBroker implements Broker {
       ...(request.triggerPrice !== undefined
         ? { triggerPrice: request.triggerPrice }
         : {}),
-      status: invalidTag || invalidTick ? 'REJECTED' : 'OPEN',
-      ...(invalidTag
+      ...(request.marketProtection !== undefined
+        ? { marketProtection: request.marketProtection }
+        : {}),
+      ...(request.orderType === 'MARKET'
+        ? { marketReference: this.lastPrice.get(request.symbol) }
+        : {}),
+      status:
+        invalidProtection || invalidTag || invalidTick ? 'REJECTED' : 'OPEN',
+      ...(invalidProtection
+        ? { reason: 'MARKET_PROTECTION' }
+        : invalidTag
         ? { reason: 'TAG_INVALID' }
         : invalidTick
         ? { reason: 'TICK_SIZE' }
@@ -90,18 +105,29 @@ export class PaperBroker implements Broker {
     this.orders.set(brokerOrderId, order);
     this.emit(order);
     const price = this.lastPrice.get(order.symbol);
-    if (!invalidTag && !invalidTick && price !== undefined)
+    if (
+      !invalidProtection &&
+      !invalidTag &&
+      !invalidTick &&
+      price !== undefined
+    )
       this.match(order, price);
     return { brokerOrderId };
   }
 
   async modifyOrder(
     brokerOrderId: string,
-    changes: Partial<Pick<OrderRequest, 'quantity' | 'price' | 'triggerPrice'>>,
+    changes: OrderChanges,
   ): Promise<void> {
     const order = this.open(brokerOrderId);
     const next = { ...order, ...definedOnly(changes) };
     this.validate(next);
+    if (
+      (next.orderType === 'MARKET' || next.orderType === 'SL-M') &&
+      !validProtection(next.marketProtection)
+    ) {
+      throw new Error('rejected: MARKET_PROTECTION');
+    }
     if (
       [next.price, next.triggerPrice].some(
         (price) =>
@@ -162,7 +188,7 @@ export class PaperBroker implements Broker {
 
   private validate(
     request: Pick<
-      OrderRequest,
+      BrokerOrder,
       'quantity' | 'orderType' | 'price' | 'triggerPrice'
     >,
   ): void {
@@ -190,9 +216,13 @@ export class PaperBroker implements Broker {
   }
 
   private match(order: PaperOrder, price: number): void {
+    if (order.orderType === 'MARKET' && order.marketReference === undefined) {
+      order.marketReference = price;
+    }
     const fillPrice = this.fillPrice(order, price);
     if (fillPrice === undefined) return;
 
+    if (order.reason === 'MARKET_PROTECTION') delete order.reason;
     const remaining = order.quantity - order.filledQty;
     const quantity = Math.min(
       remaining,
@@ -219,14 +249,17 @@ export class PaperBroker implements Broker {
 
     switch (order.orderType) {
       case 'MARKET':
-        return against;
+        return this.protectedFill(order, against, order.marketReference);
       case 'LIMIT':
         return order.price !== undefined &&
           (buy ? price <= order.price : price >= order.price)
           ? order.price
           : undefined;
       case 'SL-M':
-        return crossed ? against : undefined;
+        if (crossed) order.triggered = true;
+        return order.triggered
+          ? this.protectedFill(order, against, trigger)
+          : undefined;
       case 'SL':
         if (crossed) order.triggered = true;
         return order.triggered &&
@@ -235,6 +268,38 @@ export class PaperBroker implements Broker {
           ? price
           : undefined;
     }
+  }
+
+  private protectedFill(
+    order: PaperOrder,
+    price: number,
+    reference: number | undefined,
+  ): number | undefined {
+    if (reference === undefined || order.marketProtection === undefined) {
+      throw new Error('market protection reference is missing');
+    }
+    const auto = executionConfig.paperAutoProtection;
+    const percent =
+      order.marketProtection === -1
+        ? reference < auto.lowPriceExclusive
+          ? auto.lowPercent
+          : reference <= auto.midPriceInclusive
+          ? auto.midPercent
+          : auto.highPercent
+        : order.marketProtection;
+    const limit =
+      reference * (1 + (order.side === 'BUY' ? percent : -percent) / 100);
+    const exceeded =
+      order.side === 'BUY' ? price > limit + 1e-9 : price < limit - 1e-9;
+    if (exceeded) {
+      if (order.reason !== 'MARKET_PROTECTION') {
+        order.reason = 'MARKET_PROTECTION';
+        order.updatedAt = this.deps.clock.now();
+        this.emit(order);
+      }
+      return undefined;
+    }
+    return price;
   }
 
   private applyToPosition(
@@ -274,6 +339,14 @@ export class PaperBroker implements Broker {
       }
     }
   }
+}
+
+function validProtection(value: number | undefined): boolean {
+  return (
+    value !== undefined &&
+    Number.isFinite(value) &&
+    (value === -1 || (value > 0 && value <= 100))
+  );
 }
 
 function definedOnly<T extends object>(value: T): Partial<T> {

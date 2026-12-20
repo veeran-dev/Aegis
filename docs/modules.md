@@ -533,6 +533,20 @@ existing entry or protective stop is not duplicated during the upgrade.
 The in-process paper broker does not persist its order book across a process
 restart; position recovery requires a broker adapter with a durable order book.
 
+Market and SL-M requests require `marketProtection`: `-1` selects broker
+automatic protection, while configured percentages must be greater than zero
+and at most 10. Paper execution approximates the published equity AUTO bands
+(2% below ₹100, 1% at ₹100–₹500, and 0.5% above ₹500); these are not a
+guarantee of Kite's current behavior. Paper MARKET orders fix the reference at
+the last price at placement, or the first subsequent tick when none is known;
+SL-M uses its trigger. Remaining quantity stays open if its simulated fill
+price is outside the band. Broker updates use reason `MARKET_PROTECTION` to
+signal this condition; `order.updated` may include that reason. A blocked stop
+raises an error and attempts a protected market exit. A blocked market exit
+raises a critical alert and remains open: the position may be unprotected
+and requires intervention. Future broker adapters must only report this reason
+when the broker's order state establishes that protection blocked execution.
+
 ### Build instructions (AI agent)
 - Build `PaperBroker` first; build `KiteBroker` only after the whole flow passes in paper mode.
 - Position manager is a pure state machine (`(state, event) → {state, actions[]}`); a separate executor performs the actions against the `Broker`. Test the state machine without any broker.

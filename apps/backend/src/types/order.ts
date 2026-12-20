@@ -22,6 +22,7 @@ export interface Order {
   price?: number;
   triggerPrice?: number;
   status: OrderStatus;
+  reason?: string;
   filledQty: number;
   avgPrice?: number;
   createdAt: Date;

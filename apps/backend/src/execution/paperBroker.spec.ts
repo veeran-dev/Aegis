@@ -2,6 +2,7 @@ import { SimClock } from '../clock/simClock';
 import { tick } from '../../test/factories/tick';
 import { RecordingLogger } from '../../test/mocks/memoryEventStore';
 import type { BrokerOrderUpdate, OrderRequest } from './broker';
+import type { OrderType } from '../types/order';
 import { PaperBroker } from './paperBroker';
 
 function setup(
@@ -28,21 +29,177 @@ function setup(
   const price = (value: number, at = '10:00:00') =>
     broker.onTick(tick(at, { price: value }));
   const place = (
-    request: Partial<OrderRequest> & Pick<OrderRequest, 'orderType'>,
-  ) =>
-    broker.placeOrder({
+    request: Partial<Omit<OrderRequest, 'orderType' | 'marketProtection'>> & {
+      orderType: OrderType;
+      marketProtection?: number;
+    },
+  ) => {
+    const { orderType, marketProtection, ...rest } = request;
+    const base = {
       symbol: 'NSE:TCS',
-      side: 'BUY',
+      side: 'BUY' as const,
       quantity: 10,
       tag: 'sigENTRY',
-      ...request,
-    });
+      ...rest,
+    };
+    return broker.placeOrder(
+      orderType === 'MARKET' || orderType === 'SL-M'
+        ? { ...base, orderType, marketProtection: marketProtection ?? -1 }
+        : { ...base, orderType },
+    );
+  };
   const order = async (id: string) =>
     (await broker.getOrders()).find((o) => o.brokerOrderId === id);
   return { broker, updates, price, place, order };
 }
 
 describe('PaperBroker order matching', () => {
+  it('requires protection in the market-order type contract', () => {
+    // @ts-expect-error SL-M requests require market protection.
+    const invalid: OrderRequest = {
+      symbol: 'NSE:TCS',
+      side: 'SELL',
+      quantity: 1,
+      orderType: 'SL-M',
+      triggerPrice: 98,
+      tag: 'stop',
+    };
+    expect(invalid.orderType).toBe('SL-M');
+  });
+
+  it.each(['MARKET', 'SL-M'] as const)(
+    'rejects %s with missing or invalid protection',
+    async (orderType) => {
+      const { broker, order, updates } = setup();
+      const base: OrderRequest = {
+        symbol: 'NSE:TCS',
+        side: 'SELL',
+        quantity: 1,
+        orderType,
+        triggerPrice: 98,
+        marketProtection: -1,
+        tag: 'stop',
+      };
+      for (const protection of [undefined, 0, -2, NaN, Infinity, 101]) {
+        const request = { ...base };
+        if (protection === undefined)
+          Reflect.deleteProperty(request, 'marketProtection');
+        else request.marketProtection = protection;
+        const placed = await broker.placeOrder(request);
+        expect(await order(placed.brokerOrderId)).toMatchObject({
+          status: 'REJECTED',
+          reason: 'MARKET_PROTECTION',
+          filledQty: 0,
+        });
+      }
+      expect(
+        updates.every((update) => update.reason === 'MARKET_PROTECTION'),
+      ).toBe(true);
+    },
+  );
+
+  it.each([
+    ['SELL', 98, 97.02, 97],
+    ['BUY', 102, 103.02, 103.05],
+  ] as const)(
+    'SL-M %s fills at the band boundary and stays open beyond it',
+    async (side, triggerPrice, boundary, beyond) => {
+      const { place, price, order, updates } = setup({
+        slippageTicks: 0,
+        tickSize: 0.01,
+      });
+      price(100);
+      const first = await place({
+        orderType: 'SL-M',
+        side,
+        triggerPrice,
+        marketProtection: 1,
+      });
+      price(boundary);
+      expect(await order(first.brokerOrderId)).toMatchObject({
+        status: 'COMPLETE',
+      });
+      expect((await order(first.brokerOrderId))?.avgPrice).toBeCloseTo(
+        boundary,
+      );
+
+      price(100);
+      const second = await place({
+        orderType: 'SL-M',
+        side,
+        triggerPrice,
+        marketProtection: 1,
+      });
+      price(beyond);
+      expect(await order(second.brokerOrderId)).toMatchObject({
+        status: 'OPEN',
+        filledQty: 0,
+        reason: 'MARKET_PROTECTION',
+      });
+      expect(updates.at(-1)).toMatchObject({
+        brokerOrderId: second.brokerOrderId,
+        status: 'OPEN',
+        reason: 'MARKET_PROTECTION',
+      });
+      price(100);
+      expect(await order(second.brokerOrderId)).toMatchObject({
+        status: 'COMPLETE',
+        avgPrice: 100,
+      });
+    },
+  );
+
+  it('retains the MARKET placement reference across partial fills and emits a blocked update', async () => {
+    const { place, price, order, updates } = setup({
+      fillFraction: 0.5,
+      slippageTicks: 0,
+    });
+    price(100);
+    const placed = await place({ orderType: 'MARKET', marketProtection: 1 });
+    price(101.05);
+    expect(await order(placed.brokerOrderId)).toMatchObject({
+      status: 'PARTIAL',
+      filledQty: 5,
+      reason: 'MARKET_PROTECTION',
+    });
+    expect(updates.at(-1)).toMatchObject({ reason: 'MARKET_PROTECTION' });
+    price(101);
+    expect(await order(placed.brokerOrderId)).toMatchObject({
+      status: 'PARTIAL',
+      filledQty: 7,
+    });
+    expect((await order(placed.brokerOrderId))?.reason).toBeUndefined();
+  });
+
+  it.each([
+    [99, 2],
+    [100, 1],
+    [500, 1],
+    [500.05, 0.5],
+  ])(
+    'uses the equity AUTO band at reference %s',
+    async (reference, percent) => {
+      const { place, price, order } = setup({
+        slippageTicks: 0,
+        tickSize: 0.01,
+        fillFraction: 0.5,
+      });
+      price(reference);
+      const placed = await place({ orderType: 'MARKET' });
+      price(reference * (1 + percent / 100));
+      expect(await order(placed.brokerOrderId)).toMatchObject({
+        status: 'PARTIAL',
+        filledQty: 7,
+      });
+      price(reference * (1 + percent / 100) + 0.01);
+      expect(await order(placed.brokerOrderId)).toMatchObject({
+        status: 'PARTIAL',
+        filledQty: 7,
+        reason: 'MARKET_PROTECTION',
+      });
+    },
+  );
+
   it('MARKET fills at the last price plus slippage against the order', async () => {
     const { price, place, order } = setup();
     price(100);

@@ -1,16 +1,25 @@
 import type { OrderStatus, OrderType } from '../types/order';
 import type { Side } from '../types/core';
 
-export interface OrderRequest {
+interface OrderRequestBase {
   symbol: string;
   side: Side;
   quantity: number;
-  orderType: OrderType;
   price?: number;
   triggerPrice?: number;
   /** Alphanumeric, 1-20 characters; stable across retries for idempotency. */
   tag: string;
 }
+
+export type OrderRequest = OrderRequestBase &
+  (
+    | { orderType: 'MARKET' | 'SL-M'; marketProtection: number }
+    | { orderType: 'LIMIT' | 'SL'; marketProtection?: never }
+  );
+
+export type OrderChanges = Partial<
+  Pick<OrderRequestBase, 'quantity' | 'price' | 'triggerPrice'>
+> & { marketProtection?: number };
 
 export interface BrokerOrder {
   brokerOrderId: string;
@@ -21,6 +30,7 @@ export interface BrokerOrder {
   orderType: OrderType;
   price?: number;
   triggerPrice?: number;
+  marketProtection?: number;
   status: OrderStatus;
   reason?: string;
   filledQty: number;
@@ -43,10 +53,7 @@ export interface BrokerPosition {
  */
 export interface Broker {
   placeOrder(request: OrderRequest): Promise<{ brokerOrderId: string }>;
-  modifyOrder(
-    brokerOrderId: string,
-    changes: Partial<Pick<OrderRequest, 'quantity' | 'price' | 'triggerPrice'>>,
-  ): Promise<void>;
+  modifyOrder(brokerOrderId: string, changes: OrderChanges): Promise<void>;
   cancelOrder(brokerOrderId: string): Promise<void>;
   getOrders(): Promise<BrokerOrder[]>;
   getPositions(): Promise<BrokerPosition[]>;
