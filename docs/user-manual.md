@@ -29,17 +29,20 @@ A step-by-step guide to set up, run and read the results of the trading system. 
 Every market day it:
 
 1. Records live ticks from Zerodha Kite and builds 5-minute and 15-minute candles.
-2. Before the open, computes the day's levels (previous day high/low, pivots, CPR, swing highs/lows) and indicators (VWAP, EMA, RSI, ATR).
-3. Checks three setups on every closed 5m candle: **ORB** (opening range breakout), **LEVEL_BREAKOUT** and **VWAP_PULLBACK**, long and short.
-4. Passes each signal to the **Risk Manager**, which decides yes or no and the share quantity.
-5. Passes approved signals to **Execution**, which places a simulated entry order and a protective stop, takes partial profit at target 1, and exits at target 2, stop, or the 15:15 square-off.
-6. Saves everything to the database and, after the close, builds per-trade analytics you can view in a dashboard.
+2. Before the open, computes the day's levels (previous day high/low, pivots, CPR, swing highs/lows) and indicators (VWAP, EMA, RSI, ATR, ADX).
+3. On each closed 15m Nifty candle, determines the existing market regime (**TREND_UP**, **TREND_DOWN** or **SIDEWAYS**). It also reports ADX trend strength, EMA slope and ATR-based volatility as diagnostics only.
+4. Checks three setups on every closed 5m candle: **ORB** (opening range breakout), **LEVEL_BREAKOUT** and **VWAP_PULLBACK**, long and short.
+5. Passes each signal to the **Risk Manager**, which decides yes or no and the share quantity.
+6. Passes approved signals to **Execution**, which places a simulated entry order and a protective stop, takes partial profit at target 1, and exits at target 2, stop, or the 15:15 square-off.
+7. Saves everything to the database and, after the close, builds per-trade analytics you can view in a dashboard.
 
 ```
-Kite ticks -> Market data -> Levels / Indicators -> Signal engine -> Risk manager -> Execution (paper)
+Kite ticks -> Market data -> Levels / Indicators -> Nifty regime -> Signal engine -> Risk manager -> Execution (paper)
                                       ^ News (optional)                                    |
                           Database (events, signals, orders, positions)  ->  Analytics  ->  Dashboard
 ```
+
+The ADX, EMA-slope and volatility values are observe-only; they do not change signal eligibility, direction, or size. Existing scheduled-event and sudden-shock gates remain separate safeguards.
 
 The modules only talk to each other through an in-process event bus. Design details: [modules.md](modules.md). The trading rules, with every threshold: [rules.md](rules.md).
 
@@ -193,6 +196,12 @@ Other useful pages:
 | `/market-data/status` | Collector status, per-symbol freshness, last gap |
 | `/chart/index.html` | Live candle chart from your recorded ticks |
 | `/market-data/candles?instrument=NSE:TCS&timeframe=5m` | Today's candles as JSON |
+
+The chart, trading analytics and Market Desk pages include navigation links to
+one another. Market Desk is a separate read-only React application: after
+installing its dependencies, run `npm run dev -- --port 5173 --strictPort` in
+`apps/frontend` and keep the backend running. The links assume Market Desk is
+at `http://127.0.0.1:5173/`; if you use another port, open its Vite URL directly.
 
 Look at the backend logs too. Lines are structured JSON and always carry the mode. Warnings and errors that mention circuit limits, the feed, or "square-off" deserve attention.
 

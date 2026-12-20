@@ -15,6 +15,8 @@ export interface IndicatorSnapshot {
   ema20: number;
   rsi14: number;
   atr14: number;
+  /** NaN while warming; optional for older snapshots without ADX. */
+  adx14?: number;
   volSma20: number;
   volRatio: number;
   /** |close - open| / (high - low). */

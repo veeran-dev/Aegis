@@ -2,6 +2,7 @@ import { rules, type RulesConfig } from '../config/rules';
 import type { Candle } from '../types/candle';
 import type { IntradayTimeframe } from '../types/core';
 import type { IndicatorSnapshot } from '../types/indicators';
+import { Adx } from './adx';
 import { Atr } from './atr';
 import { Ema } from './ema';
 import { Rsi } from './rsi';
@@ -11,8 +12,8 @@ import { SessionVwap } from './vwap';
 /**
  * All indicators for one symbol and timeframe, advanced one closed candle at
  * a time. Pure and deterministic: the same candle sequence always yields the
- * same snapshots. Values that are not warmed up yet are NaN and `ready` is
- * false.
+ * same snapshots. Strategy indicators gate `ready`; supplemental ADX may
+ * still be warming after the snapshot is ready.
  */
 export class IndicatorSet {
   private readonly vwap = new SessionVwap();
@@ -20,6 +21,7 @@ export class IndicatorSet {
   private readonly ema20: Ema;
   private readonly rsi: Rsi;
   private readonly atr: Atr;
+  private readonly adx: Adx;
   private readonly volume: VolumeSma;
 
   constructor(
@@ -31,6 +33,7 @@ export class IndicatorSet {
     this.ema20 = new Ema(config.ema.slow);
     this.rsi = new Rsi(config.rsi.period);
     this.atr = new Atr(config.atr.period);
+    this.adx = new Adx(config.adx.period);
     this.volume = new VolumeSma(config.volume.smaPeriod);
   }
 
@@ -40,6 +43,7 @@ export class IndicatorSet {
     this.ema20.update(candle.close);
     this.rsi.update(candle.close);
     this.atr.update(candle);
+    this.adx.update(candle);
     this.volume.update(candle.volume);
 
     const volSma20 = this.volume.value();
@@ -58,6 +62,7 @@ export class IndicatorSet {
       ema20: this.ema20.value(),
       rsi14: this.rsi.value(),
       atr14: this.atr.value(),
+      adx14: this.adx.value(),
       volSma20,
       volRatio: volSma20 > 0 ? candle.volume / volSma20 : Number.NaN,
       candleBodyPct:

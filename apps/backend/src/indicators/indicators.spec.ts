@@ -1,4 +1,5 @@
 import {
+  ADX as RefAdx,
   ATR as RefAtr,
   EMA as RefEma,
   RSI as RefRsi,
@@ -7,6 +8,7 @@ import {
 } from 'technicalindicators';
 import { candle5m } from '../../test/factories/candle';
 import { Atr } from './atr';
+import { Adx } from './adx';
 import { Ema } from './ema';
 import { IndicatorSet } from './indicatorSet';
 import { Rsi } from './rsi';
@@ -116,6 +118,28 @@ describe('indicators vs technicalindicators reference', () => {
     });
   });
 
+  it('ADX 14 (Wilder) converges to the reference once the seed difference decays', () => {
+    const adx = new Adx(14);
+    const actual = SERIES.map((candle) => {
+      adx.update(candle);
+      return adx.value();
+    });
+    const expected = RefAdx.calculate({
+      period: 14,
+      high: SERIES.map((c) => c.high),
+      low: SERIES.map((c) => c.low),
+      close: closes,
+    });
+    const actualLast = actual.at(-1);
+    const expectedLast = expected.at(-1)?.adx;
+
+    expect(adx.isReady()).toBe(true);
+    if (actualLast === undefined || expectedLast === undefined) {
+      throw new Error('ADX reference series did not produce a final ADX value');
+    }
+    expect(Math.abs(actualLast - expectedLast)).toBeLessThan(TOLERANCE);
+  });
+
   it('volume SMA 20 matches', () => {
     const sma = new VolumeSma(20);
     const volumes = SERIES.map((c) => c.volume);
@@ -186,6 +210,7 @@ describe('indicator edge cases', () => {
     expect(() => new Ema(period)).toThrow(RangeError);
     expect(() => new Rsi(period)).toThrow(RangeError);
     expect(() => new Atr(period)).toThrow(RangeError);
+    expect(() => new Adx(period)).toThrow(RangeError);
     expect(() => new VolumeSma(period)).toThrow(RangeError);
   });
 });
@@ -234,7 +259,7 @@ describe('SessionVwap', () => {
 });
 
 describe('IndicatorSet', () => {
-  it('is not ready until every indicator is warm, then stays ready', () => {
+  it('keeps ADX warming independent of strategy indicator readiness', () => {
     const set = new IndicatorSet('NSE:TCS', '5m');
 
     const snapshots = SERIES.slice(0, 40).map((candle) => set.update(candle));
@@ -243,6 +268,7 @@ describe('IndicatorSet', () => {
     expect(snapshots[19].ready).toBe(true); // 20 candles: EMA20 and volume SMA20
     expect(snapshots.slice(19).every((s) => s.ready)).toBe(true);
     expect(Number.isNaN(snapshots[0].ema20)).toBe(true);
+    expect(Number.isNaN(snapshots[19].adx14)).toBe(true);
   });
 
   it('computes body percentage, volume ratio and carries the dirty flag', () => {

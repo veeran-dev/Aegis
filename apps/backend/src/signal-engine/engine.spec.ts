@@ -123,6 +123,7 @@ function openDay(h: Harness, symbols: string[] = [TCS, INFY]) {
       vwap: 24_050,
       ema9: 24_080,
       ema20: 24_020,
+      adx14: 30,
     }),
   );
   h.emit(snap(INDEX, '10:45', '5m', { close: 24_100, vwap: 24_050 }));
@@ -157,6 +158,7 @@ function closeCandle(
         vwap: 24_050,
         ema9: 24_080,
         ema20: 24_020,
+        adx14: 30,
       }),
     );
   }
@@ -209,7 +211,14 @@ describe('SignalEngine', () => {
       ],
     );
     expect(h.engine.stateOf(TCS)?.state).toBe('SIGNALED');
-    expect(h.ofType('regime.updated').pop()?.payload.regime).toBe('TREND_UP');
+    expect(h.ofType('regime.updated').pop()?.payload).toMatchObject({
+      regime: 'TREND_UP',
+      diagnostics: {
+        adx14: 30,
+        trendStrength: 'TRENDING',
+        volatility: 'UNKNOWN',
+      },
+    });
   });
 
   it('ranks the batch by score and emits the best signal first', () => {

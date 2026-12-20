@@ -14,6 +14,7 @@ import { evaluateStock } from './evaluate';
 import { isNiftyShock } from './layers/gates';
 import { stockBias } from './layers/bias';
 import { niftyRegime, type NiftyState } from './layers/regime';
+import { regimeDiagnostics } from './layers/regimeDiagnostics';
 import type {
   EventCalendar,
   IndicatorHistory,
@@ -386,7 +387,41 @@ export class SignalEngine {
     this.deps.bus.emit('regime.updated', {
       regime: this.regime,
       at: index15m.ts,
+      diagnostics: this.regimeDiagnostics(index15m),
     });
+  }
+
+  private regimeDiagnostics(snapshot: IndicatorSnapshot) {
+    const lookback = this.config.regime.volatilityLookback15m;
+    const history = this.deps.history
+      .getHistory(this.indexSymbol, '15m', lookback + 1)
+      .filter(
+        (item) => !item.dirty && item.ts.getTime() < snapshot.ts.getTime(),
+      );
+    const slopeHistory =
+      history[history.length - this.config.regime.emaSlopeLookback15m];
+    const ema9SlopePct =
+      slopeHistory && slopeHistory.ema9 !== 0
+        ? ((snapshot.ema9 - slopeHistory.ema9) / slopeHistory.ema9) * 100
+        : undefined;
+    const previousAtrPcts = history
+      .slice(-lookback)
+      .map((item) =>
+        item.close > 0 ? (item.atr14 / item.close) * 100 : Number.NaN,
+      );
+
+    return regimeDiagnostics(
+      {
+        adx14: snapshot.adx14,
+        ema9SlopePct,
+        currentAtrPct:
+          snapshot.close > 0
+            ? (snapshot.atr14 / snapshot.close) * 100
+            : Number.NaN,
+        previousAtrPcts,
+      },
+      this.config,
+    );
   }
 
   /** Layer 2: stock bias, recomputed on each clean 15m close. */

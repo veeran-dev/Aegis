@@ -17,6 +17,12 @@ export const rules = deepFreeze({
     minNiftyMovePct: 0.25,
     shockPct15m: 1.5,
     sidewaysSizeMult: 0.5,
+    /** Observe-only ADX and volatility diagnostics; these do not gate trades. */
+    adxTrendMin: 25,
+    emaSlopeLookback15m: 3,
+    volatilityLookback15m: 20,
+    lowVolatilityRatio: 0.75,
+    highVolatilityRatio: 1.5,
     /** Pause after a Nifty shock candle (rules G8). */
     shockPauseMinutes: 15,
     /** |news score| at or above this lets a stock trade against the regime (R1-X). */
@@ -84,6 +90,7 @@ export const rules = deepFreeze({
     batchWindowMs: 2000,
   },
   atr: { period: 14 },
+  adx: { period: 14 },
   ema: { fast: 9, slow: 20 },
   rsi: { period: 14 },
   volume: { smaPeriod: 20 },

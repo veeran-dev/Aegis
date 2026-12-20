@@ -1,6 +1,7 @@
 import type { Candle, CandleRepaired } from '../types/candle';
 import type { AlertLevel, FeedState, Regime } from '../types/core';
 import type { IndicatorSnapshot } from '../types/indicators';
+import type { RegimeDiagnostics } from '../types/market-regime';
 import type { LevelsSnapshot } from '../types/levels';
 import type { NewsScore } from '../types/news';
 import type { Order, Position } from '../types/order';
@@ -16,6 +17,8 @@ export interface FeedHealthEvent {
 export interface RegimeUpdate {
   regime: Regime;
   at: Date;
+  /** Additive, observe-only market context. */
+  diagnostics?: RegimeDiagnostics;
 }
 
 export interface SystemAlert {

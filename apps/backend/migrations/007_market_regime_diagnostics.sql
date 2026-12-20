@@ -1,0 +1,2 @@
+ALTER TABLE indicator_snapshots
+  ADD COLUMN IF NOT EXISTS adx14 NUMERIC(8, 4);

@@ -291,16 +291,17 @@ export interface IndicatorSnapshot {
   ema9: number; ema20: number;
   rsi14: number;
   atr14: number;
+  adx14?: number;                  // Wilder ADX; NaN while warming, optional for older snapshots
   volSma20: number; volRatio: number;
   candleBodyPct: number;           // |close-open| / (high-low)
-  ready: boolean;                  // all indicators warmed up
+  ready: boolean;                  // strategy indicators warmed up; ADX is supplemental
   dirty: boolean;                  // derived from a dirty candle
 }
 ```
 
 ### Logic
-1. At start-up, **seed** EMA, RSI, ATR and volume SMA from the previous 2 days of 5m/15m candles so indicators are `ready` at 09:15.
-2. On each `candle.closed`: update VWAP accumulators (reset at 09:15), EMA9/20, RSI14 (Wilder), ATR14 (Wilder), volume SMA20, volume ratio, body %.
+1. At start-up, **seed** EMA, RSI, ATR, ADX and volume SMA from the previous 2 days of 5m/15m candles. The strategy indicators are `ready` at 09:15 when sufficient seed data is available.
+2. On each `candle.closed`: update VWAP accumulators (reset at 09:15), EMA9/20, RSI14 (Wilder), ATR14 and ADX14 (Wilder), volume SMA20, volume ratio, body %.
 3. Persist snapshot, emit `indicators.updated`.
 4. On `candle.repaired`: rebuild state from the last clean checkpoint and re-emit snapshots with `dirty = false`.
 5. Keep a ring buffer of the last 50 snapshots per symbol/timeframe for the Signal engine to read (read-only interface).
@@ -308,7 +309,7 @@ export interface IndicatorSnapshot {
 ### Invariants
 - Never updates on ticks.
 - Same candle sequence → identical snapshots (deterministic).
-- `ready = false` until every indicator has enough data.
+- `ready = false` until the existing strategy indicators have enough data. ADX warms independently and does not delay signal evaluation.
 
 ### Build instructions (AI agent)
 - One class per indicator with `update(candle)` and `value()`; no indicator reads from DB.
@@ -363,8 +364,10 @@ The brain. Apply the rule set (`README-rules.md` layers 0–6) to each stock on 
 | `indicators.updated` (5m triggers evaluation; 15m updates bias) | `signal.created` |
 | `levels.ready`, `levels.updated` | `signal.expired` |
 | `news` effective score (read API) | `rule.evaluated` (every evaluation, for analytics) |
-| `feed.health` | `regime.updated` |
+| `feed.health` | `regime.updated` (includes optional observe-only diagnostics) |
 | `risk.rejected`, `position.opened`, `position.closed`, `killswitch.tripped` | — |
+
+`regime.updated` retains its existing `regime` and `at` fields. Its additive `diagnostics` field reports `adx14`, `ema9SlopePct`, `trendStrength` and `volatility`; consumers may ignore it without affecting the existing event contract.
 
 ### Per-symbol state machine
 
@@ -406,7 +409,7 @@ export interface Signal {
 ### Logic (on each 5m `indicators.updated`)
 1. If symbol state ≠ `IDLE` → record and stop.
 2. **Layer 0** global gates (time, kill switch, feed health, max trades, events, shock).
-3. **Layer 1** Nifty regime (recomputed on 15m) → allowed directions and size multiplier.
+3. **Layer 1** Nifty regime (recomputed on 15m) → allowed directions and size multiplier. The event also reports ADX trend strength, EMA9 slope and ATR%-based volatility diagnostics; these do not affect the rule outcome.
 4. **Layer 2** stock bias (daily + 15m + CPR) ∩ allowed directions.
 5. **Layer 3** setups in priority order: LEVEL_BREAKOUT → ORB → VWAP_PULLBACK; first match wins.
 6. **Layer 5** stop: structure − buffer, bounded by ATR (too wide → skip).

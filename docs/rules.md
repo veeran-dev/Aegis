@@ -161,7 +161,19 @@ switch (regime) {
 
 Exception R1-X: a stock with **HIGH-impact news** (news score ≥ +0.5 or ≤ −0.5) may trade in its news direction even against the regime, at half size.
 
-### 4.3 Day type from CPR width (optional bias)
+### 4.3 Observe-only market diagnostics
+
+The `regime.updated` event also reports supplemental Nifty diagnostics. They are for logging and later analysis only: they do **not** change R1 direction permissions, setup eligibility, signal size, or the existing G7/G8 event and shock gates.
+
+| Diagnostic | Classification |
+|---|---|
+| ADX(14) trend strength | `TRENDING` when ADX ≥ 25; otherwise `RANGING`. `UNKNOWN` while warming up. |
+| EMA9 slope | Percent change in 15m EMA9 over the prior 3 closed 15m candles; reported as a value, not used to set direction. |
+| Volatility | Current 15m ATR(14) as a percent of close, compared with the median of the previous 20 such values: `LOW` at ≤ 0.75×, `HIGH` at ≥ 1.5×, otherwise `NORMAL`. `UNKNOWN` until history is available. |
+
+These are initial diagnostic thresholds, not validated trading rules. All thresholds are configurable in `src/config/rules.ts`; evaluate their usefulness with replay and out-of-sample results before considering any effect on entries or sizing.
+
+### 4.4 Day type from CPR width (optional bias)
 
 | CPR width % | Day type | Effect |
 |---|---|---|
@@ -601,7 +613,9 @@ export const rules = {
   version: "v1",
   time: { orbStart: "09:30", orbEnd: "10:30", entryStart: "09:45", lunch: ["12:00", "13:00"],
           cutoff: "14:45", squareOff: "15:15" },
-  regime: { minNiftyMovePct: 0.25, shockPct15m: 1.5, sidewaysSizeMult: 0.5 },
+  regime: { minNiftyMovePct: 0.25, shockPct15m: 1.5, sidewaysSizeMult: 0.5,
+            adxTrendMin: 25, emaSlopeLookback15m: 3, volatilityLookback15m: 20,
+            lowVolatilityRatio: 0.75, highVolatilityRatio: 1.5 },
   cpr: { narrowPct: 0.25, widePct: 0.75 },
   orb: { maxGapPct: 2, minOrAtrFrac: 0.125, maxOrAtrFrac: 0.3, maxChaseAtr: 0.5, minVolRatio: 1.5 },
   breakout: { closeBeyondAtr: 0.1, minVolRatio: 1.8, minBodyPct: 0.5, mode: "RETEST", retestCandles: 3,
@@ -614,7 +628,7 @@ export const rules = {
   targets: { t1R: 1, t1ExitFrac: 0.5, t2R: 2, levelOffsetR: 0.1 },
   manage: { vwapExitAtr: 0.2, timeStopCandles: 12, timeStopMinR: 0.5, trailCandles: 2, trailEmaAtr: 0.2,
             newsExitScore: 0.5 },
-  atr: { period: 14 },
+  atr: { period: 14 }, adx: { period: 14 },
   ema: { fast: 9, slow: 20 },
   rsi: { period: 14 },
   volume: { smaPeriod: 20 },
