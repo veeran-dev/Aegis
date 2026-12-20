@@ -10,6 +10,7 @@ import {
   type BrokerPosition,
   type OrderRequest,
 } from './broker';
+import { isValidBrokerTag } from './orderTag';
 
 export interface PaperBrokerDeps {
   clock: Clock;
@@ -58,6 +59,7 @@ export class PaperBroker implements Broker {
 
   async placeOrder(request: OrderRequest): Promise<{ brokerOrderId: string }> {
     this.validate(request);
+    const invalidTag = !isValidBrokerTag(request.tag);
     const invalidTick = [request.price, request.triggerPrice].some(
       (price) =>
         price !== undefined &&
@@ -75,8 +77,12 @@ export class PaperBroker implements Broker {
       ...(request.triggerPrice !== undefined
         ? { triggerPrice: request.triggerPrice }
         : {}),
-      status: invalidTick ? 'REJECTED' : 'OPEN',
-      ...(invalidTick ? { reason: 'TICK_SIZE' } : {}),
+      status: invalidTag || invalidTick ? 'REJECTED' : 'OPEN',
+      ...(invalidTag
+        ? { reason: 'TAG_INVALID' }
+        : invalidTick
+        ? { reason: 'TICK_SIZE' }
+        : {}),
       filledQty: 0,
       updatedAt: this.deps.clock.now(),
       triggered: false,
@@ -84,7 +90,8 @@ export class PaperBroker implements Broker {
     this.orders.set(brokerOrderId, order);
     this.emit(order);
     const price = this.lastPrice.get(order.symbol);
-    if (!invalidTick && price !== undefined) this.match(order, price);
+    if (!invalidTag && !invalidTick && price !== undefined)
+      this.match(order, price);
     return { brokerOrderId };
   }
 

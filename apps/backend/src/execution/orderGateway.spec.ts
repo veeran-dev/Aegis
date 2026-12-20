@@ -11,7 +11,7 @@ const request: OrderRequest = {
   quantity: 10,
   orderType: 'LIMIT',
   price: 500,
-  tag: 'sig-1:ENTRY',
+  tag: 'sig1ENTRY',
 };
 
 function setup() {
@@ -64,7 +64,7 @@ describe('OrderGateway', () => {
 
     const order = await gateway.ensureOrderWithRetry(request);
 
-    expect(order.tag).toBe('sig-1:ENTRY');
+    expect(order.tag).toBe('sig1ENTRY');
     expect(await paper.getOrders()).toHaveLength(1);
     expect(sleeps.filter((ms) => ms === 500)).toHaveLength(2);
   });
@@ -84,7 +84,7 @@ describe('OrderGateway', () => {
     await expect(
       gateway.ensureOrderWithRetry({
         ...request,
-        tag: 'sig-1:STOP',
+        tag: 'sig1STOP',
         orderType: 'SL-M',
         price: undefined,
         triggerPrice: 500.03,

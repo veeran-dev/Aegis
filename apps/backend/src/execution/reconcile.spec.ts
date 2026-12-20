@@ -2,6 +2,7 @@ import { riskSignal } from '../../test/factories/risk';
 import type { BrokerOrder, BrokerPosition } from './broker';
 import { newPosition, step, type PositionCtx } from './positionMachine';
 import { planReconcile } from './reconcile';
+import { buildTag, shortId } from './orderTag';
 
 const signal = riskSignal({ id: 'sig-1', symbol: 'NSE:TCS' });
 const openPosition = (): PositionCtx =>
@@ -25,7 +26,7 @@ const stopOrder = (status: BrokerOrder['status']): BrokerOrder => ({
   orderType: 'SL-M',
   triggerPrice: 497.7,
   status,
-  tag: 'sig-1:STOP',
+  tag: buildTag(shortId('sig-1'), 'S'),
   updatedAt: new Date('2026-12-17T04:30:00.000Z'),
 });
 
@@ -43,6 +44,13 @@ describe('planReconcile', () => {
       quantityMismatches: [],
       closedAtBroker: [],
     });
+  });
+
+  it('recognizes a protective stop created before the tag migration', () => {
+    const legacy = { ...stopOrder('OPEN'), tag: 'sig-1:STOP' };
+    expect(
+      planReconcile([openPosition()], [position(50)], [legacy]).missingStops,
+    ).toEqual([]);
   });
 
   it('flags an open position whose stop is gone or finished', () => {

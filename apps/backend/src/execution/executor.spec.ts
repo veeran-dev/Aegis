@@ -9,10 +9,16 @@ import { istTime, riskSignal } from '../../test/factories/risk';
 import { tick } from '../../test/factories/tick';
 import { FaultyBroker } from '../../test/mocks/faultyBroker';
 import { RecordingLogger } from '../../test/mocks/memoryEventStore';
-import { Executor, type OpenPositionReader } from './executor';
+import {
+  Executor,
+  type OpenPositionReader,
+  type SignalTagStore,
+} from './executor';
 import { OrderGateway } from './orderGateway';
 import { PaperBroker } from './paperBroker';
 import { attachPaperFeed } from './paperFeed';
+import { buildTag, parseTag, shortId } from './orderTag';
+import * as orderTags from './orderTag';
 
 const SYMBOL = 'NSE:TCS';
 
@@ -33,7 +39,11 @@ const longSignal = (overrides: Partial<Signal> = {}): Signal =>
   });
 
 function setup(
-  options: { fillFraction?: number; recovery?: OpenPositionReader } = {},
+  options: {
+    fillFraction?: number;
+    recovery?: OpenPositionReader;
+    tagStore?: SignalTagStore;
+  } = {},
 ) {
   const clock = new SimClock(istTime('10:30:00'));
   const logger = new RecordingLogger();
@@ -63,6 +73,7 @@ function setup(
     logger,
     newId: () => `id-${(counter += 1)}`,
     recovery: options.recovery,
+    tagStore: options.tagStore,
   });
   executor.start();
 
@@ -105,10 +116,10 @@ function setup(
     await executor.settle();
   };
   const bookOf = async () => paper.getOrders();
-  const live = async (suffix: string) =>
+  const live = async (kind: 'E' | 'S') =>
     (await paper.getOrders()).find(
       (o) =>
-        o.tag.endsWith(suffix) &&
+        parseTag(o.tag)?.kind === kind &&
         o.status !== 'CANCELLED' &&
         o.status !== 'REJECTED',
     );
@@ -145,7 +156,7 @@ describe('Executor: the full trade (paper)', () => {
     const h = setup();
 
     await h.approve(longSignal());
-    const entry = await h.live(':ENTRY');
+    const entry = await h.live('E');
     expect(entry).toMatchObject({
       orderType: 'SL',
       side: 'BUY',
@@ -166,7 +177,7 @@ describe('Executor: the full trade (paper)', () => {
       stopLoss: 497.7,
     });
     expect(opened.correlationId).toBe('sig-1');
-    expect(await h.live(':STOP')).toMatchObject({
+    expect(await h.live('S')).toMatchObject({
       orderType: 'SL-M',
       side: 'SELL',
       quantity: 50,
@@ -179,7 +190,7 @@ describe('Executor: the full trade (paper)', () => {
       openQty: 25,
       stop: 501,
     });
-    expect(await h.live(':STOP')).toMatchObject({
+    expect(await h.live('S')).toMatchObject({
       quantity: 25,
       triggerPrice: 501,
     });
@@ -245,7 +256,7 @@ describe('Executor: the full trade (paper)', () => {
     await h.price(500); // above the sell trigger: not yet
     await h.price(499.3); // crosses down and fills at 499.3 (within the 0.1% protection)
 
-    expect(await h.live(':STOP')).toMatchObject({
+    expect(await h.live('S')).toMatchObject({
       side: 'BUY',
       orderType: 'SL-M',
       triggerPrice: 502.3,
@@ -278,9 +289,9 @@ describe('Executor: entry handling', () => {
     await h.approve(longSignal(), 40);
 
     await h.price(500.7); // fills 20
-    expect(await h.live(':STOP')).toMatchObject({ quantity: 20 });
+    expect(await h.live('S')).toMatchObject({ quantity: 20 });
     await h.price(500.8); // fills 10 more
-    expect(await h.live(':STOP')).toMatchObject({ quantity: 30 });
+    expect(await h.live('S')).toMatchObject({ quantity: 30 });
 
     h.clock.advanceTo(istTime('10:35:01'));
     await h.executor.settle();
@@ -335,6 +346,48 @@ describe('Executor: entry handling', () => {
 
     expect(await h.bookOf()).toHaveLength(1);
   });
+
+  it('rejects a second signal with a colliding short id without placing its order', async () => {
+    const shortIdSpy = jest
+      .spyOn(orderTags, 'shortId')
+      .mockReturnValue('aaaaaaaaaaaa');
+    try {
+      const h = setup();
+      await h.approve(longSignal());
+      await h.approve(longSignal({ id: 'sig-2', symbol: 'NSE:INFY' }));
+      expect(await h.bookOf()).toHaveLength(1);
+      expect(
+        h
+          .ofType('order.updated')
+          .some(
+            (e) =>
+              e.payload.signalId === 'sig-2' && e.payload.status === 'REJECTED',
+          ),
+      ).toBe(true);
+      expect(h.alerts().some((a) => a.message.includes('collision'))).toBe(
+        true,
+      );
+    } finally {
+      shortIdSpy.mockRestore();
+    }
+  });
+
+  it('does not place an order when its durable tag reservation fails', async () => {
+    const h = setup({
+      tagStore: {
+        loadTags: async () => [],
+        reserveTag: async () => {
+          throw new Error('database unavailable');
+        },
+      },
+    });
+    await h.approve(longSignal());
+    expect(await h.bookOf()).toEqual([]);
+    expect(h.ofType('order.updated')[0].payload.status).toBe('REJECTED');
+    expect(
+      h.alerts().some((a) => a.message.includes('database unavailable')),
+    ).toBe(true);
+  });
 });
 
 describe('Executor: failures (rules S6, idempotency, retries)', () => {
@@ -343,12 +396,12 @@ describe('Executor: failures (rules S6, idempotency, retries)', () => {
     await h.approve(longSignal());
     h.broker.failNext('placeOrder', {
       times: 2,
-      when: (r) => typeof r !== 'string' && r.tag.endsWith(':STOP'),
+      when: (r) => typeof r !== 'string' && parseTag(r.tag)?.kind === 'S',
     });
 
     await h.price(500.7);
 
-    expect(await h.live(':STOP')).toMatchObject({ quantity: 50 });
+    expect(await h.live('S')).toMatchObject({ quantity: 50 });
     expect(h.executor.stateOf('sig-1')?.state).toBe('OPEN_FULL');
     expect(h.alerts().filter((a) => a.level === 'critical')).toEqual([]);
   });
@@ -358,7 +411,7 @@ describe('Executor: failures (rules S6, idempotency, retries)', () => {
     await h.approve(longSignal());
     h.broker.failNext('placeOrder', {
       times: 10,
-      when: (r) => typeof r !== 'string' && r.tag.endsWith(':STOP'),
+      when: (r) => typeof r !== 'string' && parseTag(r.tag)?.kind === 'S',
     });
 
     await h.price(500.7);
@@ -387,7 +440,8 @@ describe('Executor: failures (rules S6, idempotency, retries)', () => {
     expect(await h.paper.getPositions()).toEqual([]);
     expect(
       (await h.bookOf()).some(
-        (order) => order.tag.endsWith(':STOP') && order.reason === 'TICK_SIZE',
+        (order) =>
+          parseTag(order.tag)?.kind === 'S' && order.reason === 'TICK_SIZE',
       ),
     ).toBe(true);
     expect(h.alerts().some((alert) => alert.level === 'critical')).toBe(true);
@@ -398,12 +452,14 @@ describe('Executor: failures (rules S6, idempotency, retries)', () => {
     await openPosition(h);
     h.broker.failNext('placeOrder', {
       times: 3,
-      when: (r) => typeof r !== 'string' && r.tag.includes(':EXIT:'),
+      when: (r) =>
+        typeof r !== 'string' &&
+        ['T', 'X'].includes(parseTag(r.tag)?.kind ?? ''),
     });
 
     await h.price(503.6); // T1 reached, but the market exit keeps failing
 
-    expect(await h.live(':STOP')).toMatchObject({
+    expect(await h.live('S')).toMatchObject({
       quantity: 50,
       triggerPrice: 497.7,
     }); // full stop restored
@@ -436,15 +492,15 @@ describe('Executor: failures (rules S6, idempotency, retries)', () => {
       orderType: 'SL' as const,
       triggerPrice: 500.65,
       price: 501.15,
-      tag: 'sig-1:ENTRY',
+      tag: buildTag(shortId('sig-1'), 'E'),
     };
 
     const again = await gateway.ensureOrder(request);
 
     expect(
-      (await h.bookOf()).filter((o) => o.tag === 'sig-1:ENTRY'),
+      (await h.bookOf()).filter((o) => o.tag === request.tag),
     ).toHaveLength(1);
-    expect(again.tag).toBe('sig-1:ENTRY');
+    expect(again.tag).toBe(request.tag);
   });
 
   it('survives duplicate order updates without double counting fills', async () => {
@@ -462,7 +518,7 @@ describe('Executor: failures (rules S6, idempotency, retries)', () => {
       openQty: 50,
       entryQty: 50,
     });
-    expect(order.tag).toBe('sig-1:ENTRY');
+    expect(order.tag).toBe(buildTag(shortId('sig-1'), 'E'));
     expect(h.ofType('position.opened')).toHaveLength(1);
   });
 
@@ -481,13 +537,13 @@ describe('Executor: failures (rules S6, idempotency, retries)', () => {
       state: 'OPEN_FULL',
       openQty: 50,
     });
-    expect(await h.live(':STOP')).toBeDefined();
+    expect(await h.live('S')).toBeDefined();
   });
 
   it('puts a missing stop back on reconnect (feed DOWN -> HEALTHY)', async () => {
     const h = setup();
     await openPosition(h);
-    const stop = await h.live(':STOP');
+    const stop = await h.live('S');
     h.broker.dropUpdates = true;
     await h.paper.cancelOrder(stop?.brokerOrderId ?? ''); // cancelled behind our back
     h.broker.dropUpdates = false;
@@ -496,7 +552,7 @@ describe('Executor: failures (rules S6, idempotency, retries)', () => {
     h.market.emit('feed.health', { state: 'HEALTHY', staleSymbols: [] });
     await h.executor.settle();
 
-    expect(await h.live(':STOP')).toMatchObject({
+    expect(await h.live('S')).toMatchObject({
       quantity: 50,
       triggerPrice: 497.7,
     });
@@ -505,12 +561,12 @@ describe('Executor: failures (rules S6, idempotency, retries)', () => {
   it('replaces a stop that the broker cancels while the position is open', async () => {
     const h = setup();
     await openPosition(h);
-    const stop = await h.live(':STOP');
+    const stop = await h.live('S');
 
     await h.paper.cancelOrder(stop?.brokerOrderId ?? '');
     await h.executor.settle();
 
-    expect(await h.live(':STOP')).toMatchObject({ quantity: 50 });
+    expect(await h.live('S')).toMatchObject({ quantity: 50 });
   });
 });
 
@@ -533,9 +589,9 @@ describe('Executor: hard exits', () => {
     expect((await h.bookOf()).filter((o) => o.status === 'OPEN')).toEqual([]);
 
     await h.approve(longSignal({ id: 'sig-3' }));
-    expect((await h.bookOf()).some((o) => o.tag.startsWith('sig-3'))).toBe(
-      false,
-    );
+    expect(
+      (await h.bookOf()).some((o) => o.tag === buildTag(shortId('sig-3'), 'E')),
+    ).toBe(false);
     expect(
       h.alerts().some((a) => a.message.includes('Kill switch is on')),
     ).toBe(true);
@@ -561,7 +617,9 @@ describe('Executor: hard exits', () => {
     await openPosition(h);
     h.broker.failNext('placeOrder', {
       times: 20,
-      when: (r) => typeof r !== 'string' && r.tag.includes(':EXIT:'),
+      when: (r) =>
+        typeof r !== 'string' &&
+        ['T', 'X'].includes(parseTag(r.tag)?.kind ?? ''),
     });
 
     await h.executor.squareOffAll();
@@ -672,10 +730,10 @@ describe('Executor: reconciliation', () => {
       side: 'SELL',
       quantity: 50,
       orderType: 'MARKET',
-      tag: 'manual-exit',
+      tag: 'manualexit',
     });
     h.broker.dropUpdates = false;
-    const stop = await h.live(':STOP');
+    const stop = await h.live('S');
     await h.paper.cancelOrder(stop?.brokerOrderId ?? '');
 
     h.clock.advanceBy(60_000);
@@ -689,6 +747,53 @@ describe('Executor: reconciliation', () => {
 });
 
 describe('Executor: P&L and recovery', () => {
+  it('rebuilds the tag mapping and reconciles existing orders after restart without duplicating fills or stops', async () => {
+    const mappings = new Map<string, string>();
+    const tagStore: SignalTagStore = {
+      loadTags: async () =>
+        [...mappings].map(([shortId, signalId]) => ({ shortId, signalId })),
+      reserveTag: async (signalId, id) => {
+        mappings.set(id, signalId);
+      },
+    };
+    const h = setup({ tagStore });
+    await openPosition(h);
+    const saved = h.ofType('position.opened')[0].payload;
+    h.executor.stop();
+
+    const logger = new RecordingLogger();
+    const hub = new InProcessBus(h.clock, 'paper', logger);
+    const executor = new Executor({
+      clock: h.clock,
+      bus: hub.forModule('execution'),
+      gateway: new OrderGateway({
+        clock: h.clock,
+        broker: h.broker,
+        sleep: async () => undefined,
+      }),
+      tickSizes: { tickSize: () => 0.05 },
+      logger,
+      newId: () => 'restart-id',
+      tagStore,
+      recovery: { loadOpen: async () => [saved] },
+    });
+    await executor.recover();
+    executor.start();
+    h.clock.advanceBy(60_000);
+    await executor.settle();
+
+    expect(executor.stateOf(saved.signalId)).toMatchObject({
+      state: 'OPEN_FULL',
+      entryQty: 50,
+      openQty: 50,
+    });
+    expect(await h.bookOf()).toHaveLength(2);
+    expect(
+      (await h.bookOf()).filter((o) => parseTag(o.tag)?.kind === 'S'),
+    ).toHaveLength(1);
+    executor.stop();
+  });
+
   it('emits pnl.updated at most once per second', async () => {
     const h = setup();
     await openPosition(h);
@@ -732,7 +837,7 @@ describe('Executor: P&L and recovery', () => {
       side: 'BUY',
       quantity: 40,
       orderType: 'MARKET',
-      tag: 'sig-9:ENTRY',
+      tag: buildTag(shortId('sig-9'), 'E'),
     });
 
     await h.executor.recover();
@@ -741,10 +846,10 @@ describe('Executor: P&L and recovery', () => {
       state: 'OPEN_FULL',
       openQty: 40,
     });
-    expect(await h.live(':STOP')).toMatchObject({
+    expect(await h.live('S')).toMatchObject({
       quantity: 40,
       triggerPrice: 497.7,
-      tag: 'sig-9:STOP',
+      tag: buildTag(shortId('sig-9'), 'S'),
     });
   });
 
@@ -771,7 +876,7 @@ describe('Executor: P&L and recovery', () => {
       orderType: 'SL',
       triggerPrice: 510,
       price: 511,
-      tag: 'sig-8:ENTRY',
+      tag: buildTag(shortId('sig-8'), 'E'),
     });
 
     await h.executor.recover();

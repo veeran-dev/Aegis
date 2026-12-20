@@ -33,7 +33,11 @@ import {
   type PipelineInput,
 } from '../market-data/marketPipeline';
 import type { Broker } from '../execution/broker';
-import { Executor, type OpenPositionReader } from '../execution/executor';
+import {
+  Executor,
+  type OpenPositionReader,
+  type SignalTagStore,
+} from '../execution/executor';
 import { OrderGateway } from '../execution/orderGateway';
 import { PaperBroker } from '../execution/paperBroker';
 import { attachPaperFeed } from '../execution/paperFeed';
@@ -72,6 +76,7 @@ export interface TradingSystemDeps {
   /** Omit for the PaperBroker; a live broker is only accepted when mode is live. */
   broker?: Broker;
   recovery?: OpenPositionReader;
+  tagStore?: SignalTagStore;
   /** News is optional: without all three, signals see a neutral score. */
   news?: { source: AnnouncementSource; llm: LlmClient; store: ScoreStore };
   /** Runs after the session is wound down (for example the analytics ETL). */
@@ -92,6 +97,9 @@ export function createTradingSystem(deps: TradingSystemDeps) {
   const { clock, logger, mode } = deps;
   if (mode !== 'paper' && !deps.broker) {
     throw new Error('Live mode needs an explicit broker; none is configured.');
+  }
+  if (mode === 'live' && (!deps.tagStore || !deps.recovery)) {
+    throw new Error('Live mode requires durable execution recovery and tags.');
   }
   const symbols = [
     ...new Set([...deps.watchlist, instrumentConfig.indexSymbol]),
@@ -206,6 +214,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     logger,
     newId: deps.newId,
     recovery: deps.recovery,
+    tagStore: deps.tagStore,
   });
 
   let cancelSchedule: (() => void) | undefined;
@@ -278,8 +287,8 @@ export function createTradingSystem(deps: TradingSystemDeps) {
       await indicators.start(symbols);
       signals.start(eligible, instrumentConfig.indexSymbol);
       await risk.start();
-      executor.start();
       await executor.recover();
+      executor.start();
       await loadCircuits(deps.circuits, quotes, deps.watchlist, logger);
       pipeline.start(symbols);
       await news?.start();

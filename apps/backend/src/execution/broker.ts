@@ -8,7 +8,7 @@ export interface OrderRequest {
   orderType: OrderType;
   price?: number;
   triggerPrice?: number;
-  /** `signalId:KIND`, used to find an order again and so retries never duplicate. */
+  /** Alphanumeric, 1-20 characters; stable across retries for idempotency. */
   tag: string;
 }
 

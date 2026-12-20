@@ -525,6 +525,14 @@ export interface Broker {
 - Flat by 15:20 every day; if not, `system.alert` at highest level.
 - Idempotent order placement: a retry with the same `signalId + kind` must not create a duplicate order (check order tag/book first).
 
+Execution reserves a deterministic short broker tag on the signal row before
+placing an order. Tags are alphanumeric and at most 20 characters; the
+mode-scoped unique index prevents collisions. Apply migration 008 before
+starting the updated runtime. Recovery also recognizes legacy order tags so an
+existing entry or protective stop is not duplicated during the upgrade.
+The in-process paper broker does not persist its order book across a process
+restart; position recovery requires a broker adapter with a durable order book.
+
 ### Build instructions (AI agent)
 - Build `PaperBroker` first; build `KiteBroker` only after the whole flow passes in paper mode.
 - Position manager is a pure state machine (`(state, event) → {state, actions[]}`); a separate executor performs the actions against the `Broker`. Test the state machine without any broker.

@@ -1,6 +1,7 @@
 import type { BrokerOrder, BrokerPosition } from './broker';
 import { isTerminal } from './broker';
 import type { PositionCtx } from './positionMachine';
+import { buildTag, shortId } from './orderTag';
 
 export interface ReconcilePlan {
   /** Open positions with no live protective stop at the broker. */
@@ -52,7 +53,9 @@ export function planReconcile(
     }
     const stop = brokerOrders.find(
       (order) =>
-        order.tag === `${ctx.signalId}:STOP` && !isTerminal(order.status),
+        (order.tag === buildTag(shortId(ctx.signalId), 'S') ||
+          order.tag === `${ctx.signalId}:STOP`) &&
+        !isTerminal(order.status),
     );
     if (!stop) plan.missingStops.push(ctx.signalId);
   }

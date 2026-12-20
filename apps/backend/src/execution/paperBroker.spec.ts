@@ -34,7 +34,7 @@ function setup(
       symbol: 'NSE:TCS',
       side: 'BUY',
       quantity: 10,
-      tag: 'sig:ENTRY',
+      tag: 'sigENTRY',
       ...request,
     });
   const order = async (id: string) =>
@@ -57,7 +57,7 @@ describe('PaperBroker order matching', () => {
     const sell = await place({
       orderType: 'MARKET',
       side: 'SELL',
-      tag: 'sig:EXIT',
+      tag: 'sigEXIT',
     });
     expect((await order(sell.brokerOrderId))?.avgPrice).toBe(99.95);
   });
@@ -199,11 +199,35 @@ describe('PaperBroker order matching', () => {
     await broker.cancelOrder(brokerOrderId);
 
     expect(updates.map((u) => u.status)).toEqual(['OPEN', 'CANCELLED']);
-    expect(updates[0].tag).toBe('sig:ENTRY');
+    expect(updates[0].tag).toBe('sigENTRY');
   });
 });
 
 describe('PaperBroker rules', () => {
+  it.each(['a'.repeat(21), 'signal:ENTRY', ''])(
+    'rejects invalid tag %s without filling',
+    async (tag) => {
+      const { place, order, price, updates } = setup();
+      price(100);
+      const placed = await place({ orderType: 'MARKET', tag });
+      expect(await order(placed.brokerOrderId)).toMatchObject({
+        status: 'REJECTED',
+        reason: 'TAG_INVALID',
+        filledQty: 0,
+      });
+      expect(updates[0]).toMatchObject({
+        status: 'REJECTED',
+        reason: 'TAG_INVALID',
+      });
+    },
+  );
+
+  it('accepts a 20-character alphanumeric tag', async () => {
+    const { place, order } = setup();
+    const placed = await place({ orderType: 'MARKET', tag: 'A'.repeat(20) });
+    expect(await order(placed.brokerOrderId)).toMatchObject({ status: 'OPEN' });
+  });
+
   it('rejects off-grid prices and triggers without matching the order', async () => {
     const { place, order, price, updates } = setup({ tickSize: 0.1 });
     price(3412.6);
@@ -296,7 +320,7 @@ describe('PaperBroker positions and margin', () => {
     price(100);
     await place({ orderType: 'MARKET', quantity: 10 });
     price(102);
-    await place({ orderType: 'MARKET', quantity: 10, tag: 'sig:ENTRY2' });
+    await place({ orderType: 'MARKET', quantity: 10, tag: 'sigENTRY2' });
 
     expect(await broker.getPositions()).toEqual([
       { symbol: 'NSE:TCS', netQty: 20, avgPrice: 101 },
@@ -307,7 +331,7 @@ describe('PaperBroker positions and margin', () => {
       orderType: 'MARKET',
       side: 'SELL',
       quantity: 20,
-      tag: 'sig:EXIT',
+      tag: 'sigEXIT',
     });
     expect(await broker.getPositions()).toEqual([]);
   });

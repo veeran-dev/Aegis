@@ -29,6 +29,7 @@ import { NseAnnouncementSource } from '../news/nseSource';
 import { PgScoreStore } from '../news/pgScoreStore';
 import { newsConfig } from '../config/news';
 import { DomainWriter } from '../logger/domainWriter';
+import { PgExecutionStore } from '../execution/executionStore';
 import { AnalyticsService } from '../analytics/analytics.service';
 import { istDate } from '../clock/ist';
 import { PgDailyStateStore } from '../risk-manager/dailyStateStore';
@@ -99,6 +100,9 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
 
     const domainWriter = new DomainWriter(pool, env.mode, logger);
     this.domainWriter = domainWriter;
+    const executionStore = new PgExecutionStore(pool, env.mode, () =>
+      domainWriter.settle(),
+    );
     const system = createTradingSystem({
       clock,
       onDayEnded: async () => {
@@ -114,6 +118,7 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
       snapshotStore: new PgSnapshotStore(pool),
       levelsStore: new PgLevelsStore(pool),
       dailyStateStore: new PgDailyStateStore(pool, env.mode),
+      tagStore: executionStore,
       circuits: this.marketData,
       newId: uuidv7,
       news: env.anthropicApiKey
