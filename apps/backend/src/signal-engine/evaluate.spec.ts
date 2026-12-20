@@ -6,8 +6,84 @@ import {
   snapshot5m,
 } from '../../test/factories/signals';
 import { evaluateStock } from './evaluate';
+import { SimClock } from '../clock/simClock';
+import {
+  InstrumentMaster,
+  InstrumentTickSizes,
+} from '../market-data/instrumentMaster';
+import { RecordingLogger } from '../../test/mocks/memoryEventStore';
 
 describe('rules section 13, Example 1: VWAP pullback long', () => {
+  it('uses the instrument master tick for all prices of a high-priced stock', async () => {
+    const clock = new SimClock(istAt('08:00:00'));
+    const logger = new RecordingLogger();
+    const master = new InstrumentMaster(
+      clock,
+      {
+        listInstruments: async () => [
+          {
+            symbol: 'NSE:TCS',
+            instrumentToken: 1,
+            tickSize: 0.1,
+            lotSize: 1,
+          },
+        ],
+      },
+      logger,
+    );
+    await master.load();
+    const provider = new InstrumentTickSizes(clock, master, {}, logger);
+    const base = exampleOneInput();
+    const factor = 6.8;
+    const window = base.window.map((candle) => ({
+      ...candle,
+      open: candle.open * factor,
+      high: candle.high * factor,
+      low: candle.low * factor,
+      close: candle.close * factor,
+      vwap: candle.vwap * factor,
+      ema9: candle.ema9 * factor,
+      ema20: candle.ema20 * factor,
+      atr14: candle.atr14 * factor,
+    }));
+    const original = levels();
+    const highLevels = {
+      ...original,
+      pdh: original.pdh * factor,
+      pdl: original.pdl * factor,
+      pdc: original.pdc * factor,
+      pivot: original.pivot * factor,
+      tc: original.tc * factor,
+      bc: original.bc * factor,
+      r1: original.r1 * factor,
+      r2: original.r2 * factor,
+      s1: original.s1 * factor,
+      s2: original.s2 * factor,
+      atrDaily: original.atrDaily * factor,
+      atr5: original.atr5 * factor,
+      dailyEma20: original.dailyEma20 * factor,
+      zones: original.zones.map((zone) => zone * factor),
+    };
+    const { signal, evaluation } = evaluateStock({
+      ...base,
+      window,
+      snapshot: window[window.length - 1],
+      levels: highLevels,
+      tickSize: provider.tickSize('NSE:TCS'),
+    });
+    expect(evaluation.outcome).toBe('SIGNAL');
+    expect(signal).toBeDefined();
+    for (const price of [
+      signal?.entry,
+      signal?.stopLoss,
+      signal?.t1,
+      signal?.t2,
+    ]) {
+      expect(price).toBeDefined();
+      expect((price ?? 0) * 10).toBeCloseTo(Math.round((price ?? 0) * 10), 8);
+    }
+  });
+
   it('produces entry 500.65, stop 497.70, T1 503.60, T2 505.50 to the tick', () => {
     const { signal, evaluation } = evaluateStock(exampleOneInput());
 

@@ -58,6 +58,11 @@ export class PaperBroker implements Broker {
 
   async placeOrder(request: OrderRequest): Promise<{ brokerOrderId: string }> {
     this.validate(request);
+    const invalidTick = [request.price, request.triggerPrice].some(
+      (price) =>
+        price !== undefined &&
+        !isTickMultiple(price, this.deps.tickSize(request.symbol)),
+    );
     const brokerOrderId = `PAPER-${(this.sequence += 1)}`;
     const order: PaperOrder = {
       brokerOrderId,
@@ -70,7 +75,8 @@ export class PaperBroker implements Broker {
       ...(request.triggerPrice !== undefined
         ? { triggerPrice: request.triggerPrice }
         : {}),
-      status: 'OPEN',
+      status: invalidTick ? 'REJECTED' : 'OPEN',
+      ...(invalidTick ? { reason: 'TICK_SIZE' } : {}),
       filledQty: 0,
       updatedAt: this.deps.clock.now(),
       triggered: false,
@@ -78,7 +84,7 @@ export class PaperBroker implements Broker {
     this.orders.set(brokerOrderId, order);
     this.emit(order);
     const price = this.lastPrice.get(order.symbol);
-    if (price !== undefined) this.match(order, price);
+    if (!invalidTick && price !== undefined) this.match(order, price);
     return { brokerOrderId };
   }
 
@@ -89,6 +95,15 @@ export class PaperBroker implements Broker {
     const order = this.open(brokerOrderId);
     const next = { ...order, ...definedOnly(changes) };
     this.validate(next);
+    if (
+      [next.price, next.triggerPrice].some(
+        (price) =>
+          price !== undefined &&
+          !isTickMultiple(price, this.deps.tickSize(order.symbol)),
+      )
+    ) {
+      throw new Error('rejected: TICK_SIZE');
+    }
     if (next.quantity < order.filledQty) {
       throw new Error('quantity cannot be below the filled quantity');
     }
@@ -258,4 +273,19 @@ function definedOnly<T extends object>(value: T): Partial<T> {
   return Object.fromEntries(
     Object.entries(value).filter(([, v]) => v !== undefined),
   ) as Partial<T>;
+}
+
+function isTickMultiple(price: number, tickSize: number): boolean {
+  const paise = Math.round(price * 100);
+  const tickPaise = Math.round(tickSize * 100);
+  return (
+    Number.isFinite(price) &&
+    price > 0 &&
+    Number.isSafeInteger(paise) &&
+    Math.abs(price * 100 - paise) < 1e-7 &&
+    Number.isSafeInteger(tickPaise) &&
+    tickPaise > 0 &&
+    Math.abs(tickSize * 100 - tickPaise) < 1e-7 &&
+    paise % tickPaise === 0
+  );
 }

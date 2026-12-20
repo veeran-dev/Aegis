@@ -209,6 +209,17 @@ export interface Candle {
 - `candle.closed` for a bucket is emitted at most once (a repair uses `candle.repaired`).
 - Never uses local clock for candle timestamps.
 
+The trading system loads the Kite NSE instrument master at day startup after
+authentication, at most once per IST day. Its per-symbol tick size is shared
+by signals, execution, and the paper broker. If unavailable, the system warns
+and estimates the tick from the previous close, then uses a configured override
+only when no close exists; without any source it fails rather than guessing.
+Symbols without a resolvable tick are excluded from signal generation.
+The price-band estimate is indicative: NSE reviews tick sizes monthly, so the
+previous close alone cannot guarantee the current exchange tick. Verify the
+instrument master before relying on fallback prices. Paper orders validate
+limit and trigger prices against the same resolved tick.
+
 ### Build instructions (AI agent)
 - Implement `KiteTickerAdapter` (raw → `NormalizedTick`) separately from `CandleBuilder` (pure logic, no I/O). `CandleBuilder` must be fully unit-testable with a fake clock.
 - Write tests first: bucket alignment (09:15, 09:20 … 15:25), cumulative volume deltas, volume reset, late tick drop, empty bucket, timer close, 15m aggregation, dirty marking.

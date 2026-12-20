@@ -125,7 +125,6 @@ describe('isNiftyShock (G8 trigger)', () => {
 describe('ConfigEventCalendar (G7 input)', () => {
   const calendar = new ConfigEventCalendar({
     indexSymbol: 'NSE:NIFTY 50',
-    defaultTickSize: 0.05,
     tickSizes: {},
     sectors: {},
     events: [{ name: 'Budget speech', at: '2026-12-17T11:00:00+05:30' }],

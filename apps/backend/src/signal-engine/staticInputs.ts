@@ -1,19 +1,5 @@
 import { instrumentConfig, type InstrumentConfig } from '../config/instruments';
-import type {
-  EventCalendar,
-  NewsScoreProvider,
-  SectorProvider,
-  TickSizeProvider,
-} from './ports';
-
-/** Tick sizes from `config/instruments.ts`. */
-export class ConfigTickSizes implements TickSizeProvider {
-  constructor(private readonly config: InstrumentConfig = instrumentConfig) {}
-
-  tickSize(symbol: string): number {
-    return this.config.tickSizes[symbol] ?? this.config.defaultTickSize;
-  }
-}
+import type { EventCalendar, NewsScoreProvider, SectorProvider } from './ports';
 
 /** Sectors from `config/instruments.ts`. */
 export class ConfigSectors implements SectorProvider {

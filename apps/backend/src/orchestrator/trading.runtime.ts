@@ -21,6 +21,7 @@ import { PgEventSink } from '../logger/eventSink';
 import { NdjsonSpillStore } from '../logger/ndjsonSpillStore';
 import { PgCandleRepository } from '../market-data/candleRepository';
 import { KiteHistoricalSource } from '../market-data/kite-historical.source';
+import { KiteInstrumentSource } from '../market-data/instrumentMaster';
 import { MarketDataCollector } from '../market-data/market-data-collector.service';
 import { MarketDataService } from '../market-data/market-data.service';
 import { AnthropicClient } from '../news/anthropicClient';
@@ -66,6 +67,7 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
     private readonly marketData: MarketDataService,
     private readonly history: KiteHistoricalSource,
     private readonly analytics: AnalyticsService,
+    private readonly instruments: KiteInstrumentSource,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -108,6 +110,7 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
       watchlist,
       candles,
       history: this.history,
+      instruments: this.instruments,
       snapshotStore: new PgSnapshotStore(pool),
       levelsStore: new PgLevelsStore(pool),
       dailyStateStore: new PgDailyStateStore(pool, env.mode),

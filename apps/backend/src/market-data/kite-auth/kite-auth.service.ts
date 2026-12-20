@@ -10,7 +10,7 @@ import { Connect, KiteConnect } from 'kiteconnect';
 
 export type MarketDataClient = Pick<
   Connect,
-  'getLTP' | 'getQuote' | 'getHistoricalData'
+  'getLTP' | 'getQuote' | 'getHistoricalData' | 'getInstruments'
 >;
 
 @Injectable()

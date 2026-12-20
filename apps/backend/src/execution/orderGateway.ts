@@ -70,7 +70,15 @@ export class OrderGateway {
     let lastError: unknown;
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       try {
-        return await this.ensureOrder(request);
+        const order = await this.ensureOrder(request);
+        if (order.status === 'REJECTED' || order.status === 'CANCELLED') {
+          throw new Error(
+            `order ${order.brokerOrderId} ${order.status}: ${
+              order.reason ?? 'no reason'
+            }`,
+          );
+        }
+        return order;
       } catch (error) {
         lastError = error;
         if (attempt < retries) await this.sleep(retryDelayMs);

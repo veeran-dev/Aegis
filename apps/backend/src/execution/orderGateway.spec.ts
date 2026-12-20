@@ -78,4 +78,20 @@ describe('OrderGateway', () => {
     );
     expect(await paper.getOrders()).toEqual([]);
   });
+
+  it('retries a broker-rejected protective stop instead of treating it as protection', async () => {
+    const { paper, gateway } = setup();
+    await expect(
+      gateway.ensureOrderWithRetry({
+        ...request,
+        tag: 'sig-1:STOP',
+        orderType: 'SL-M',
+        price: undefined,
+        triggerPrice: 500.03,
+      }),
+    ).rejects.toThrow('TICK_SIZE');
+    expect(
+      (await paper.getOrders()).every((order) => order.status === 'REJECTED'),
+    ).toBe(true);
+  });
 });

@@ -376,6 +376,23 @@ describe('Executor: failures (rules S6, idempotency, retries)', () => {
     ).toBe(true);
   });
 
+  it('closes the position if the broker rejects an off-grid protective stop', async () => {
+    const h = setup();
+    await h.approve(longSignal({ stopLoss: 497.73 }));
+    await h.price(500.7);
+
+    expect(h.ofType('position.closed')[0]?.payload.exitReason).toBe(
+      'UNPROTECTED',
+    );
+    expect(await h.paper.getPositions()).toEqual([]);
+    expect(
+      (await h.bookOf()).some(
+        (order) => order.tag.endsWith(':STOP') && order.reason === 'TICK_SIZE',
+      ),
+    ).toBe(true);
+    expect(h.alerts().some((alert) => alert.level === 'critical')).toBe(true);
+  });
+
   it('re-protects the position when an exit order is rejected, and retries the exit later', async () => {
     const h = setup();
     await openPosition(h);

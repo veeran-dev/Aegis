@@ -1,5 +1,6 @@
 import { InProcessBus } from '../bus/inProcessBus';
 import type { Clock } from '../clock/clock';
+import { istDate } from '../clock/ist';
 import { instrumentConfig } from '../config/instruments';
 import { marketConfig } from '../config/market';
 import { restrictedConfig } from '../config/restricted';
@@ -23,6 +24,11 @@ import {
 } from '../market-data/backfill';
 import { HistoryLoader } from '../market-data/historyLoader';
 import {
+  InstrumentMaster,
+  InstrumentTickSizes,
+  type InstrumentSource,
+} from '../market-data/instrumentMaster';
+import {
   MarketPipeline,
   type PipelineInput,
 } from '../market-data/marketPipeline';
@@ -38,7 +44,6 @@ import { SignalEngine } from '../signal-engine/engine';
 import {
   ConfigEventCalendar,
   ConfigSectors,
-  ConfigTickSizes,
   NeutralNews,
 } from '../signal-engine/staticInputs';
 import { NewsBook } from '../news/effectiveScore';
@@ -58,6 +63,7 @@ export interface TradingSystemDeps {
   watchlist: readonly string[];
   candles: CandleRepository & CandleReader & DailyCandleStore;
   history: HistoryBarSource & HistoricalSource;
+  instruments?: InstrumentSource;
   snapshotStore: SnapshotStore;
   levelsStore: LevelsStore;
   dailyStateStore: DailyStateStore;
@@ -91,7 +97,13 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     ...new Set([...deps.watchlist, instrumentConfig.indexSymbol]),
   ];
   const hub = new InProcessBus(clock, mode, logger);
-  const tickSizes = new ConfigTickSizes();
+  const master = new InstrumentMaster(clock, deps.instruments, logger);
+  const tickSizes = new InstrumentTickSizes(
+    clock,
+    master,
+    instrumentConfig.tickSizes,
+    logger,
+  );
 
   const paper =
     mode === 'paper'
@@ -219,15 +231,52 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     /** Pre-market preparation, then live processing for the rest of the day. */
     async startDay(): Promise<void> {
       if (running) return;
+      await master.load();
       const failed = (await loader.ensure(symbols)).filter((r) => !r.ok);
       if (failed.length > 0) {
         logger.warn('Trading without history for some symbols', {
           symbols: failed.map((r) => r.symbol),
         });
       }
+      const closes = new Map<string, number>();
+      for (const symbol of deps.watchlist) {
+        if (master.tickSize(symbol) !== undefined) continue;
+        try {
+          const daily = await deps.candles.readDaily(
+            symbol,
+            istDate(clock.now()),
+            1,
+          );
+          const previous = daily[daily.length - 1];
+          if (previous) closes.set(symbol, previous.close);
+        } catch (error) {
+          logger.warn('Previous close unavailable for tick size', {
+            symbol,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      tickSizes.setPreviousCloses(closes);
+      const eligible = deps.watchlist.filter((symbol) => {
+        try {
+          tickSizes.tickSize(symbol);
+          return true;
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          logger.error('Symbol excluded: tick size unavailable', {
+            symbol,
+            reason,
+          });
+          alert.emit('system.alert', {
+            level: 'error',
+            message: `Tick size unavailable for ${symbol}; excluded today`,
+          });
+          return false;
+        }
+      });
       await levels.run(symbols);
       await indicators.start(symbols);
-      signals.start(deps.watchlist, instrumentConfig.indexSymbol);
+      signals.start(eligible, instrumentConfig.indexSymbol);
       await risk.start();
       executor.start();
       await executor.recover();

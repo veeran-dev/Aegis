@@ -8,6 +8,7 @@ import { MarketDataCollector } from './market-data-collector.service';
 import { MarketTickStore } from './market-tick.store';
 import { CandleService } from './candle.service';
 import { KiteHistoricalSource } from './kite-historical.source';
+import { KiteInstrumentSource } from './instrumentMaster';
 
 @Module({
   providers: [
@@ -18,8 +19,14 @@ import { KiteHistoricalSource } from './kite-historical.source';
     MarketTickStore,
     CandleService,
     KiteHistoricalSource,
+    KiteInstrumentSource,
   ],
   controllers: [KiteAuthController, MarketDataController],
-  exports: [MarketDataCollector, MarketDataService, KiteHistoricalSource],
+  exports: [
+    MarketDataCollector,
+    MarketDataService,
+    KiteHistoricalSource,
+    KiteInstrumentSource,
+  ],
 })
 export class MarketDataModule {}

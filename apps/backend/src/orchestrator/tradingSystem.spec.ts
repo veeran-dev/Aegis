@@ -17,17 +17,22 @@ const circuits: CircuitSource = {
   }),
 };
 
-function setup(at = '08:50:00') {
+function setup(
+  at = '08:50:00',
+  instruments?: Parameters<typeof createTradingSystem>[0]['instruments'],
+) {
   const clock = new SimClock(istTime(at));
   const logger = new RecordingLogger();
+  const candles = new MemoryCandleRepository();
   let id = 0;
   const system = createTradingSystem({
     clock,
     logger,
     mode: 'paper',
     watchlist: ['NSE:TCS'],
-    candles: new MemoryCandleRepository(),
+    candles,
     history: { bars: async () => [], minuteBars: async () => [] },
+    instruments,
     snapshotStore: new MemorySnapshotStore(),
     levelsStore: new MemoryLevelsStore(),
     dailyStateStore: new MemoryDailyStateStore(),
@@ -35,10 +40,78 @@ function setup(at = '08:50:00') {
     sleep: async () => undefined,
     newId: () => `id-${(id += 1)}`,
   });
-  return { clock, logger, system };
+  return { clock, logger, system, candles };
 }
 
 describe('createTradingSystem', () => {
+  it('loads the instrument master before starting and does not reload during the day', async () => {
+    const listInstruments = jest.fn().mockResolvedValue([
+      {
+        symbol: 'NSE:TCS',
+        instrumentToken: 1,
+        tickSize: 0.1,
+        lotSize: 1,
+      },
+    ]);
+    const { system } = setup('08:50:00', { listInstruments });
+    await system.startDay();
+    await system.startDay();
+    expect(listInstruments).toHaveBeenCalledTimes(1);
+    expect(listInstruments).toHaveBeenCalledWith('NSE');
+  });
+
+  it('uses the stored previous close when the instrument source fails', async () => {
+    const { system, candles, logger } = setup('08:50:00', {
+      listInstruments: async () => {
+        throw new Error('offline');
+      },
+    });
+    await candles.upsertDaily([
+      {
+        symbol: 'NSE:TCS',
+        tradeDate: '2026-12-16',
+        open: 3400,
+        high: 3420,
+        low: 3390,
+        close: 3412.65,
+        volume: 1000,
+      },
+    ]);
+
+    await system.startDay();
+
+    expect(logger.lines).toContainEqual(
+      expect.objectContaining({
+        message: 'Using indicative previous-close tick size',
+        fields: expect.objectContaining({ symbol: 'NSE:TCS', tickSize: 0.1 }),
+      }),
+    );
+    expect(
+      logger.lines.some(
+        (line) => line.message === 'Symbol excluded: tick size unavailable',
+      ),
+    ).toBe(false);
+  });
+
+  it('alerts and excludes a symbol when no tick size can be resolved', async () => {
+    const { system, logger } = setup();
+    const alerts: string[] = [];
+    system.hub.forModule('orchestrator').on('system.alert', (event) => {
+      alerts.push(event.payload.message);
+    });
+
+    await system.startDay();
+
+    expect(
+      logger.lines.some(
+        (line) => line.message === 'Symbol excluded: tick size unavailable',
+      ),
+    ).toBe(true);
+    expect(alerts).toContain(
+      'Tick size unavailable for NSE:TCS; excluded today',
+    );
+  });
+
   it('starts the day, feeds ticks to the risk quotes, and loads circuit limits', async () => {
     const { clock, system } = setup();
 

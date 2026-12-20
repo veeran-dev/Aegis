@@ -18,8 +18,6 @@ const events: readonly ScheduledEvent[] = [];
 export const instrumentConfig = deepFreeze({
   /** The index used for the market regime. */
   indexSymbol: 'NSE:NIFTY 50',
-  /** NSE equity tick size unless overridden in `tickSizes`. */
-  defaultTickSize: 0.05,
   /** Per-symbol tick size overrides, e.g. { "NSE:SOMEETF": 0.01 }. */
   tickSizes,
   /** Symbol to sector, e.g. { "NSE:TCS": "IT", "NSE:INFY": "IT" } (rule F6). */

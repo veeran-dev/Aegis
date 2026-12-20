@@ -22,6 +22,7 @@ export interface BrokerOrder {
   price?: number;
   triggerPrice?: number;
   status: OrderStatus;
+  reason?: string;
   filledQty: number;
   avgPrice?: number;
   updatedAt: Date;

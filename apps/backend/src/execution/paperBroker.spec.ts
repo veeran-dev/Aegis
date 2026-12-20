@@ -5,13 +5,17 @@ import type { BrokerOrderUpdate, OrderRequest } from './broker';
 import { PaperBroker } from './paperBroker';
 
 function setup(
-  options: { fillFraction?: number; slippageTicks?: number } = {},
+  options: {
+    fillFraction?: number;
+    slippageTicks?: number;
+    tickSize?: number;
+  } = {},
 ) {
   const clock = new SimClock(new Date('2026-12-17T04:30:00.000Z'));
   const broker = new PaperBroker({
     clock,
     logger: new RecordingLogger(),
-    tickSize: () => 0.05,
+    tickSize: () => options.tickSize ?? 0.05,
     capital: 200_000,
     marginFactor: 0.2,
     config: {
@@ -200,6 +204,41 @@ describe('PaperBroker order matching', () => {
 });
 
 describe('PaperBroker rules', () => {
+  it('rejects off-grid prices and triggers without matching the order', async () => {
+    const { place, order, price, updates } = setup({ tickSize: 0.1 });
+    price(3412.6);
+    const rejected = await place({ orderType: 'LIMIT', price: 3412.65 });
+    expect(await order(rejected.brokerOrderId)).toMatchObject({
+      status: 'REJECTED',
+      reason: 'TICK_SIZE',
+      filledQty: 0,
+    });
+    expect(updates[0]).toMatchObject({
+      status: 'REJECTED',
+      reason: 'TICK_SIZE',
+    });
+    const trigger = await place({ orderType: 'SL-M', triggerPrice: 3412.65 });
+    expect(await order(trigger.brokerOrderId)).toMatchObject({
+      status: 'REJECTED',
+    });
+    const accepted = await place({ orderType: 'LIMIT', price: 3412.6 });
+    expect(await order(accepted.brokerOrderId)).toMatchObject({
+      status: 'COMPLETE',
+    });
+  });
+
+  it('rejects off-grid modifications without changing the existing stop', async () => {
+    const { place, broker, order } = setup({ tickSize: 0.1 });
+    const placed = await place({ orderType: 'SL-M', triggerPrice: 3412.6 });
+    await expect(
+      broker.modifyOrder(placed.brokerOrderId, { triggerPrice: 3412.65 }),
+    ).rejects.toThrow('TICK_SIZE');
+    expect(await order(placed.brokerOrderId)).toMatchObject({
+      status: 'OPEN',
+      triggerPrice: 3412.6,
+    });
+  });
+
   it.each([
     ['zero quantity', { orderType: 'MARKET' as const, quantity: 0 }],
     ['fractional quantity', { orderType: 'MARKET' as const, quantity: 1.5 }],
