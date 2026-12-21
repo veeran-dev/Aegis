@@ -177,6 +177,17 @@ export class Executor {
     return this.positions.get(signalId)?.ctx;
   }
 
+  /** Symbols with an open position (they keep being streamed and managed). */
+  openSymbols(): string[] {
+    return [
+      ...new Set(
+        [...this.positions.values()]
+          .filter((m) => isOpen(m.ctx))
+          .map((m) => m.ctx.symbol),
+      ),
+    ];
+  }
+
   openPositionCount(): number {
     return [...this.positions.values()].filter((m) => isOpen(m.ctx)).length;
   }
@@ -379,6 +390,11 @@ export class Executor {
         this.apply(managed, { type: 'NEWS', sentiment: score.sentiment });
       }
     }
+  }
+
+  /** Whether price levels (used by the stall-at-level exit) are known for `symbol`. */
+  hasLevels(symbol: string): boolean {
+    return this.zones.has(symbol);
   }
 
   private onLevels(

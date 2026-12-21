@@ -172,6 +172,42 @@ describe('HistoryLoader', () => {
   );
 });
 
+describe('HistoryLoader.ensureDaily', () => {
+  it('fetches daily history only for symbols not yet up to date', async () => {
+    const source = fakeSource(DAYS);
+    const { loader } = setup(source);
+
+    const first = await loader.ensureDaily(['NSE:A', 'NSE:B'], '2026-12-16');
+    expect(first).toEqual(['NSE:A', 'NSE:B']);
+    expect(source.calls).toEqual([
+      ['NSE:A', 'day'],
+      ['NSE:B', 'day'],
+    ]);
+
+    source.calls.length = 0;
+    const second = await loader.ensureDaily(
+      ['NSE:A', 'NSE:B', 'NSE:C'],
+      '2026-12-16',
+    );
+    expect(second).toEqual(['NSE:A', 'NSE:B', 'NSE:C']);
+    expect(source.calls).toEqual([['NSE:C', 'day']]);
+  });
+
+  it('leaves out a symbol whose history fails and keeps going', async () => {
+    const { loader, logger } = setup(fakeSource(DAYS, { failFor: 'NSE:B' }));
+
+    const ready = await loader.ensureDaily(
+      ['NSE:A', 'NSE:B', 'NSE:C'],
+      '2026-12-16',
+    );
+
+    expect(ready).toEqual(['NSE:A', 'NSE:C']);
+    expect(logger.lines.map((l) => l.message)).toContain(
+      'Universe daily history unavailable',
+    );
+  });
+});
+
 describe('RateLimiter', () => {
   it('spaces calls to at most N per second using the clock', async () => {
     const clock = new SimClock(ist('08:00:00'));

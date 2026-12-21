@@ -91,4 +91,51 @@ describe('DomainWriter', () => {
     expect(queries).toHaveLength(1);
     expect(logger.lines.some((l) => l.level === 'error')).toBe(true);
   });
+
+  it('upserts one watchlist row per scanned stock, latest stage wins', async () => {
+    const { hub, writer, queries } = setup();
+
+    hub.forModule('scanner').emit('watchlist.selected', {
+      tradeDate: '2026-12-17',
+      stage: 'PRE_OPEN',
+      decidedAt: new Date('2026-12-17T03:42:00.000Z'),
+      selected: ['NSE:TCS'],
+      candidates: [
+        {
+          symbol: 'NSE:TCS',
+          sector: 'IT',
+          relVolume: 1.8,
+          avgRangePct: 1.9,
+          gapPct: 0.6,
+          newsScore: 0,
+          fundamentalTier: 'UNSCORED',
+          score: 0.62,
+          rank: 1,
+          selected: true,
+        },
+        {
+          symbol: 'NSE:SBIN',
+          newsScore: 0,
+          fundamentalTier: 'UNSCORED',
+          score: 0,
+          selected: false,
+          excludedReason: 'in ASM/GSM list',
+        },
+      ],
+    });
+    await writer.settle();
+
+    expect(queries).toHaveLength(2);
+    expect(queries[0].sql).toContain('ON CONFLICT (trade_date, mode, symbol)');
+    expect(queries[0].params.slice(0, 7)).toEqual([
+      '2026-12-17',
+      'paper',
+      'NSE:TCS',
+      'PRE_OPEN',
+      true,
+      1,
+      0.62,
+    ]);
+    expect(queries[1].params).toContain('in ASM/GSM list');
+  });
 });

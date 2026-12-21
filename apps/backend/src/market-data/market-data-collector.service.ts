@@ -28,6 +28,8 @@ export class MarketDataCollector implements OnApplicationShutdown {
   private lastGap: { detectedAt: string; recoveredAt: string | null } | null =
     null;
   private instruments: string[] = [];
+  /** Set by the trading day (today's picks); replaces the env watchlist. */
+  private override?: string[];
   private thresholdMs = 60_000;
   private startedAt = 0;
   private readonly lastTicks = new Map<
@@ -51,9 +53,11 @@ export class MarketDataCollector implements OnApplicationShutdown {
   private async startCollection(): Promise<void> {
     await this.stop();
     this.failed = false;
-    this.instruments = (process.env.MARKET_DATA_WATCHLIST || 'NSE:TCS')
-      .split(',')
-      .map((value) => value.trim());
+    this.instruments =
+      this.override ??
+      (process.env.MARKET_DATA_WATCHLIST || 'NSE:TCS')
+        .split(',')
+        .map((value) => value.trim());
     const seconds = Number(process.env.MARKET_DATA_STALE_SECONDS || '60');
     if (!Number.isInteger(seconds) || seconds < 1 || seconds > 86400) {
       throw new Error('MARKET_DATA_STALE_SECONDS must be between 1 and 86400');
@@ -93,6 +97,20 @@ export class MarketDataCollector implements OnApplicationShutdown {
         'Kite login succeeded, but market data collection failed to start. Check backend configuration and logs.',
       );
     }
+  }
+
+  /**
+   * Streams exactly `instruments` from now on (reconnecting the feed). Used
+   * by the trading day to follow the scanner's picks.
+   */
+  async resubscribe(instruments: readonly string[]): Promise<void> {
+    const next = [...new Set(instruments.map((value) => value.trim()))];
+    if (next.length === 0) throw new Error('No instruments to stream');
+    const current = [...this.instruments].sort().join(',');
+    if (this.stopFeed && current === [...next].sort().join(',')) return;
+    this.override = next;
+    this.logger.log(`Streaming ${next.length} instruments: ${next.join(', ')}`);
+    await this.start();
   }
 
   subscribe(listener: (event: CollectorEvent) => void): () => void {

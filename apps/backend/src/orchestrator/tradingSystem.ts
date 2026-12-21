@@ -60,6 +60,11 @@ import { SymbolMapper } from '../news/symbolMapper';
 import { loadCircuits, type CircuitSource } from './circuits';
 import { scheduleDay } from './daySchedule';
 import { checkReferenceData } from './referenceDataChecks';
+import { Scanner } from '../scanner/scanner';
+import type { ScannerConfig } from '../config/scanner';
+import type { FeedControl, PreOpenSource } from '../scanner/ports';
+import type { UniverseProvider } from '../scanner/universe';
+import type { SelectionStore } from '../scanner/selectionStore';
 
 /** Everything the trading system needs from the outside world. */
 export interface TradingSystemDeps {
@@ -77,6 +82,16 @@ export interface TradingSystemDeps {
   levelsStore: LevelsStore;
   dailyStateStore: DailyStateStore;
   circuits: CircuitSource;
+  /** Pre-open prices for the scanner (Kite quotes); without it the scanner ranks without gaps. */
+  preOpen?: PreOpenSource;
+  /** Stocks the scanner searches each morning; without it the watchlist is traded. */
+  universe?: UniverseProvider;
+  /** Today's saved picks, so a restart resumes the same stocks. */
+  selections?: SelectionStore;
+  /** Points the live feed at today's instruments; without it the feed is left as is. */
+  feed?: FeedControl;
+  /** Overrides config/scanner.ts (tests, replays). */
+  scannerConfig?: ScannerConfig;
   newId: () => string;
   /** Omit for the PaperBroker; a live broker is only accepted when mode is live. */
   broker?: Broker;
@@ -107,9 +122,18 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     throw new Error('Live mode requires durable execution recovery and tags.');
   }
   const referenceData = deps.referenceData ?? getReferenceData();
-  const symbols = [
-    ...new Set([...deps.watchlist, instrumentConfig.indexSymbol]),
+  const indexSymbol = instrumentConfig.indexSymbol;
+  const withIndex = (stocks: readonly string[]) => [
+    ...new Set([...stocks, indexSymbol]),
   ];
+  /** Instruments streamed and processed today: picks, held stocks, the index. */
+  let symbols = withIndex(deps.watchlist);
+  /** Stocks that may open new trades today. */
+  let picks: string[] = [];
+  /** The universe the scanner ranked today (re-ranked at 09:12). */
+  let dayUniverse:
+    | { symbols: string[]; sectors: Record<string, string> }
+    | undefined;
   const hub = new InProcessBus(clock, mode, logger);
   const master = new InstrumentMaster(clock, deps.instruments, logger);
   const tickSizes = new InstrumentTickSizes(
@@ -225,18 +249,183 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     tagStore: deps.tagStore,
   });
 
+  const scanner = new Scanner({
+    clock,
+    bus: hub.forModule('scanner'),
+    daily: deps.candles,
+    news: deps.news ? newsBook : new NeutralNews(),
+    sectors: referenceData.sectors,
+    restricted: referenceData.asmGsm.symbols,
+    ...(deps.preOpen ? { preOpen: deps.preOpen } : {}),
+    logger,
+    alert: (level, message) => alert.emit('system.alert', { level, message }),
+    ...(deps.scannerConfig ? { config: deps.scannerConfig } : {}),
+  });
+
   let cancelSchedule: (() => void) | undefined;
   let running = false;
   /** When the current trading day was started; its session is swept at the end. */
   let dayStartedAt: Date | undefined;
 
+  const fallback = (reason: string): string[] => {
+    const message = `Trading the MARKET_DATA_WATCHLIST stocks today: ${reason}`;
+    logger.warn(message);
+    alert.emit('system.alert', { level: 'warn', message });
+    dayUniverse = undefined;
+    return [...deps.watchlist];
+  };
+
+  /** Today's picks: saved ones after a restart, else a fresh scan, else the watchlist. */
+  const choosePicks = async (
+    previousTradingDay: string | undefined,
+  ): Promise<string[]> => {
+    if (!scanner.enabled) return fallback('scanner disabled');
+    if (!deps.universe) return fallback('no stock universe configured');
+    const today = istDate(clock.now());
+    try {
+      const saved = await deps.selections?.load(today);
+      if (saved && (saved.stage === 'PRE_OPEN' || !scanner.isBeforePreOpen())) {
+        logger.info("Resuming today's saved picks", {
+          stage: saved.stage,
+          picks: saved.selected,
+        });
+        return saved.selected;
+      }
+    } catch (error) {
+      logger.warn('Saved picks unavailable; scanning again', {
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+    let universe;
+    try {
+      universe = await deps.universe.load();
+    } catch (error) {
+      return fallback(
+        `universe unavailable (${
+          error instanceof Error ? error.message : String(error)
+        })`,
+      );
+    }
+    if (universe.warning) {
+      logger.warn(universe.warning);
+      alert.emit('system.alert', { level: 'warn', message: universe.warning });
+    }
+    const known = universe.symbols.filter(
+      (symbol) => master.tickSize(symbol) !== undefined,
+    );
+    // Without an instrument master (e.g. it failed to load) keep everything.
+    const listed = known.length > 0 ? known : universe.symbols;
+    const ready = await loader.ensureDaily(listed, previousTradingDay);
+    dayUniverse = { symbols: ready, sectors: { ...universe.sectors } };
+    const stage = scanner.isBeforePreOpen() ? 'PRE_MARKET' : 'PRE_OPEN';
+    const selection = await scanner.run(stage, dayUniverse);
+    if (!selection) return fallback('scan failed');
+    return selection.selected;
+  };
+
+  /** Loads, subscribes and starts processing for `stocks` (today's picks). */
+  const activate = async (stocks: readonly string[]): Promise<void> => {
+    const held = executor.openSymbols();
+    symbols = withIndex([...stocks, ...held]);
+    const historyResults = await loader.ensure(symbols);
+    const failed = historyResults.filter((r) => !r.ok);
+    if (failed.length > 0) {
+      logger.warn('Trading without history for some symbols', {
+        symbols: failed.map((r) => r.symbol),
+      });
+    }
+    const closes = new Map<string, number>();
+    for (const symbol of stocks) {
+      if (master.tickSize(symbol) !== undefined) continue;
+      try {
+        const daily = await deps.candles.readDaily(
+          symbol,
+          istDate(clock.now()),
+          1,
+        );
+        const previous = daily[daily.length - 1];
+        if (previous) closes.set(symbol, previous.close);
+      } catch (error) {
+        logger.warn('Previous close unavailable for tick size', {
+          symbol,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    tickSizes.setPreviousCloses(closes);
+    const eligible = stocks.filter((symbol) => {
+      try {
+        tickSizes.tickSize(symbol);
+        return true;
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        logger.error('Symbol excluded: tick size unavailable', {
+          symbol,
+          reason,
+        });
+        alert.emit('system.alert', {
+          level: 'error',
+          message: `Tick size unavailable for ${symbol}; excluded today`,
+        });
+        return false;
+      }
+    });
+    picks = eligible;
+    // The engine must subscribe before levels.run emits `levels.ready`
+    // (the bus does not replay events); risk and the executor already are.
+    signals.start(eligible, indexSymbol);
+    await levels.run(symbols);
+    await indicators.start(symbols);
+    await loadCircuits(deps.circuits, quotes, [...stocks, ...held], logger);
+    if (deps.feed) {
+      try {
+        await deps.feed.subscribe(symbols);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        logger.error("Could not point the feed at today's stocks", {
+          reason,
+        });
+        alert.emit('system.alert', {
+          level: 'critical',
+          message: `Market feed not subscribed to today's stocks: ${reason}`,
+        });
+      }
+    }
+    pipeline.start(symbols);
+    logger.info('Trading today', { picks: eligible, held, symbols });
+  };
+
+  /** 09:12: re-rank with the pre-open gap; switch stocks if the picks changed. */
+  const repick = async (): Promise<void> => {
+    if (!running || !dayUniverse) return;
+    const selection = await scanner.run('PRE_OPEN', dayUniverse);
+    if (!selection || !running) return;
+    const next = selection.selected;
+    const same =
+      next.length === picks.length && next.every((s) => picks.includes(s));
+    if (same) return;
+    if (clock.now().getTime() >= sessionFor(clock.now()).open.getTime()) {
+      logger.warn(
+        'Pre-open picks arrived after the open; keeping earlier picks',
+      );
+      return;
+    }
+    await activate(next);
+  };
+
   return {
     hub,
-    symbols,
+    get symbols(): readonly string[] {
+      return symbols;
+    },
+    get picks(): readonly string[] {
+      return picks;
+    },
     quotes,
     executor,
     risk,
     signals,
+    scanner,
     pipeline,
     get running(): boolean {
       return running;
@@ -247,26 +436,28 @@ export function createTradingSystem(deps: TradingSystemDeps) {
       if (running) pipeline.handleEvent(input);
     },
 
-    /** Pre-market preparation, then live processing for the rest of the day. */
+    /**
+     * Start of day: recover state, find today's stocks (scanner), load and
+     * stream them, then process live. If the day starts before 09:12 the
+     * picks are re-ranked at 09:12 with the pre-open gap.
+     */
     async startDay(): Promise<void> {
       if (running) return;
+      scanner.reset();
       await master.load();
-      const historyResults = await loader.ensure(symbols);
-      const failed = historyResults.filter((r) => !r.ok);
-      if (failed.length > 0) {
-        logger.warn('Trading without history for some symbols', {
-          symbols: failed.map((r) => r.symbol),
-        });
-      }
+      // Everything that must hear `levels.ready`, and the executor's recovered
+      // positions (their stocks stay streamed), come first.
+      await risk.start();
+      await executor.recover();
+      executor.start();
+
+      // The index's history gives the previous trading day.
+      const indexReady = (await loader.ensure([indexSymbol]))[0]?.ok ?? false;
       let previousTradingDay: string | undefined;
-      if (
-        historyResults.some(
-          (r) => r.symbol === instrumentConfig.indexSymbol && r.ok,
-        )
-      ) {
+      if (indexReady) {
         try {
           const daily = await deps.candles.readDaily(
-            instrumentConfig.indexSymbol,
+            indexSymbol,
             istDate(clock.now()),
             1,
           );
@@ -285,54 +476,8 @@ export function createTradingSystem(deps: TradingSystemDeps) {
         alert,
         previousTradingDay,
       );
-      const closes = new Map<string, number>();
-      for (const symbol of deps.watchlist) {
-        if (master.tickSize(symbol) !== undefined) continue;
-        try {
-          const daily = await deps.candles.readDaily(
-            symbol,
-            istDate(clock.now()),
-            1,
-          );
-          const previous = daily[daily.length - 1];
-          if (previous) closes.set(symbol, previous.close);
-        } catch (error) {
-          logger.warn('Previous close unavailable for tick size', {
-            symbol,
-            reason: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
-      tickSizes.setPreviousCloses(closes);
-      const eligible = deps.watchlist.filter((symbol) => {
-        try {
-          tickSizes.tickSize(symbol);
-          return true;
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : String(error);
-          logger.error('Symbol excluded: tick size unavailable', {
-            symbol,
-            reason,
-          });
-          alert.emit('system.alert', {
-            level: 'error',
-            message: `Tick size unavailable for ${symbol}; excluded today`,
-          });
-          return false;
-        }
-      });
-      // The engine must subscribe before levels.run emits `levels.ready`:
-      // the bus does not replay events, and a stock only leaves DISABLED
-      // when it sees its levels. Starting it afterwards left every stock
-      // DISABLED for the whole day.
-      signals.start(eligible, instrumentConfig.indexSymbol);
-      await levels.run(symbols);
-      await indicators.start(symbols);
-      await risk.start();
-      await executor.recover();
-      executor.start();
-      await loadCircuits(deps.circuits, quotes, deps.watchlist, logger);
-      pipeline.start(symbols);
+
+      await activate(await choosePicks(previousTradingDay));
       await news?.start();
       cancelSchedule = scheduleDay(
         clock,
@@ -344,12 +489,16 @@ export function createTradingSystem(deps: TradingSystemDeps) {
       );
       running = true;
       dayStartedAt = clock.now();
+      if (dayUniverse && scanner.isBeforePreOpen()) {
+        scanner.schedulePreOpen(() => void repick());
+      }
     },
 
     /** Stops every module after the session; also used on shutdown. */
     async endDay(): Promise<void> {
       cancelSchedule?.();
       running = false;
+      scanner.stop();
       news?.stop();
       signals.stop();
       risk.stop();

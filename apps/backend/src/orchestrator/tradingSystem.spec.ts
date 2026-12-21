@@ -10,6 +10,8 @@ import { MemoryCandleRepository } from '../market-data/candleRepository';
 import { loadCircuits, type CircuitSource } from './circuits';
 import { scheduleDay } from './daySchedule';
 import { createTradingSystem } from './tradingSystem';
+import { MemorySelectionStore } from '../scanner/selectionStore';
+import { scannerConfig } from '../config/scanner';
 import type { ReferenceData } from '../config/referenceData';
 
 const circuits: CircuitSource = {
@@ -277,78 +279,107 @@ describe('scheduleDay', () => {
   });
 });
 
-describe('startDay wiring (regression: stocks stuck DISABLED)', () => {
-  it('enables a stock whose levels were computed during startDay', async () => {
-    const clock = new SimClock(istTime('08:50:00'));
-    const day = 24 * 60 * 60_000;
-    const bars = async (
-      _symbol: string,
-      interval: string,
-      from: Date,
-      to: Date,
-    ) => {
-      const out: MinuteBar[] = [];
-      if (interval !== 'day') {
-        const step =
-          (interval === '15minute' ? 15 : interval === '5minute' ? 5 : 1) *
-          60_000;
-        const firstDay = Math.floor(from.getTime() / day) * day;
-        for (let d = firstDay; d < to.getTime(); d += day) {
-          const open = d + (3 * 60 + 45) * 60_000; // 09:15 IST
-          const close = d + 10 * 60 * 60_000; // 15:30 IST
-          for (let t = open; t < close; t += step) {
-            if (t < from.getTime() || t >= to.getTime()) continue;
-            const i = out.length;
-            out.push({
-              start: new Date(t),
-              open: 100 + (i % 7) * 0.1,
-              high: 101 + (i % 7) * 0.1,
-              low: 99 + (i % 7) * 0.1,
-              close: 100.5 + (i % 7) * 0.1,
-              volume: 10_000,
-            });
-          }
+const DAY = 24 * 60 * 60_000;
+
+/** Synthetic Kite history; `lastDayVolume` sets each stock's previous-day volume. */
+function syntheticHistory(lastDayVolume: Record<string, number> = {}) {
+  return async (
+    symbol: string,
+    interval: string,
+    from: Date,
+    to: Date,
+  ): Promise<MinuteBar[]> => {
+    const out: MinuteBar[] = [];
+    if (interval !== 'day') {
+      const step =
+        (interval === '15minute' ? 15 : interval === '5minute' ? 5 : 1) *
+        60_000;
+      const firstDay = Math.floor(from.getTime() / DAY) * DAY;
+      for (let d = firstDay; d < to.getTime(); d += DAY) {
+        const open = d + (3 * 60 + 45) * 60_000; // 09:15 IST
+        const close = d + 10 * 60 * 60_000; // 15:30 IST
+        for (let t = open; t < close; t += step) {
+          if (t < from.getTime() || t >= to.getTime()) continue;
+          const i = out.length;
+          out.push({
+            start: new Date(t),
+            open: 100 + (i % 7) * 0.1,
+            high: 101 + (i % 7) * 0.1,
+            low: 99 + (i % 7) * 0.1,
+            close: 100.5 + (i % 7) * 0.1,
+            volume: 10_000,
+          });
         }
-        return out;
-      }
-      for (let t = from.getTime(); t < to.getTime(); t += day) {
-        const i = out.length;
-        out.push({
-          start: new Date(t),
-          open: 100 + i * 0.1,
-          high: 102 + i * 0.1,
-          low: 98 + i * 0.1,
-          close: 101 + i * 0.1,
-          volume: 1_000_000,
-        });
       }
       return out;
-    };
-    const system = createTradingSystem({
-      clock,
-      logger: new RecordingLogger(),
-      mode: 'paper',
-      watchlist: ['NSE:TCS'],
-      candles: new MemoryCandleRepository(),
-      history: { bars, minuteBars: async () => [] },
-      instruments: {
-        listInstruments: async () => [
-          { symbol: 'NSE:TCS', instrumentToken: 1, tickSize: 0.1, lotSize: 1 },
-          {
-            symbol: 'NSE:NIFTY 50',
-            instrumentToken: 2,
-            tickSize: 0.05,
-            lotSize: 1,
-          },
-        ],
+    }
+    for (let t = from.getTime(); t < to.getTime(); t += DAY) {
+      const i = out.length;
+      const last = t + DAY >= to.getTime();
+      out.push({
+        start: new Date(t),
+        open: 100 + i * 0.1,
+        high: 102 + i * 0.1,
+        low: 98 + i * 0.1,
+        close: 101 + i * 0.1,
+        volume: last ? lastDayVolume[symbol] ?? 1_000_000 : 1_000_000,
+      });
+    }
+    return out;
+  };
+}
+
+const UNIVERSE = ['NSE:TCS', 'NSE:INFY', 'NSE:SBIN', 'NSE:LT'];
+
+function dayHarness(
+  at: string,
+  extra: Partial<Parameters<typeof createTradingSystem>[0]> = {},
+  lastDayVolume: Record<string, number> = {},
+) {
+  const clock = new SimClock(istTime(at));
+  const logger = new RecordingLogger();
+  const subscriptions: string[][] = [];
+  const candles = new MemoryCandleRepository();
+  const system = createTradingSystem({
+    clock,
+    logger,
+    mode: 'paper',
+    watchlist: ['NSE:TCS'],
+    candles,
+    history: {
+      bars: syntheticHistory(lastDayVolume),
+      minuteBars: async () => [],
+    },
+    instruments: {
+      listInstruments: async () =>
+        [...UNIVERSE, 'NSE:NIFTY 50'].map((symbol, i) => ({
+          symbol,
+          instrumentToken: i + 1,
+          tickSize: 0.05,
+          lotSize: 1,
+        })),
+    },
+    snapshotStore: new MemorySnapshotStore(),
+    levelsStore: new MemoryLevelsStore(),
+    dailyStateStore: new MemoryDailyStateStore(),
+    circuits,
+    sleep: async () => undefined,
+    newId: () => 'id',
+    feed: {
+      subscribe: async (symbols) => {
+        subscriptions.push([...symbols]);
       },
-      snapshotStore: new MemorySnapshotStore(),
-      levelsStore: new MemoryLevelsStore(),
-      dailyStateStore: new MemoryDailyStateStore(),
-      circuits,
-      sleep: async () => undefined,
-      newId: () => 'id',
-    });
+    },
+    ...extra,
+  });
+  return { clock, logger, system, subscriptions, candles };
+}
+
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+describe('startDay wiring (regression: stocks stuck DISABLED)', () => {
+  it('enables a stock whose levels were computed during startDay', async () => {
+    const { system } = dayHarness('08:50:00');
     const levelsReady: string[][] = [];
     system.hub.forModule('orchestrator').on('levels.ready', (e) => {
       levelsReady.push(e.payload.map((l) => l.symbol));
@@ -358,5 +389,145 @@ describe('startDay wiring (regression: stocks stuck DISABLED)', () => {
 
     expect(levelsReady.at(-1)).toContain('NSE:TCS');
     expect(system.signals.stateOf('NSE:TCS')?.state).toBe('IDLE');
+    // The executor also needs the levels (stall-at-level exit, M9).
+    expect(system.executor.hasLevels('NSE:TCS')).toBe(true);
+  });
+});
+
+describe('startDay stock selection', () => {
+  const universe = (symbols = UNIVERSE) => ({
+    load: async () => ({
+      source: 'NIFTY100' as const,
+      symbols,
+      sectors: {
+        'NSE:TCS': 'IT',
+        'NSE:INFY': 'IT',
+        'NSE:SBIN': 'BANK',
+        'NSE:LT': 'CONSTRUCTION',
+      },
+    }),
+  });
+
+  it('scans the universe, trades the picks and streams only them plus the index', async () => {
+    const { system, subscriptions } = dayHarness(
+      '08:50:00',
+      { universe: universe() },
+      { 'NSE:SBIN': 3_000_000, 'NSE:LT': 2_000_000 },
+    );
+
+    await system.startDay();
+
+    expect(system.scanner.selection?.stage).toBe('PRE_MARKET');
+    expect(system.picks.slice(0, 2)).toEqual(['NSE:SBIN', 'NSE:LT']);
+    expect(subscriptions.at(-1)).toEqual([...system.picks, 'NSE:NIFTY 50']);
+    expect(system.symbols).toEqual([...system.picks, 'NSE:NIFTY 50']);
+    for (const symbol of system.picks) {
+      expect(system.signals.stateOf(symbol)?.state).toBe('IDLE');
+    }
+  });
+
+  it('re-picks at 09:12 with the pre-open gap and switches the feed', async () => {
+    const held: { candles?: MemoryCandleRepository } = {};
+    const { clock, system, subscriptions, candles } = dayHarness(
+      '08:50:00',
+      {
+        universe: universe(),
+        scannerConfig: { ...scannerConfig, topN: 2 },
+        preOpen: {
+          // INFY gaps up 4% at the pre-open; the others open flat.
+          preOpenQuotes: async (symbols) => {
+            const out: Record<string, { lastPrice: number }> = {};
+            for (const symbol of symbols) {
+              const [prev] = await (
+                held.candles as MemoryCandleRepository
+              ).readDaily(symbol, '2026-12-17', 1);
+              out[symbol] = {
+                lastPrice: prev.close * (symbol === 'NSE:INFY' ? 1.04 : 1),
+              };
+            }
+            return out;
+          },
+        },
+      },
+      { 'NSE:SBIN': 3_000_000, 'NSE:LT': 2_000_000 },
+    );
+    held.candles = candles;
+
+    await system.startDay();
+    expect(system.picks).toEqual(['NSE:SBIN', 'NSE:LT']);
+    expect(subscriptions.at(-1)).toEqual([
+      'NSE:SBIN',
+      'NSE:LT',
+      'NSE:NIFTY 50',
+    ]);
+
+    clock.advanceTo(istTime('09:12:00'));
+    for (let i = 0; i < 50 && system.picks.includes('NSE:LT'); i += 1) {
+      await flush();
+    }
+
+    expect(system.scanner.selection?.stage).toBe('PRE_OPEN');
+    expect(system.picks).toEqual(['NSE:SBIN', 'NSE:INFY']);
+    expect(subscriptions.at(-1)).toEqual([
+      'NSE:SBIN',
+      'NSE:INFY',
+      'NSE:NIFTY 50',
+    ]);
+    expect(system.signals.stateOf('NSE:INFY')?.state).toBe('IDLE');
+  });
+
+  it('resumes saved picks after a restart instead of scanning again', async () => {
+    const load = jest.fn(universe().load);
+    const selections = new MemorySelectionStore();
+    selections.saved.set('2026-12-17', {
+      stage: 'PRE_OPEN',
+      selected: ['NSE:INFY'],
+    });
+    const { system, subscriptions } = dayHarness('11:00:00', {
+      universe: { load },
+      selections,
+    });
+
+    await system.startDay();
+
+    expect(load).not.toHaveBeenCalled();
+    expect(system.picks).toEqual(['NSE:INFY']);
+    expect(subscriptions.at(-1)).toEqual(['NSE:INFY', 'NSE:NIFTY 50']);
+  });
+
+  it('falls back to the watchlist when the universe cannot be loaded', async () => {
+    const { system, logger } = dayHarness('08:50:00', {
+      universe: {
+        load: async () => {
+          throw new Error('ind_nifty100list.csv: no such file');
+        },
+      },
+    });
+
+    await system.startDay();
+
+    expect(system.picks).toEqual(['NSE:TCS']);
+    expect(
+      logger.lines.some(
+        (l) =>
+          l.level === 'warn' &&
+          l.message.startsWith(
+            'Trading the MARKET_DATA_WATCHLIST stocks today',
+          ),
+      ),
+    ).toBe(true);
+  });
+
+  it('keeps streaming a stock with an open position even when it is not picked', async () => {
+    const { system, subscriptions } = dayHarness('08:50:00', {
+      universe: universe(['NSE:INFY', 'NSE:SBIN', 'NSE:LT']),
+    });
+    jest.spyOn(system.executor, 'openSymbols').mockReturnValue(['NSE:TCS']);
+
+    await system.startDay();
+
+    expect(system.picks).not.toContain('NSE:TCS');
+    expect(subscriptions.at(-1)).toContain('NSE:TCS');
+    expect(system.symbols).toContain('NSE:TCS');
   });
 });

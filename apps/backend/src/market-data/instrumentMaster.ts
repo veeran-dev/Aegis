@@ -32,7 +32,33 @@ export class KiteInstrumentSource implements InstrumentSource {
         lotSize: row.lot_size,
       }));
   }
+
+  /** NSE stocks that have futures on NFO (index futures excluded). */
+  async fnoUnderlyings(): Promise<string[]> {
+    const rows = await this.auth.marketDataClient().getInstruments('NFO');
+    if (!Array.isArray(rows)) throw new Error('Invalid NFO instrument master');
+    const names = new Set<string>();
+    for (const row of rows) {
+      if (row.segment !== 'NFO-FUT' || row.instrument_type !== 'FUT') continue;
+      const name = String(row.name ?? '').toUpperCase();
+      if (!name || INDEX_UNDERLYINGS.has(name)) continue;
+      if (!/^[A-Z0-9&._-]+$/.test(name)) continue;
+      names.add(`NSE:${name}`);
+    }
+    return [...names].sort();
+  }
 }
+
+/** Index futures on NFO; these are not stocks. */
+const INDEX_UNDERLYINGS = new Set([
+  'NIFTY',
+  'BANKNIFTY',
+  'FINNIFTY',
+  'MIDCPNIFTY',
+  'NIFTYNXT50',
+  'SENSEX',
+  'BANKEX',
+]);
 
 export class InstrumentMaster {
   private day?: string;

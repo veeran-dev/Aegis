@@ -261,6 +261,42 @@ describe('SignalEngine', () => {
     });
   });
 
+  it('only evaluates stocks the scanner selected today', () => {
+    const h = harness();
+    openDay(h);
+    h.hub.forModule('scanner').emit('watchlist.selected', {
+      tradeDate: '2026-12-17',
+      stage: 'PRE_OPEN',
+      decidedAt: istAt('09:12:00'),
+      selected: [INFY],
+      candidates: [],
+    });
+
+    closeCandle(
+      h,
+      '11:00',
+      { [TCS]: pullbackWindow(TCS), [INFY]: pullbackWindow(INFY, 1.3) },
+      { quarter: true },
+    );
+
+    expect(h.ofType('signal.created').map((e) => e.payload.symbol)).toEqual([
+      INFY,
+    ]);
+    expect(
+      h
+        .ofType('rule.evaluated')
+        .filter((e) => e.payload.ts.getTime() === istAt('11:00:00').getTime())
+        .map((e) => e.payload.symbol),
+    ).toEqual([INFY]);
+    expect(h.engine.isSelected(TCS)).toBe(false);
+  });
+
+  it('trades every watchlist stock until a selection arrives', () => {
+    const h = harness();
+    expect(h.engine.isSelected(TCS)).toBe(true);
+    expect(h.engine.isSelected(INFY)).toBe(true);
+  });
+
   it('ranks the batch by score and emits the best signal first', () => {
     const h = harness();
     openDay(h);

@@ -35,6 +35,14 @@ import { istDate } from '../clock/ist';
 import { PgDailyStateStore } from '../risk-manager/dailyStateStore';
 import { createTradingSystem, type TradingSystem } from './tradingSystem';
 import { DayRoller } from './dayRoller';
+import { scannerConfig } from '../config/scanner';
+import { REFERENCE_DATA_DIR } from '../config/referenceData';
+import {
+  FnoUniverse,
+  Nifty100CsvUniverse,
+  type UniverseProvider,
+} from '../scanner/universe';
+import { PgSelectionStore } from '../scanner/selectionStore';
 
 export interface TradingHealth {
   enabled: boolean;
@@ -123,6 +131,12 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
       dailyStateStore: new PgDailyStateStore(pool, env.mode),
       tagStore: executionStore,
       circuits: this.marketData,
+      preOpen: this.marketData,
+      universe: this.universe(clock),
+      selections: new PgSelectionStore(pool, env.mode),
+      feed: {
+        subscribe: (instruments) => this.collector.resubscribe(instruments),
+      },
       newId: uuidv7,
       news: env.anthropicApiKey
         ? {
@@ -168,6 +182,23 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
       }
       system.ingest(event);
     });
+  }
+
+  /** The configured stock universe for the scanner (config/scanner.ts). */
+  private universe(clock: { now(): Date }): UniverseProvider {
+    const nifty100 = Nifty100CsvUniverse.inDirectory(
+      REFERENCE_DATA_DIR,
+      scannerConfig.nifty100File,
+      () => clock.now(),
+      scannerConfig.universeFileMaxAgeDays,
+    );
+    if (scannerConfig.universe === 'FNO') {
+      // Industries from the Nifty 100 file (when present) cap sectors for F&O too.
+      return new FnoUniverse(this.instruments, async () => {
+        return (await nifty100.load()).sectors;
+      });
+    }
+    return nifty100;
   }
 
   health(): TradingHealth {

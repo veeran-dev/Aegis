@@ -67,8 +67,11 @@ function readReferenceFile<T>(
   return parsed.data;
 }
 
+/** apps/backend/data-ref, where all hand-maintained reference files live. */
+export const REFERENCE_DATA_DIR = join(__dirname, '../../data-ref');
+
 export function loadReferenceData(
-  directory = join(__dirname, '../../data-ref'),
+  directory = REFERENCE_DATA_DIR,
 ): ReferenceData {
   return deepFreeze({
     sectors: readReferenceFile(directory, 'sectors.json', sectorsSchema),

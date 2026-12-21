@@ -84,6 +84,45 @@ export class HistoryLoader {
     return results;
   }
 
+  /**
+   * Makes sure each symbol has daily candles up to `latestTradeDate` (the
+   * previous trading day). Symbols already up to date cost no Kite call, so
+   * after the first day a 100-200 stock universe refreshes quickly.
+   * Returns the symbols whose daily history is usable.
+   */
+  async ensureDaily(
+    symbols: readonly string[],
+    latestTradeDate: string | undefined,
+  ): Promise<string[]> {
+    const today = istDate(this.deps.clock.now());
+    const ready: string[] = [];
+    let fetched = 0;
+    let failed = 0;
+    for (const symbol of symbols) {
+      try {
+        const stored = await this.deps.daily.readDaily(symbol, today, 1);
+        const last = stored[stored.length - 1]?.tradeDate;
+        if (!latestTradeDate || last !== latestTradeDate) {
+          await this.loadDaily(symbol);
+          fetched += 1;
+        }
+        ready.push(symbol);
+      } catch (error) {
+        failed += 1;
+        this.deps.logger.warn('Universe daily history unavailable', {
+          symbol,
+          reason: describeHistoryError(error),
+        });
+      }
+    }
+    this.deps.logger.info('Universe daily history ready', {
+      symbols: symbols.length,
+      fetched,
+      failed,
+    });
+    return ready;
+  }
+
   private async loadDaily(symbol: string): Promise<void> {
     const now = this.deps.clock.now();
     const today = istDate(now);

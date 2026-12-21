@@ -96,6 +96,11 @@ export class SignalEngine {
   private niftyChange15mPct: number | undefined;
   private shockUntil = Number.NEGATIVE_INFINITY;
   private indexLevels: LevelsSnapshot | undefined;
+  /**
+   * Today's scanner selection. Undefined until the scanner reports (or when
+   * it is disabled): then every watchlist stock may trade.
+   */
+  private selected: ReadonlySet<string> | undefined;
   private latestIndex5m: IndicatorSnapshot | undefined;
 
   constructor(private readonly deps: SignalEngineDeps) {
@@ -126,6 +131,7 @@ export class SignalEngine {
     this.niftyChange15mPct = undefined;
     this.shockUntil = Number.NEGATIVE_INFINITY;
     this.indexLevels = undefined;
+    this.selected = undefined;
     this.latestIndex5m = undefined;
     for (const symbol of this.stocks) {
       this.runtimes.set(symbol, {
@@ -150,12 +156,20 @@ export class SignalEngine {
     return this.runtimes.get(symbol)?.machine;
   }
 
+  /** Whether `symbol` may open new trades today (scanner selection). */
+  isSelected(symbol: string): boolean {
+    return this.selected === undefined || this.selected.has(symbol);
+  }
+
   private subscribe(): void {
     if (this.subscribed) return;
     this.subscribed = true;
     const { bus } = this.deps;
     bus.on('levels.ready', (e) => this.onLevelsReady(e.payload));
     bus.on('levels.updated', (e) => this.onLevelsUpdated(e.payload));
+    bus.on('watchlist.selected', (e) => {
+      this.selected = new Set(e.payload.selected);
+    });
     bus.on('indicators.updated', (e) => this.onSnapshot(e.payload));
     bus.on('feed.health', (e) => {
       this.feed = e.payload.state;
@@ -292,6 +306,8 @@ export class SignalEngine {
 
     const candidates: Array<{ signal: Signal; score: number }> = [];
     for (const symbol of this.stocks) {
+      // Not picked by today's scanner: no new trades (no evaluation either).
+      if (!this.isSelected(symbol)) continue;
       const snapshot = batch.snap5.get(symbol);
       const runtime = this.runtimes.get(symbol);
       if (!snapshot || !runtime) continue;

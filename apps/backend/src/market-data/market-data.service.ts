@@ -135,6 +135,49 @@ export class MarketDataService {
     return limits;
   }
 
+  /**
+   * Pre-open prices for the scanner from the Kite quote API: after 09:08 the
+   * last price is the pre-open discovered price. Instruments Kite omits, or
+   * with no usable price, are left out.
+   */
+  async preOpenQuotes(instruments: readonly string[]): Promise<
+    Record<
+      string,
+      {
+        lastPrice: number;
+        prevClose?: number;
+        buyQty?: number;
+        sellQty?: number;
+      }
+    >
+  > {
+    const client = this.auth.marketDataClient();
+    const quotes = await client.getQuote([...instruments]);
+    const result: Record<
+      string,
+      {
+        lastPrice: number;
+        prevClose?: number;
+        buyQty?: number;
+        sellQty?: number;
+      }
+    > = {};
+    for (const instrument of instruments) {
+      const quote = quotes?.[instrument];
+      if (!quote || !(Number(quote.last_price) > 0)) continue;
+      const prevClose = Number(quote.ohlc?.close);
+      const buyQty = Number(quote.buy_quantity);
+      const sellQty = Number(quote.sell_quantity);
+      result[instrument] = {
+        lastPrice: Number(quote.last_price),
+        ...(prevClose > 0 ? { prevClose } : {}),
+        ...(Number.isFinite(buyQty) && buyQty >= 0 ? { buyQty } : {}),
+        ...(Number.isFinite(sellQty) && sellQty >= 0 ? { sellQty } : {}),
+      };
+    }
+    return result;
+  }
+
   // Fetched server-side so the Kite access token never leaves the backend.
   async referenceCandles(
     instrument: unknown,

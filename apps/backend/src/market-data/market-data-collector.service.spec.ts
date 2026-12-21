@@ -194,4 +194,33 @@ describe('MarketDataCollector', () => {
     expect(feed.open).not.toHaveBeenCalled();
     expect(collector.getStatus().status).toBe('start_failed');
   });
+
+  it('resubscribes the feed to a new instrument list, and skips an unchanged one', async () => {
+    await collector.start();
+    expect(feed.open).toHaveBeenLastCalledWith(
+      ['NSE:TCS'],
+      expect.any(Function),
+      expect.any(Function),
+    );
+
+    await collector.resubscribe(['NSE:INFY', 'NSE:NIFTY 50']);
+    expect(stop).toHaveBeenCalled();
+    expect(feed.open).toHaveBeenLastCalledWith(
+      ['NSE:INFY', 'NSE:NIFTY 50'],
+      expect.any(Function),
+      expect.any(Function),
+    );
+    expect(collector.getStatus().watchlist).toEqual([
+      'NSE:INFY',
+      'NSE:NIFTY 50',
+    ]);
+
+    const opens = feed.open.mock.calls.length;
+    await collector.resubscribe(['NSE:NIFTY 50', 'NSE:INFY']);
+    expect(feed.open.mock.calls.length).toBe(opens);
+
+    await expect(collector.resubscribe([])).rejects.toThrow(
+      'No instruments to stream',
+    );
+  });
 });

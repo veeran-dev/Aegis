@@ -1,3 +1,4 @@
+import type { WatchlistSelection } from '../types/scanner';
 import type { Candle, CandleRepaired } from '../types/candle';
 import type { AlertLevel, FeedState, Regime } from '../types/core';
 import type { IndicatorSnapshot } from '../types/indicators';
@@ -52,6 +53,7 @@ export interface BusEvents {
   'position.closed': Position;
   'pnl.updated': PnlUpdate;
   'system.alert': SystemAlert;
+  'watchlist.selected': WatchlistSelection;
 }
 
 export type BusEventType = keyof BusEvents;

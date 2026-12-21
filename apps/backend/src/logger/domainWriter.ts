@@ -60,6 +60,8 @@ export class DomainWriter {
         return this.position(envelope.payload);
       case 'rule.evaluated':
         return this.ruleEvaluation(envelope.payload);
+      case 'watchlist.selected':
+        return this.watchlist(envelope.payload);
       default:
         return;
     }
@@ -209,5 +211,50 @@ export class DomainWriter {
         e.reason ?? null,
       ],
     );
+  }
+
+  private async watchlist(
+    e: Extract<AnyEnvelope, { type: 'watchlist.selected' }>['payload'],
+  ): Promise<void> {
+    for (const c of e.candidates) {
+      await this.pool.query(
+        `INSERT INTO watchlist
+           (trade_date, mode, symbol, stage, selected, rank, score, prev_close,
+            rel_volume, avg_range_pct, gap_pct, imbalance, news_score, sector,
+            fundamental_tier, excluded_reason, skipped_reason, decided_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+         ON CONFLICT (trade_date, mode, symbol) DO UPDATE SET
+           stage = EXCLUDED.stage, selected = EXCLUDED.selected,
+           rank = EXCLUDED.rank, score = EXCLUDED.score,
+           prev_close = EXCLUDED.prev_close, rel_volume = EXCLUDED.rel_volume,
+           avg_range_pct = EXCLUDED.avg_range_pct, gap_pct = EXCLUDED.gap_pct,
+           imbalance = EXCLUDED.imbalance, news_score = EXCLUDED.news_score,
+           sector = EXCLUDED.sector,
+           fundamental_tier = EXCLUDED.fundamental_tier,
+           excluded_reason = EXCLUDED.excluded_reason,
+           skipped_reason = EXCLUDED.skipped_reason,
+           decided_at = EXCLUDED.decided_at`,
+        [
+          e.tradeDate,
+          this.mode,
+          c.symbol,
+          e.stage,
+          c.selected,
+          c.rank ?? null,
+          c.score,
+          c.prevClose ?? null,
+          c.relVolume ?? null,
+          c.avgRangePct ?? null,
+          c.gapPct ?? null,
+          c.imbalance ?? null,
+          c.newsScore,
+          c.sector ?? null,
+          c.fundamentalTier,
+          c.excludedReason ?? null,
+          c.skippedReason ?? null,
+          e.decidedAt,
+        ],
+      );
+    }
   }
 }

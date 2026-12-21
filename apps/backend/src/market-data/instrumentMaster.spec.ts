@@ -71,6 +71,39 @@ describe('InstrumentMaster and InstrumentTickSizes', () => {
       ).resolves.toEqual([row]);
       expect(getInstruments).toHaveBeenCalledWith('NSE');
     });
+
+    it('lists F&O stock underlyings from NFO futures, without index futures', async () => {
+      const auth = new KiteAuthService();
+      const fut = (name: string, segment = 'NFO-FUT', type = 'FUT') => ({
+        exchange: 'NFO',
+        segment,
+        instrument_type: type,
+        name,
+        tradingsymbol: `${name}26DECFUT`,
+      });
+      const getInstruments = jest
+        .fn()
+        .mockResolvedValue([
+          fut('RELIANCE'),
+          fut('RELIANCE'),
+          fut('M&M'),
+          fut('BAJAJ-AUTO'),
+          fut('NIFTY'),
+          fut('BANKNIFTY'),
+          fut('TCS', 'NFO-OPT', 'CE'),
+        ]);
+      jest.spyOn(auth, 'marketDataClient').mockReturnValue({
+        getInstruments,
+        getLTP: jest.fn(),
+        getQuote: jest.fn(),
+        getHistoricalData: jest.fn(),
+      });
+
+      await expect(
+        new KiteInstrumentSource(auth).fnoUnderlyings(),
+      ).resolves.toEqual(['NSE:BAJAJ-AUTO', 'NSE:M&M', 'NSE:RELIANCE']);
+      expect(getInstruments).toHaveBeenCalledWith('NFO');
+    });
   });
 
   it('warns and uses the previous close when loading fails, then an override if no close', async () => {

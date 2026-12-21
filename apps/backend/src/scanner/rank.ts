@@ -1,0 +1,147 @@
+import type { DailyCandle } from '../types/candle';
+import type { FundamentalTier, ScanCandidate } from '../types/scanner';
+import { scannerConfig, type ScannerConfig } from '../config/scanner';
+import type { PreOpenQuote } from './ports';
+
+export interface CandidateInput {
+  symbol: string;
+  /** Daily candles before today, oldest first. */
+  daily: readonly DailyCandle[];
+  preOpen?: PreOpenQuote;
+  newsScore: number;
+  sector?: string;
+  restricted: boolean;
+  fundamentalTier: FundamentalTier;
+}
+
+const mean = (xs: readonly number[]) =>
+  xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : Number.NaN;
+
+const finite = (x: number | undefined): x is number =>
+  x !== undefined && Number.isFinite(x);
+
+/** Measures one stock and applies the hard filters. Pure. */
+export function buildCandidate(
+  input: CandidateInput,
+  config: ScannerConfig = scannerConfig,
+): ScanCandidate {
+  const { daily } = input;
+  const last = daily[daily.length - 1];
+  const volumeWindow = daily.slice(-config.volumeLookbackDays);
+  const rangeWindow = daily.slice(-config.rangeLookbackDays);
+  const avgVolume = mean(volumeWindow.map((d) => d.volume));
+  const relVolume = last && avgVolume > 0 ? last.volume / avgVolume : undefined;
+  const avgRangePct = mean(
+    rangeWindow
+      .filter((d) => d.close > 0)
+      .map((d) => ((d.high - d.low) / d.close) * 100),
+  );
+  const prevClose = last?.close ?? input.preOpen?.prevClose;
+  const gapPct =
+    input.preOpen && finite(prevClose) && prevClose > 0
+      ? ((input.preOpen.lastPrice - prevClose) / prevClose) * 100
+      : undefined;
+  const buy = input.preOpen?.buyQty ?? 0;
+  const sell = input.preOpen?.sellQty ?? 0;
+  const imbalance = buy + sell > 0 ? (buy - sell) / (buy + sell) : undefined;
+
+  const candidate: ScanCandidate = {
+    symbol: input.symbol,
+    ...(input.sector ? { sector: input.sector } : {}),
+    ...(finite(prevClose) ? { prevClose } : {}),
+    ...(finite(relVolume) ? { relVolume } : {}),
+    ...(finite(avgRangePct) ? { avgRangePct } : {}),
+    ...(finite(gapPct) ? { gapPct } : {}),
+    ...(finite(imbalance) ? { imbalance } : {}),
+    newsScore: input.newsScore,
+    fundamentalTier: input.fundamentalTier,
+    score: 0,
+    selected: false,
+  };
+
+  const { filters } = config;
+  const reason =
+    daily.length < config.minHistoryDays
+      ? `only ${daily.length} daily candles`
+      : input.restricted
+      ? 'in ASM/GSM list'
+      : input.fundamentalTier === 'EXCLUDE'
+      ? 'fundamentals EXCLUDE'
+      : !finite(prevClose) || prevClose < filters.minPrice
+      ? `price below ${filters.minPrice}`
+      : !finite(avgRangePct) || avgRangePct < filters.minAvgRangePct
+      ? `average range ${
+          finite(avgRangePct) ? avgRangePct.toFixed(2) : 'n/a'
+        }% below ${filters.minAvgRangePct}%`
+      : finite(gapPct) && Math.abs(gapPct) > filters.maxAbsGapPct
+      ? `gap ${gapPct.toFixed(2)}% beyond ${filters.maxAbsGapPct}%`
+      : undefined;
+  return reason ? { ...candidate, excludedReason: reason } : candidate;
+}
+
+/** Min-max scaling to 0..1 across the eligible stocks (0.5 when all equal). */
+function scaler(values: readonly number[]): (x: number | undefined) => number {
+  const finiteValues = values.filter(Number.isFinite);
+  const lo = Math.min(...finiteValues);
+  const hi = Math.max(...finiteValues);
+  return (x) => {
+    if (!finite(x) || finiteValues.length === 0) return 0;
+    if (hi === lo) return 0.5;
+    return (x - lo) / (hi - lo);
+  };
+}
+
+/**
+ * Scores eligible stocks, ranks them, and selects the top N subject to the
+ * per-sector cap. Ties break by symbol so replays are deterministic. Pure.
+ */
+export function selectWatchlist(
+  candidates: readonly ScanCandidate[],
+  config: ScannerConfig = scannerConfig,
+): { selected: string[]; candidates: ScanCandidate[] } {
+  const eligible = candidates.filter((c) => !c.excludedReason);
+  const relVol = scaler(eligible.map((c) => c.relVolume ?? Number.NaN));
+  const gap = scaler(
+    eligible.map((c) => (finite(c.gapPct) ? Math.abs(c.gapPct) : Number.NaN)),
+  );
+  const range = scaler(eligible.map((c) => c.avgRangePct ?? Number.NaN));
+  const w = config.weights;
+
+  const scored = eligible.map((c) => {
+    const raw =
+      w.relVolume * relVol(c.relVolume) +
+      w.gap * gap(finite(c.gapPct) ? Math.abs(c.gapPct) : undefined) +
+      w.range * range(c.avgRangePct) +
+      w.news * Math.min(1, Math.abs(c.newsScore));
+    const factor =
+      c.fundamentalTier === 'CAUTION' ? config.cautionScoreFactor : 1;
+    return { ...c, score: Number((raw * factor).toFixed(6)) };
+  });
+  scored.sort((a, b) => b.score - a.score || a.symbol.localeCompare(b.symbol));
+
+  const perSector = new Map<string, number>();
+  const selected: string[] = [];
+  const ranked = scored.map((c, index) => {
+    const rank = index + 1;
+    if (selected.length >= config.topN) {
+      return { ...c, rank, skippedReason: `outside top ${config.topN}` };
+    }
+    const sectorKey = c.sector ?? `__${c.symbol}`;
+    const used = perSector.get(sectorKey) ?? 0;
+    if (c.sector && used >= config.maxPerSector) {
+      return {
+        ...c,
+        rank,
+        skippedReason: `sector ${c.sector} already has ${config.maxPerSector}`,
+      };
+    }
+    perSector.set(sectorKey, used + 1);
+    selected.push(c.symbol);
+    return { ...c, rank, selected: true };
+  });
+
+  const excluded = candidates
+    .filter((c) => c.excludedReason)
+    .map((c) => ({ ...c, score: 0, selected: false }));
+  return { selected, candidates: [...ranked, ...excluded] };
+}

@@ -11,6 +11,7 @@ export const MODULE_NAMES = [
   'execution',
   'logger',
   'orchestrator',
+  'scanner',
 ] as const;
 export type ModuleName = (typeof MODULE_NAMES)[number];
 
