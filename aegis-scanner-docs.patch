@@ -1,0 +1,89 @@
+diff --git a/docs/user-manual.md b/docs/user-manual.md
+index 98ff589..4118e37 100644
+--- a/docs/user-manual.md
++++ b/docs/user-manual.md
+@@ -147,6 +147,15 @@ Invalid or missing files prevent the enabled pipeline from starting.
+   of the list. The shipped empty list and old date are placeholders, not a
+   statement that no securities are restricted.
+ 
++- `ind_nifty100list.csv` is NSE's **Nifty 100 constituents file**, used by the
++  stock scanner (section 5.5). Download it from niftyindices.com (Indices →
++  Nifty 100 → constituents / "Index Constituent" CSV) and save it unchanged in
++  `apps/backend/data-ref/`. NSE reviews the index every March and September;
++  replace the file after each review. Its `Industry` column also gives every
++  stock a sector for the 2-per-sector cap (`sectors.json` entries win).
++  Without the file the scanner falls back to `MARKET_DATA_WATCHLIST`, and the
++  day start warns when the file is more than 200 days old.
++
+ The day-start logs and `system.alert` warn about missing sectors, stale or
+ future-dated ASM/GSM data, and no market-wide event in the next 30 days.
+ The previous trading day comes from freshly loaded Nifty daily history, including
+@@ -170,11 +179,16 @@ complete exchange calendar.
+ 
+ Logging in is what starts everything: the market-data collector begins recording ticks, and when its feed first reports *connected* the trading day starts automatically (if `TRADING_ENABLED=true`). Starting the day means:
+ 
+-1. Load missing history (daily and intraday candles) from Kite.
+-2. Compute levels and seed the indicators.
+-3. Start the signal engine, risk manager, executor and news poller.
+-4. Load circuit limits from the Kite quote API.
+-5. Schedule the 15:15 square-off and the 15:30 wind-down.
++1. Start the risk manager and executor (recovering any open positions).
++2. **Pick today's stocks** with the scanner (section 5.5), or resume today's
++   saved picks after a restart.
++3. Point the live feed at the picks, NIFTY 50 and any stock with an open
++   position, and load their history (daily and intraday candles) from Kite.
++4. Compute levels, seed the indicators and start the signal engine.
++5. Load circuit limits, start the news poller, and schedule the 15:15
++   square-off and the 15:30 wind-down.
++6. If it is before 09:12, re-rank at 09:12 with the pre-open prices and switch
++   stocks if the picks changed (always before the 09:15 open).
+ 
+ If you log in **after** 09:15, the partial candles are flagged incomplete and repaired from Kite history in the background. A time that has already passed (for example 15:15 when you log in at 15:20) is skipped, never fired late.
+ 
+@@ -194,7 +208,45 @@ The system stops itself, writes the last events, and runs the analytics ETL for
+ 
+ **5.4 Next morning**
+ 
+-Log in again at `/kite/login`. Restart the backend if you stopped it.
++Log in again at `/kite/login` (Kite sessions expire daily). A backend left
++running starts the new day by itself once the feed connects.
++
++**5.5 Stock selection (scanner)**
++
++Each morning the scanner searches a **universe** and picks the day's stocks.
++Settings are in `src/config/scanner.ts`:
++
++| Setting | Default | Meaning |
++|---|---|---|
++| `universe` | `NIFTY100` | `NIFTY100` (from `data-ref/ind_nifty100list.csv`) or `FNO` (stocks with futures, from the Kite instrument list; trading is still cash intraday only) |
++| `topN` | 6 | Stocks picked per day |
++| `maxPerSector` | 2 | At most this many picks per sector |
++| `preOpenAt` | 09:12 | When pre-open prices are read |
++| `filters` | price ≥ ₹100, average range ≥ 1%, gap ≤ 5% | Hard filters |
++| `weights` | rel. volume 0.35, gap 0.25, range 0.20, news 0.20 | Ranking score |
++| `enabled` | true | `false` trades `MARKET_DATA_WATCHLIST` every day |
++
++1. **Pre-market** (at day start): daily candles for the universe are refreshed
++   (only missing days; the first day takes about a minute). Stocks in ASM/GSM,
++   priced under ₹100, moving under 1% a day, or with under 10 days of history
++   are dropped. The rest are ranked by previous-day relative volume, average
++   daily range and news.
++2. **Pre-open** (09:12): one Kite quote call adds the pre-open gap and order
++   imbalance; gaps above 5% are dropped as event moves. The top 6 are picked,
++   at most 2 per sector.
++3. Only the picks can open new trades. Picks are stored in the `watchlist`
++   table with every stock's score and the reason any stock was excluded or
++   skipped.
++
++If the universe cannot be loaded, the scan fails, or the scanner is disabled,
++the day trades `MARKET_DATA_WATCHLIST` instead and says so in the logs and
++`system.alert`. Check the picks with:
++
++```sql
++SELECT symbol, stage, rank, round(score, 3) AS score, selected,
++       excluded_reason, skipped_reason
++FROM watchlist WHERE trade_date = current_date ORDER BY selected DESC, rank;
++```
+ 
+ ## 6. Checking that it is healthy
+ 

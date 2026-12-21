@@ -2,7 +2,7 @@
 
 A step-by-step guide to set up, run and read the results of the trading system. It is written for someone who did not build it.
 
-> **Safety first.** The system runs in **paper mode**: it uses real market prices but only *simulated* orders. No real money moves. Live trading is **not implemented** and the app refuses to start in any mode other than paper. Nothing here is financial advice; the strategy is an unproven starting point that paper trading is meant to test.
+> **Safety first.** The system runs in **paper mode**: it uses real market prices but only _simulated_ orders. No real money moves. Live trading is **not implemented** and the app refuses to start in any mode other than paper. Nothing here is financial advice; the strategy is an unproven starting point that paper trading is meant to test.
 
 ## Contents
 
@@ -48,13 +48,13 @@ The modules only talk to each other through an in-process event bus. Design deta
 
 ## 2. What you need
 
-| Item | Why |
-|---|---|
-| Node.js 20+ and npm | Runs the backend |
-| Docker | Runs the PostgreSQL/TimescaleDB database |
-| A Zerodha Kite Connect app (API key and secret) | Live market data and historical candles |
-| Optional: Anthropic API key | News scoring. A Claude Pro subscription does **not** include API access; you need a billed API key from console.anthropic.com |
-| Optional: DalalOS API key | The separate fundamental-analysis feature, not needed for trading |
+| Item                                            | Why                                                                                                                           |
+| ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Node.js 20+ and npm                             | Runs the backend                                                                                                              |
+| Docker                                          | Runs the PostgreSQL/TimescaleDB database                                                                                      |
+| A Zerodha Kite Connect app (API key and secret) | Live market data and historical candles                                                                                       |
+| Optional: Anthropic API key                     | News scoring. A Claude Pro subscription does **not** include API access; you need a billed API key from console.anthropic.com |
+| Optional: DalalOS API key                       | The separate fundamental-analysis feature, not needed for trading                                                             |
 
 Kite requires you to log in once **every trading day**; sessions expire.
 
@@ -83,18 +83,18 @@ cp .env.example .env     # inside apps/backend
 
 Edit `.env`. Never commit it (it is git-ignored) and never share it.
 
-| Variable | Meaning |
-|---|---|
-| `KITE_API_KEY`, `KITE_API_SECRET` | From your Kite Connect app. In the Kite developer console, the app's redirect URL must point to this backend's `/kite/callback` |
-| `DATABASE_URL` | Postgres connection string. The example value matches the Docker database |
-| `MARKET_DATA_WATCHLIST` | Comma-separated instruments to record **and** trade, as `NSE:SYMBOL`. **Must include `NSE:NIFTY 50`**, because the market regime is computed from it. Example: `NSE:NIFTY 50,NSE:RELIANCE,NSE:HDFCBANK,NSE:TCS,NSE:M&M` |
-| `MARKET_DATA_STALE_SECONDS` | A symbol with no tick for this long is marked stale (default 60) |
-| `TRADING_ENABLED` | `true` turns the trading pipeline on. Default `false`: the app then only records data |
-| `TRADING_MODE` | `paper` (default). Anything else is refused |
-| `ANTHROPIC_API_KEY` | Optional. Enables news scoring |
-| `ANTHROPIC_MODEL` | Optional. Overrides the default `claude-haiku-4-5` |
-| `LOG_LEVEL` | `debug`, `info`, `warn` or `error` |
-| `EVENT_SPILL_DIR` | Fallback folder for events while the database is unreachable |
+| Variable                          | Meaning                                                                                                                                                                                                                 |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `KITE_API_KEY`, `KITE_API_SECRET` | From your Kite Connect app. In the Kite developer console, the app's redirect URL must point to this backend's `/kite/callback`                                                                                         |
+| `DATABASE_URL`                    | Postgres connection string. The example value matches the Docker database                                                                                                                                               |
+| `MARKET_DATA_WATCHLIST`           | Comma-separated instruments to record **and** trade, as `NSE:SYMBOL`. **Must include `NSE:NIFTY 50`**, because the market regime is computed from it. Example: `NSE:NIFTY 50,NSE:RELIANCE,NSE:HDFCBANK,NSE:TCS,NSE:M&M` |
+| `MARKET_DATA_STALE_SECONDS`       | A symbol with no tick for this long is marked stale (default 60)                                                                                                                                                        |
+| `TRADING_ENABLED`                 | `true` turns the trading pipeline on. Default `false`: the app then only records data                                                                                                                                   |
+| `TRADING_MODE`                    | `paper` (default). Anything else is refused                                                                                                                                                                             |
+| `ANTHROPIC_API_KEY`               | Optional. Enables news scoring                                                                                                                                                                                          |
+| `ANTHROPIC_MODEL`                 | Optional. Overrides the default `claude-haiku-4-5`                                                                                                                                                                      |
+| `LOG_LEVEL`                       | `debug`, `info`, `warn` or `error`                                                                                                                                                                                      |
+| `EVENT_SPILL_DIR`                 | Fallback folder for events while the database is unreachable                                                                                                                                                            |
 
 **3.4 Create the database tables**
 
@@ -116,15 +116,15 @@ This runs the type check, lint, all tests and the build.
 
 Thresholds live in `apps/backend/src/config/`. They are code, so change them with care and restart the app afterwards.
 
-| File | What to do |
-|---|---|
-| `risk.ts` | **Set your real numbers.** Capital, risk per trade (default 1%), max open positions (2), max trades per day (5), daily loss limit (2%), losing-streak limit (3), entry window, stop distance limits, minimum reward:risk. The shipped values are placeholders. **Only a human should edit this file; never loosen it casually.** |
-| `instruments.ts` | The regime index and optional tick-size overrides. See the instrument master and previous-close fallback for tick sizes |
-| `rules.ts` | Every strategy parameter (times, ORB size limits, volume ratios, RSI limits, ATR stop multiples). Change one thing at a time and judge it from the dashboard |
-| `costs.ts` | Brokerage, STT, exchange, SEBI, stamp duty and GST rates used by analytics. **Verify against your broker's charges page**; add a new dated entry rather than editing old ones |
-| `execution.ts` | Entry order protection (0.1%), stop retries, paper slippage (1 tick), breakeven offset |
-| `news.ts` | Poll interval, model settings, 90-minute decay, routine-filing keywords |
-| `market.ts` | Session times, candle settings, history sizes |
+| File             | What to do                                                                                                                                                                                                                                                                                                                       |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `risk.ts`        | **Set your real numbers.** Capital, risk per trade (default 1%), max open positions (2), max trades per day (5), daily loss limit (2%), losing-streak limit (3), entry window, stop distance limits, minimum reward:risk. The shipped values are placeholders. **Only a human should edit this file; never loosen it casually.** |
+| `instruments.ts` | The regime index and optional tick-size overrides. See the instrument master and previous-close fallback for tick sizes                                                                                                                                                                                                          |
+| `rules.ts`       | Every strategy parameter (times, ORB size limits, volume ratios, RSI limits, ATR stop multiples). Change one thing at a time and judge it from the dashboard                                                                                                                                                                     |
+| `costs.ts`       | Brokerage, STT, exchange, SEBI, stamp duty and GST rates used by analytics. **Verify against your broker's charges page**; add a new dated entry rather than editing old ones                                                                                                                                                    |
+| `execution.ts`   | Entry order protection (0.1%), stop retries, paper slippage (1 tick), breakeven offset                                                                                                                                                                                                                                           |
+| `news.ts`        | Poll interval, model settings, 90-minute decay, routine-filing keywords                                                                                                                                                                                                                                                          |
+| `market.ts`      | Session times, candle settings, history sizes                                                                                                                                                                                                                                                                                    |
 
 ### Reference data
 
@@ -177,7 +177,7 @@ complete exchange calendar.
    It listens on `http://127.0.0.1:3000`.
 3. Open `http://127.0.0.1:3000/kite/login` in a browser and log in to Zerodha. You are redirected back and see "Kite login completed. You can close this tab."
 
-Logging in is what starts everything: the market-data collector begins recording ticks, and when its feed first reports *connected* the trading day starts automatically (if `TRADING_ENABLED=true`). Starting the day means:
+Logging in is what starts everything: the market-data collector begins recording ticks, and when its feed first reports _connected_ the trading day starts automatically (if `TRADING_ENABLED=true`). Starting the day means:
 
 1. Start the risk manager and executor (recovering any open positions).
 2. **Pick today's stocks** with the scanner (section 5.5), or resume today's
@@ -216,15 +216,15 @@ running starts the new day by itself once the feed connects.
 Each morning the scanner searches a **universe** and picks the day's stocks.
 Settings are in `src/config/scanner.ts`:
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `universe` | `NIFTY100` | `NIFTY100` (from `data-ref/ind_nifty100list.csv`) or `FNO` (stocks with futures, from the Kite instrument list; trading is still cash intraday only) |
-| `topN` | 6 | Stocks picked per day |
-| `maxPerSector` | 2 | At most this many picks per sector |
-| `preOpenAt` | 09:12 | When pre-open prices are read |
-| `filters` | price ≥ ₹100, average range ≥ 1%, gap ≤ 5% | Hard filters |
-| `weights` | rel. volume 0.35, gap 0.25, range 0.20, news 0.20 | Ranking score |
-| `enabled` | true | `false` trades `MARKET_DATA_WATCHLIST` every day |
+| Setting        | Default                                           | Meaning                                                                                                                                              |
+| -------------- | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `universe`     | `NIFTY100`                                        | `NIFTY100` (from `data-ref/ind_nifty100list.csv`) or `FNO` (stocks with futures, from the Kite instrument list; trading is still cash intraday only) |
+| `topN`         | 6                                                 | Stocks picked per day                                                                                                                                |
+| `maxPerSector` | 2                                                 | At most this many picks per sector                                                                                                                   |
+| `preOpenAt`    | 09:12                                             | When pre-open prices are read                                                                                                                        |
+| `filters`      | price ≥ ₹100, average range ≥ 1%, gap ≤ 5%        | Hard filters                                                                                                                                         |
+| `weights`      | rel. volume 0.35, gap 0.25, range 0.20, news 0.20 | Ranking score                                                                                                                                        |
+| `enabled`      | true                                              | `false` trades `MARKET_DATA_WATCHLIST` every day                                                                                                     |
 
 1. **Pre-market** (at day start): daily candles for the universe are refreshed
    (only missing days; the first day takes about a minute). Stocks in ASM/GSM,
@@ -261,21 +261,21 @@ FROM watchlist WHERE trade_date = current_date ORDER BY selected DESC, rank;
 }
 ```
 
-| Field | Healthy value |
-|---|---|
-| `trading.enabled` | `true` (otherwise the pipeline is off) |
-| `trading.running` | `true` from login until 15:30 |
-| `trading.killSwitch` | `false`. `true` means the day's trading is blocked, see section 9 |
-| `feed.live` | `true`. `false` means at least one symbol is stale or the feed is disconnected |
-| `trading.events` | Event-logger counters. Watch for `dropped` rising, which means the database is struggling |
+| Field                | Healthy value                                                                             |
+| -------------------- | ----------------------------------------------------------------------------------------- |
+| `trading.enabled`    | `true` (otherwise the pipeline is off)                                                    |
+| `trading.running`    | `true` from login until 15:30                                                             |
+| `trading.killSwitch` | `false`. `true` means the day's trading is blocked, see section 9                         |
+| `feed.live`          | `true`. `false` means at least one symbol is stale or the feed is disconnected            |
+| `trading.events`     | Event-logger counters. Watch for `dropped` rising, which means the database is struggling |
 
 Other useful pages:
 
-| URL | What it shows |
-|---|---|
-| `/market-data/status` | Collector status, per-symbol freshness, last gap |
-| `/chart/index.html` | Live candle chart from your recorded ticks |
-| `/market-data/candles?instrument=NSE:TCS&timeframe=5m` | Today's candles as JSON |
+| URL                                                    | What it shows                                    |
+| ------------------------------------------------------ | ------------------------------------------------ |
+| `/market-data/status`                                  | Collector status, per-symbol freshness, last gap |
+| `/chart/index.html`                                    | Live candle chart from your recorded ticks       |
+| `/market-data/candles?instrument=NSE:TCS&timeframe=5m` | Today's candles as JSON                          |
 
 The chart, trading analytics and Market Desk pages include navigation links to
 one another. Market Desk is a separate read-only React application: after
@@ -289,20 +289,20 @@ Look at the backend logs too. Lines are structured JSON and always carry the mod
 
 Open **`http://127.0.0.1:3000/chart/dashboard.html`**.
 
-- **Filters:** mode (use `paper`), date range, symbol, setup. Press *Apply*.
-- **Rebuild day:** pick a date and press *Rebuild day* to recompute that day's analytics (also available as `POST /api/analytics/etl?date=YYYY-MM-DD&mode=paper`). It is safe to repeat.
+- **Filters:** mode (use `paper`), date range, symbol, setup. Press _Apply_.
+- **Rebuild day:** pick a date and press _Rebuild day_ to recompute that day's analytics (also available as `POST /api/analytics/etl?date=YYYY-MM-DD&mode=paper`). It is safe to repeat.
 - **KPI cards:** the main ones:
 
-| Metric | How to read it |
-|---|---|
-| **Trades** | Sample size. Under 30 is flagged "low sample"; treat everything else as noise |
+| Metric             | How to read it                                                                                                            |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| **Trades**         | Sample size. Under 30 is flagged "low sample"; treat everything else as noise                                             |
 | **Expectancy (R)** | Average result per trade in units of the risk taken, **after costs**. This is the number that matters. It must be above 0 |
-| **Win rate** | How often trades make money. Meaningless without avg win/loss R |
-| **Profit factor** | Total wins ÷ total losses. Above ~1.3 is healthy; below 1 loses money |
-| **Cost drag** | Share of the gross edge eaten by costs |
-| **Slippage** | Cost of fills being worse than planned |
-| **Max drawdown** | Worst fall from a peak, in rupees and % |
-| **Losing streak** | Longest run of losing trades. Be ready for it |
+| **Win rate**       | How often trades make money. Meaningless without avg win/loss R                                                           |
+| **Profit factor**  | Total wins ÷ total losses. Above ~1.3 is healthy; below 1 loses money                                                     |
+| **Cost drag**      | Share of the gross edge eaten by costs                                                                                    |
+| **Slippage**       | Cost of fills being worse than planned                                                                                    |
+| **Max drawdown**   | Worst fall from a peak, in rupees and %                                                                                   |
+| **Losing streak**  | Longest run of losing trades. Be ready for it                                                                             |
 
 - **Equity curve:** cumulative daily result from your starting capital.
 - **Breakdown:** pick a dimension (setup, symbol, time bucket, weekday, regime, with/against the market, news bucket, exit reason, side). Groups with a `*` have too few trades to trust. Use this to find which setups, times and stocks make or lose money.
@@ -316,15 +316,15 @@ How to use it: run for several weeks, then ask which setups and conditions have 
 
 Rules are checked top to bottom on every closed 5m candle; any layer can stop the process. The IDs below appear in the logs and stored rule results.
 
-| Layer | Question | Examples |
-|---|---|---|
-| 0 Global gates | Can we trade now at all? | Time windows, kill switch, feed healthy, scheduled events, Nifty shock pause |
-| 1 Market regime | Which direction does Nifty allow? | Trend up/down/sideways from Nifty VWAP and EMAs; sideways halves size |
-| 2 Stock bias | Long, short or none for this stock? | Daily trend and 15m structure |
-| 3 Setup | Is there an entry? | ORB, LEVEL_BREAKOUT, VWAP_PULLBACK |
-| 4 Filters | Is it confirmed? | Volume ratio, RSI, room to the next level, news, liquidity, sector, cooldown, spike |
-| 5 Stop | Where is the stop? | Structure stop, bounded by ATR |
-| 6 Target | Where is the profit? | Next level or 2R; T1 takes half and moves the stop to breakeven plus costs |
+| Layer           | Question                            | Examples                                                                            |
+| --------------- | ----------------------------------- | ----------------------------------------------------------------------------------- |
+| 0 Global gates  | Can we trade now at all?            | Time windows, kill switch, feed healthy, scheduled events, Nifty shock pause        |
+| 1 Market regime | Which direction does Nifty allow?   | Trend up/down/sideways from Nifty VWAP and EMAs; sideways halves size               |
+| 2 Stock bias    | Long, short or none for this stock? | Daily trend and 15m structure                                                       |
+| 3 Setup         | Is there an entry?                  | ORB, LEVEL_BREAKOUT, VWAP_PULLBACK                                                  |
+| 4 Filters       | Is it confirmed?                    | Volume ratio, RSI, room to the next level, news, liquidity, sector, cooldown, spike |
+| 5 Stop          | Where is the stop?                  | Structure stop, bounded by ATR                                                      |
+| 6 Target        | Where is the profit?                | Next level or 2R; T1 takes half and moves the stop to breakeven plus costs          |
 
 Then the **Risk Manager** runs its own checks (daily loss, max trades, max open positions, one position per symbol, loss streak, time window, stop on the correct side and within distance limits, reward:risk, price sanity versus the last price, spread, circuit proximity, ASM/GSM, adverse high-impact news, signal freshness, cooldown, feed health) and sizes the position so that the stop-out loss equals the risk per trade, capped by position value and margin. Every check is logged with the reason.
 
@@ -367,49 +367,49 @@ npm run replay -- --instrument NSE:TCS --date 2026-12-17 --twice
 
 Run npm commands in `apps/backend`.
 
-| Command | Purpose |
-|---|---|
-| `npm run start:dev` | Run with auto-reload |
-| `npm run build` then `npm run start:prod` | Production-style run |
-| `npm run migrate` | Apply database migrations |
-| `npm run check` | Typecheck + lint + tests + e2e + build |
-| `npm test` | Unit tests only |
-| `npm run replay -- ...` | Replay a recorded day (section 11) |
-| `npm run news:eval` | Measure news-scoring accuracy |
+| Command                                   | Purpose                                |
+| ----------------------------------------- | -------------------------------------- |
+| `npm run start:dev`                       | Run with auto-reload                   |
+| `npm run build` then `npm run start:prod` | Production-style run                   |
+| `npm run migrate`                         | Apply database migrations              |
+| `npm run check`                           | Typecheck + lint + tests + e2e + build |
+| `npm test`                                | Unit tests only                        |
+| `npm run replay -- ...`                   | Replay a recorded day (section 11)     |
+| `npm run news:eval`                       | Measure news-scoring accuracy          |
 
-| Endpoint | Purpose |
-|---|---|
-| `GET /kite/login` | Start the daily Kite login |
-| `GET /health` | Trading and feed health |
-| `GET /market-data/status`, `/candles`, `/ltp`, `/stream` | Market data |
-| `GET /api/analytics/summary|equity|breakdown|trades` | Analytics JSON |
-| `POST /api/analytics/etl?date=&mode=` | Rebuild one day |
-| `GET /chart/index.html`, `/chart/dashboard.html` | Chart and dashboard |
-| `GET /fundamental-analysis/:symbol` | Separate fundamentals report (needs `DALALOS_API_KEY`) |
+| Endpoint                                                 | Purpose                                                |
+| -------------------------------------------------------- | ------------------------------------------------------ | --------- | ------- | -------------- |
+| `GET /kite/login`                                        | Start the daily Kite login                             |
+| `GET /health`                                            | Trading and feed health                                |
+| `GET /market-data/status`, `/candles`, `/ltp`, `/stream` | Market data                                            |
+| `GET /api/analytics/summary                              | equity                                                 | breakdown | trades` | Analytics JSON |
+| `POST /api/analytics/etl?date=&mode=`                    | Rebuild one day                                        |
+| `GET /chart/index.html`, `/chart/dashboard.html`         | Chart and dashboard                                    |
+| `GET /fundamental-analysis/:symbol`                      | Separate fundamentals report (needs `DALALOS_API_KEY`) |
 
 Key database tables: `market_ticks`, `candles`, `indicator_snapshots`, `levels_daily`, `signals`, `risk_decisions`, `orders`, `positions`, `rule_evaluations`, `news_scores`, `daily_state`, `event_log`, and `analytics.trade_facts`.
 
 ## 13. Troubleshooting
 
-| Symptom | Likely cause and fix |
-|---|---|
-| `/health` shows `enabled: false` | `TRADING_ENABLED` is not `true` in `.env`. Fix and restart |
-| `running: false` after login | The day starts only when the feed first reports `connected`. Check `/market-data/status`; check logs for "Trading day failed to start" |
-| Trading day fails with `column "short_id" does not exist` | Apply pending migrations with `npm run migrate` from `apps/backend`; migration 008 adds the persisted broker-tag mapping. The next feed connection retries day startup. A restart loses the in-memory paper order book |
-| "History load failed" for a symbol | The log and alert include Kite's error message and error type when supplied. Check the historical data subscription, session and connection; do not assume the symbol is invalid |
-| "Announcement fetch failed" | NSE polling failed, not trading startup or the LLM call. `NSE session request` identifies the homepage cookie request; `NSE announcements request` identifies the API request. Each times out after `newsConfig.fetchTimeoutMs` (15 seconds); polling retries on the next 150-second interval without blocking trading. Check NSE reachability from the backend host and any HTTP errors. Missing news does not mean no adverse announcements exist |
-| ASM/GSM `asOf 1970-01-01` or no ALL-scope event warning | Reference data still contains placeholders. Maintain `data-ref/asm-gsm.json` from official surveillance lists and `data-ref/events.json` from verified calendars; do not invent dates or events just to silence warnings |
-| Kite stream heartbeat timed out | No WebSocket message arrived for over 30 seconds. The stream reconnects automatically; check the connection and market-data status if it repeats. This is separate from database migration failures |
-| Backend fails at start with "Invalid environment" | A required variable is missing or invalid (for example `DATABASE_URL`). The message names the variable, never its value |
-| "Only TRADING_MODE=paper is supported" | You set another mode. Use `paper` |
-| Signals appear but are all rejected for the circuit check | Circuit limits did not load (Kite quote error or not logged in). Look for "Circuit limits could not be loaded"; log in again and restart |
-| No signals at all | Usual and normal: the rules are strict. Check that `NSE:NIFTY 50` is in the watchlist, history loaded, and `rule_evaluations` shows why candles were skipped |
-| `feed.live` is false | A symbol is stale or Kite disconnected. Check the market-data status; the system repairs gaps from Kite history |
-| "Not flat after square-off" alert | A position did not close in the simulated broker. Check `positions` and the logs |
-| Dashboard empty | No closed trades yet, or the ETL did not run. Pick the date and press *Rebuild day* |
-| EADDRINUSE: port 3000 in use | Another copy of the backend is running. Stop it first |
-| Kite login fails | Check API key/secret and the redirect URL in the Kite developer console |
-| Database connection errors | `docker ps`; restart with `docker compose -f infra/docker/compose.yaml up -d database` |
+| Symptom                                                   | Likely cause and fix                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/health` shows `enabled: false`                          | `TRADING_ENABLED` is not `true` in `.env`. Fix and restart                                                                                                                                                                                                                                                                                                                                                                                          |
+| `running: false` after login                              | The day starts only when the feed first reports `connected`. Check `/market-data/status`; check logs for "Trading day failed to start"                                                                                                                                                                                                                                                                                                              |
+| Trading day fails with `column "short_id" does not exist` | Apply pending migrations with `npm run migrate` from `apps/backend`; migration 008 adds the persisted broker-tag mapping. The next feed connection retries day startup. A restart loses the in-memory paper order book                                                                                                                                                                                                                              |
+| "History load failed" for a symbol                        | The log and alert include Kite's error message and error type when supplied. Check the historical data subscription, session and connection; do not assume the symbol is invalid                                                                                                                                                                                                                                                                    |
+| "Announcement fetch failed"                               | NSE polling failed, not trading startup or the LLM call. `NSE session request` identifies the homepage cookie request; `NSE announcements request` identifies the API request. Each times out after `newsConfig.fetchTimeoutMs` (15 seconds); polling retries on the next 150-second interval without blocking trading. Check NSE reachability from the backend host and any HTTP errors. Missing news does not mean no adverse announcements exist |
+| ASM/GSM `asOf 1970-01-01` or no ALL-scope event warning   | Reference data still contains placeholders. Maintain `data-ref/asm-gsm.json` from official surveillance lists and `data-ref/events.json` from verified calendars; do not invent dates or events just to silence warnings                                                                                                                                                                                                                            |
+| Kite stream heartbeat timed out                           | No WebSocket message arrived for over 30 seconds. The stream reconnects automatically; check the connection and market-data status if it repeats. This is separate from database migration failures                                                                                                                                                                                                                                                 |
+| Backend fails at start with "Invalid environment"         | A required variable is missing or invalid (for example `DATABASE_URL`). The message names the variable, never its value                                                                                                                                                                                                                                                                                                                             |
+| "Only TRADING_MODE=paper is supported"                    | You set another mode. Use `paper`                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Signals appear but are all rejected for the circuit check | Circuit limits did not load (Kite quote error or not logged in). Look for "Circuit limits could not be loaded"; log in again and restart                                                                                                                                                                                                                                                                                                            |
+| No signals at all                                         | Usual and normal: the rules are strict. Check that `NSE:NIFTY 50` is in the watchlist, history loaded, and `rule_evaluations` shows why candles were skipped                                                                                                                                                                                                                                                                                        |
+| `feed.live` is false                                      | A symbol is stale or Kite disconnected. Check the market-data status; the system repairs gaps from Kite history                                                                                                                                                                                                                                                                                                                                     |
+| "Not flat after square-off" alert                         | A position did not close in the simulated broker. Check `positions` and the logs                                                                                                                                                                                                                                                                                                                                                                    |
+| Dashboard empty                                           | No closed trades yet, or the ETL did not run. Pick the date and press _Rebuild day_                                                                                                                                                                                                                                                                                                                                                                 |
+| EADDRINUSE: port 3000 in use                              | Another copy of the backend is running. Stop it first                                                                                                                                                                                                                                                                                                                                                                                               |
+| Kite login fails                                          | Check API key/secret and the redirect URL in the Kite developer console                                                                                                                                                                                                                                                                                                                                                                             |
+| Database connection errors                                | `docker ps`; restart with `docker compose -f infra/docker/compose.yaml up -d database`                                                                                                                                                                                                                                                                                                                                                              |
 
 ## 14. Known limitations
 
@@ -424,22 +424,22 @@ Key database tables: `market_ticks`, `candles`, `indicator_snapshots`, `levels_d
 
 ## 15. Glossary
 
-| Term | Meaning |
-|---|---|
-| **Paper trading** | Trading with real prices and simulated orders |
-| **IST** | Indian Standard Time, the only clock the system uses for sessions |
-| **5m / 15m candle** | Open, high, low, close and volume for a 5 or 15 minute period |
-| **VWAP** | Volume-weighted average price for the day |
-| **EMA / RSI / ATR** | Exponential moving average / relative strength index / average true range (typical candle size) |
-| **CPR, PDH, R1** | Central pivot range, previous day high, first resistance: pre-computed support/resistance levels |
-| **ORB** | Opening range breakout: trading a break of the 09:15–09:30 range |
-| **Stop (SL)** | The price where a losing trade is closed. SL-M is a stop-market order |
-| **T1 / T2** | First and second profit targets |
-| **R** | The amount risked on a trade (entry to stop × quantity). +2R means you made twice the risk |
-| **Expectancy** | Average R per trade after costs |
-| **MAE / MFE** | Maximum adverse / favourable excursion: the worst and best price move during a trade |
-| **Slippage** | Difference between the planned and actual fill price |
-| **Square-off** | Closing all positions at market (15:15) so nothing is held overnight |
-| **Kill switch** | A one-way daily switch that blocks all new trading |
-| **ASM/GSM** | Exchange surveillance lists of risky stocks the system will not trade |
-| **ETL** | The job that turns raw trading records into per-trade analytics |
+| Term                | Meaning                                                                                          |
+| ------------------- | ------------------------------------------------------------------------------------------------ |
+| **Paper trading**   | Trading with real prices and simulated orders                                                    |
+| **IST**             | Indian Standard Time, the only clock the system uses for sessions                                |
+| **5m / 15m candle** | Open, high, low, close and volume for a 5 or 15 minute period                                    |
+| **VWAP**            | Volume-weighted average price for the day                                                        |
+| **EMA / RSI / ATR** | Exponential moving average / relative strength index / average true range (typical candle size)  |
+| **CPR, PDH, R1**    | Central pivot range, previous day high, first resistance: pre-computed support/resistance levels |
+| **ORB**             | Opening range breakout: trading a break of the 09:15–09:30 range                                 |
+| **Stop (SL)**       | The price where a losing trade is closed. SL-M is a stop-market order                            |
+| **T1 / T2**         | First and second profit targets                                                                  |
+| **R**               | The amount risked on a trade (entry to stop × quantity). +2R means you made twice the risk       |
+| **Expectancy**      | Average R per trade after costs                                                                  |
+| **MAE / MFE**       | Maximum adverse / favourable excursion: the worst and best price move during a trade             |
+| **Slippage**        | Difference between the planned and actual fill price                                             |
+| **Square-off**      | Closing all positions at market (15:15) so nothing is held overnight                             |
+| **Kill switch**     | A one-way daily switch that blocks all new trading                                               |
+| **ASM/GSM**         | Exchange surveillance lists of risky stocks the system will not trade                            |
+| **ETL**             | The job that turns raw trading records into per-trade analytics                                  |
