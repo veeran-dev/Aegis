@@ -273,19 +273,72 @@ describe('KiteStreamService', () => {
     expect(mockSockets).toHaveLength(2);
   });
 
-  it('exhausts retries when connections repeatedly open and immediately close', async () => {
+  it('keeps retrying through short outages instead of giving up after a few tries', async () => {
     await service.open(['NSE:TCS'], emit, complete);
-    for (let attempt = 0; attempt < 6; attempt += 1) {
+    // Ten fast failures (well past the old limit of five) within ~4 minutes.
+    for (let attempt = 0; attempt < 10; attempt += 1) {
       const socket = mockSockets[attempt];
       socket.emit('open');
       socket.emit('close');
-      if (attempt < 5) jest.advanceTimersByTime(1000 * 2 ** attempt);
+      jest.advanceTimersByTime(Math.min(1000 * 2 ** attempt, 30_000));
+    }
+    expect(complete).not.toHaveBeenCalled();
+    expect(mockSockets.length).toBeGreaterThan(10);
+  });
+
+  it('caps the reconnect delay at 30 seconds', async () => {
+    await service.open(['NSE:TCS'], emit, complete);
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      mockSockets[attempt].emit('open');
+      mockSockets[attempt].emit('close');
+      jest.advanceTimersByTime(Math.min(1000 * 2 ** attempt, 30_000));
+    }
+    const before = mockSockets.length;
+    mockSockets[before - 1].emit('open');
+    mockSockets[before - 1].emit('close');
+    jest.advanceTimersByTime(29_999);
+    expect(mockSockets).toHaveLength(before);
+    jest.advanceTimersByTime(1);
+    expect(mockSockets).toHaveLength(before + 1);
+  });
+
+  it('stops after 30 minutes without a stable connection', async () => {
+    await service.open(['NSE:TCS'], emit, complete);
+    let i = 0;
+    while (!complete.mock.calls.length && i < 200) {
+      const socket = mockSockets[i];
+      socket.emit('open');
+      socket.emit('close');
+      jest.advanceTimersByTime(30_000);
+      i += 1;
     }
     expect(emit).toHaveBeenLastCalledWith({
       type: 'status',
       status: 'retries_exhausted',
     });
     expect(complete).toHaveBeenCalled();
+    // ~60 attempts at a 30 s cap ≈ 30 minutes, not 5 attempts.
+    expect(i).toBeGreaterThan(50);
+  });
+
+  it('resets the outage clock after a connection that stayed up', async () => {
+    await service.open(['NSE:TCS'], emit, complete);
+    for (let cycle = 0; cycle < 3; cycle += 1) {
+      // 25 minutes of failures...
+      for (let k = 0; k < 50; k += 1) {
+        const socket = mockSockets[mockSockets.length - 1];
+        socket.emit('open');
+        socket.emit('close');
+        jest.advanceTimersByTime(30_000);
+      }
+      // ...then one healthy connection.
+      const healthy = mockSockets[mockSockets.length - 1];
+      healthy.emit('open');
+      jest.advanceTimersByTime(31_000);
+      healthy.emit('close');
+      jest.advanceTimersByTime(1_000);
+    }
+    expect(complete).not.toHaveBeenCalled();
   });
 
   it('limits concurrent streams and releases the slot on close', async () => {

@@ -4,6 +4,7 @@ import { RecordingLogger } from '../../test/mocks/memoryEventStore';
 import {
   CandleBackfiller,
   candlesFromMinuteBars,
+  findCandleGaps,
   repairRangeFor,
   type HistoricalSource,
   type MinuteBar,
@@ -234,5 +235,132 @@ describe('CandleBackfiller', () => {
     await backfiller.settle();
 
     expect(source.minuteBars).not.toHaveBeenCalled();
+  });
+});
+
+describe('findCandleGaps', () => {
+  const c5 = (time: string, dirty = false) => ({
+    start: ist(time),
+    dirty,
+    timeframe: '5m' as const,
+  });
+
+  it('merges missing and dirty buckets into contiguous windows', () => {
+    const candles = [
+      c5('09:15:00'),
+      c5('09:20:00', true),
+      // 09:25 missing
+      c5('09:30:00'),
+      c5('09:35:00'),
+    ];
+    const gaps = findCandleGaps(candles, ist('09:15:00'), ist('09:40:00'));
+    expect(gaps).toEqual([{ from: ist('09:20:00'), to: ist('09:30:00') }]);
+  });
+
+  it('ignores the bucket still in progress and treats an empty day as one gap', () => {
+    expect(findCandleGaps([], ist('09:15:00'), ist('09:27:00'))).toEqual([
+      { from: ist('09:15:00'), to: ist('09:25:00') },
+    ]);
+  });
+
+  it('covers the full session after the close', () => {
+    const gaps = findCandleGaps([], ist('09:15:00'), ist('16:00:00'));
+    expect(gaps).toEqual([{ from: ist('09:15:00'), to: ist('15:30:00') }]);
+  });
+
+  it('returns nothing for a complete clean session', () => {
+    const candles = Array.from({ length: 75 }, (_, i) => ({
+      start: new Date(ist('09:15:00').getTime() + i * 5 * 60_000),
+      dirty: false,
+      timeframe: '5m' as const,
+    }));
+    expect(findCandleGaps(candles, ist('09:15:00'), ist('16:00:00'))).toEqual(
+      [],
+    );
+  });
+});
+
+describe('CandleBackfiller.sweep', () => {
+  it('repairs dirty and missing candles of a finished session from minute bars', async () => {
+    const clock = new SimClock(ist('15:45:00'));
+    const repository = new MemoryCandleRepository();
+    const live = (time: string, dirty: boolean) => ({
+      symbol: 'NSE:TCS',
+      timeframe: '5m' as const,
+      start: ist(time),
+      end: new Date(ist(time).getTime() + 5 * 60_000),
+      open: 100,
+      high: 101,
+      low: 99,
+      close: 100,
+      volume: 10,
+      vwapNumerator: 1000,
+      tickCount: 5,
+      dirty,
+      source: 'live' as const,
+    });
+    await repository.upsert([live('10:00:00', true), live('10:05:00', false)]);
+    const source: HistoricalSource = {
+      minuteBars: jest.fn(async (_s, from: Date, to: Date) => {
+        const minutes = (to.getTime() - from.getTime()) / 60_000;
+        return Array.from({ length: minutes }, (_, i) => ({
+          ...bar('09:15:00', 100),
+          start: new Date(from.getTime() + i * 60_000),
+        }));
+      }),
+    };
+    const backfiller = new CandleBackfiller({
+      clock,
+      source,
+      repository,
+      emitRepaired: () => undefined,
+      alert: () => undefined,
+      logger: new RecordingLogger(),
+      sleep: async () => undefined,
+    });
+
+    const [result] = await backfiller.sweep(
+      repository,
+      ['NSE:TCS'],
+      ist('09:15:00'),
+      clock.now(),
+    );
+
+    expect(result.buckets).toBe(74); // every bucket except the clean 10:05
+    const after = await repository.readRange(
+      'NSE:TCS',
+      '5m',
+      ist('09:15:00'),
+      ist('15:30:00'),
+    );
+    expect(after).toHaveLength(75);
+    expect(after.every((candle) => !candle.dirty)).toBe(true);
+    expect(
+      after.find((c) => c.start.getTime() === ist('10:05:00').getTime())
+        ?.source,
+    ).toBe('backfill');
+  });
+
+  it('reports a symbol whose candles cannot be read and carries on', async () => {
+    const clock = new SimClock(ist('15:45:00'));
+    const repository = new MemoryCandleRepository();
+    const backfiller = new CandleBackfiller({
+      clock,
+      source: { minuteBars: async () => [] },
+      repository,
+      emitRepaired: () => undefined,
+      alert: () => undefined,
+      logger: new RecordingLogger(),
+      sleep: async () => undefined,
+    });
+    const reader = {
+      readRange: jest.fn(async () => {
+        throw new Error('db down');
+      }),
+    };
+
+    await expect(
+      backfiller.sweep(reader, ['NSE:TCS'], ist('09:15:00'), clock.now()),
+    ).resolves.toEqual([]);
   });
 });

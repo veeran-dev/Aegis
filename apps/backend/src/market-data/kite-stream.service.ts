@@ -36,6 +36,15 @@ export type StreamEvent =
       depth: { buy: MarketDepth[]; sell: MarketDepth[] } | null;
     };
 
+/** A connection up at least this long counts as healthy. */
+const STABLE_CONNECTION_MS = 30_000;
+/** Longest wait between reconnect attempts. */
+const MAX_BACKOFF_MS = 30_000;
+/** Stop only after failing to reconnect for this long without a break. */
+const GIVE_UP_AFTER_MS = 30 * 60_000;
+/** Log loudly once reconnects have failed this many times in a row. */
+const ALERT_AFTER_ATTEMPTS = 6;
+
 @Injectable()
 export class KiteStreamService {
   private readonly logger = new Logger(KiteStreamService.name);
@@ -86,7 +95,8 @@ export class KiteStreamService {
     let attempts = 0;
     let lastMessage = 0;
     let connectedAt = 0;
-    const maxRetries = 5;
+    /** Start of the current run of failed connections (0 while healthy). */
+    let failingSince = 0;
 
     const stop = () => {
       if (stopped) return;
@@ -196,16 +206,35 @@ export class KiteStreamService {
         heartbeatTimer = undefined;
         if (stopped) return;
         emit({ type: 'status', status: 'disconnected' });
-        if (connectedAt && Date.now() - connectedAt >= 30_000) attempts = 0;
+        const now = Date.now();
+        // A connection that stayed up for a while was healthy: start over.
+        if (connectedAt && now - connectedAt >= STABLE_CONNECTION_MS) {
+          attempts = 0;
+          failingSince = 0;
+        }
         connectedAt = 0;
+        if (!failingSince) failingSince = now;
         attempts += 1;
-        if (attempts > maxRetries) {
+        // Keep retrying through ordinary network drops (an unattended run must
+        // survive a router reboot). Only a long, unbroken outage stops the
+        // stream; a rejected token stops it at once (authorization_rejected).
+        if (now - failingSince >= GIVE_UP_AFTER_MS) {
+          this.logger.error(
+            `Kite stream could not reconnect for ${Math.round(
+              GIVE_UP_AFTER_MS / 60_000,
+            )} minutes; stopping. Log in again at /kite/login.`,
+          );
           finish('retries_exhausted');
           return;
         }
+        if (attempts === ALERT_AFTER_ATTEMPTS) {
+          this.logger.error(
+            'Kite stream keeps failing to reconnect; still retrying.',
+          );
+        }
         retryTimer = setTimeout(
           connect,
-          Math.min(1000 * 2 ** (attempts - 1), 16000),
+          Math.min(1000 * 2 ** (attempts - 1), MAX_BACKOFF_MS),
         );
       });
     };

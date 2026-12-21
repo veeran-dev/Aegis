@@ -8,6 +8,7 @@ import { aggregateComplete15m } from './aggregate15m';
 import type { GapWindow } from './candleBuilder';
 import type { CandleRepository } from './candleRepository';
 import { bucketStartFor, sessionFor } from './sessionBuckets';
+import type { CandleReader } from './candleRepository';
 import { RateLimiter } from './rateLimiter';
 
 const MINUTE_MS = 60_000;
@@ -120,6 +121,48 @@ export function candlesFromMinuteBars(
     });
 }
 
+/**
+ * Gaps in one symbol's 5m candles for the session of `day`, up to `until`:
+ * buckets that are missing or still dirty, merged into contiguous windows.
+ * Only buckets that have fully ended by `until` are considered.
+ */
+export function findCandleGaps(
+  candles: readonly Pick<Candle, 'start' | 'dirty' | 'timeframe'>[],
+  day: Date,
+  until: Date,
+  config: MarketConfig = marketConfig,
+): GapWindow[] {
+  const { open, close } = sessionFor(day, config);
+  const width = config.candle.bucketMinutes * MINUTE_MS;
+  const end = Math.min(until.getTime(), close.getTime());
+  const good = new Set(
+    candles
+      .filter((c) => c.timeframe === '5m' && !c.dirty)
+      .map((c) => c.start.getTime()),
+  );
+  const gaps: GapWindow[] = [];
+  let current: { from: number; to: number } | undefined;
+  for (let start = open.getTime(); start + width <= end; start += width) {
+    if (good.has(start)) {
+      if (current)
+        gaps.push({ from: new Date(current.from), to: new Date(current.to) });
+      current = undefined;
+      continue;
+    }
+    if (current) current.to = start + width;
+    else current = { from: start, to: start + width };
+  }
+  if (current)
+    gaps.push({ from: new Date(current.from), to: new Date(current.to) });
+  return gaps;
+}
+
+export interface SweepResult {
+  symbol: string;
+  gaps: number;
+  buckets: number;
+}
+
 export interface BackfillDeps {
   clock: Clock;
   source: HistoricalSource;
@@ -183,6 +226,52 @@ export class CandleBackfiller {
       }
     });
     this.timers.add(cancel);
+  }
+
+  /**
+   * Finds missing or dirty 5m candles for `day` (up to `until`) and repairs
+   * them now, one symbol at a time. Used after the close so every session is
+   * stored complete even if the app was stopped or a repair failed earlier.
+   */
+  async sweep(
+    reader: CandleReader,
+    symbols: readonly string[],
+    day: Date,
+    until: Date,
+  ): Promise<SweepResult[]> {
+    const { open, close } = sessionFor(day, this.config);
+    const results: SweepResult[] = [];
+    for (const symbol of symbols) {
+      try {
+        const candles = await reader.readRange(symbol, '5m', open, close);
+        const gaps = findCandleGaps(candles, day, until, this.config);
+        const width = this.config.candle.bucketMinutes * MINUTE_MS;
+        results.push({
+          symbol,
+          gaps: gaps.length,
+          buckets: gaps.reduce(
+            (n, g) => n + (g.to.getTime() - g.from.getTime()) / width,
+            0,
+          ),
+        });
+        for (const gap of gaps) {
+          const range = repairRangeFor(
+            { from: gap.from, to: new Date(gap.to.getTime() - 1) },
+            this.config,
+          );
+          if (!range) continue;
+          this.chain = this.chain.then(() => this.repair(symbol, range));
+        }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        this.deps.logger.warn('Candle sweep could not read candles', {
+          symbol,
+          reason,
+        });
+      }
+    }
+    await this.chain;
+    return results;
   }
 
   /** Cancels repairs that have not started yet. */

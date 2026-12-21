@@ -34,6 +34,7 @@ import { AnalyticsService } from '../analytics/analytics.service';
 import { istDate } from '../clock/ist';
 import { PgDailyStateStore } from '../risk-manager/dailyStateStore';
 import { createTradingSystem, type TradingSystem } from './tradingSystem';
+import { DayRoller } from './dayRoller';
 
 export interface TradingHealth {
   enabled: boolean;
@@ -42,6 +43,8 @@ export interface TradingHealth {
   killSwitch: boolean;
   openPositions: number;
   watchlist: readonly string[];
+  /** IST date of the trading day this process last started. */
+  tradeDate?: string;
   events?: ReturnType<EventLogger['stats']>;
 }
 
@@ -58,7 +61,7 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
   private pool?: Pool;
   private eventLogger?: EventLogger;
   private system?: TradingSystem;
-  private starting?: Promise<void>;
+  private roller?: DayRoller;
   private unsubscribe?: () => void;
   private logger?: AppLogger;
   private domainWriter?: DomainWriter;
@@ -147,9 +150,21 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
     this.eventLogger.attach(system.hub);
     await this.eventLogger.start();
 
+    const roller = new DayRoller({
+      clock,
+      system,
+      onStarted: (tradeDate) =>
+        this.nest.log(`Trading day ${tradeDate} started (paper).`),
+      onFailed: (tradeDate, error) =>
+        logger.error('Trading day failed to start', {
+          tradeDate,
+          reason: error instanceof Error ? error.message : String(error),
+        }),
+    });
+    this.roller = roller;
     this.unsubscribe = this.collector.subscribe((event) => {
       if (event.type === 'status' && event.status === 'connected') {
-        this.starting ??= this.startDay(system);
+        void roller.onConnected();
       }
       system.ingest(event);
     });
@@ -163,6 +178,7 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
       killSwitch: this.system?.risk.isKillSwitchOn ?? false,
       openPositions: this.system?.executor.openPositionCount() ?? 0,
       watchlist: this.env?.watchlist ?? [],
+      tradeDate: this.roller?.tradeDate,
       events: this.eventLogger?.stats(),
     };
   }
@@ -173,17 +189,5 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
     await this.domainWriter?.settle();
     await this.eventLogger?.stop();
     await this.pool?.end();
-  }
-
-  private async startDay(system: TradingSystem): Promise<void> {
-    try {
-      await system.startDay();
-      this.nest.log('Trading day started (paper).');
-    } catch (error) {
-      this.starting = undefined;
-      this.logger?.error('Trading day failed to start', {
-        reason: error instanceof Error ? error.message : String(error),
-      });
-    }
   }
 }

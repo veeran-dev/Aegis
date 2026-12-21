@@ -47,6 +47,11 @@ function setup(
   return { clock, logger, system, candles };
 }
 
+/** Advances from 09:00 to 15:31, past the close. */
+function clock15m(clock: SimClock): void {
+  clock.advanceBy((15 * 60 + 31) * 60_000 - 9 * 60 * 60_000);
+}
+
 describe('createTradingSystem', () => {
   it('emits reference warnings when the day starts', async () => {
     const { system, logger } = setup('08:50:00', undefined, {
@@ -179,6 +184,23 @@ describe('createTradingSystem', () => {
     clock.advanceBy(15 * 60_000);
     await system.settle();
     expect(system.running).toBe(false);
+  });
+
+  it('sweeps the finished session for missing candles at the close, but not on a mid-session stop', async () => {
+    const closing = setup('09:00:00');
+    const sweep = jest.spyOn(closing.system, 'repairDay');
+    await closing.system.startDay();
+    clock15m(closing.clock);
+    await closing.system.settle();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(sweep).toHaveBeenCalledTimes(1);
+
+    const stopping = setup('09:00:00');
+    const midSweep = jest.spyOn(stopping.system, 'repairDay');
+    await stopping.system.startDay();
+    stopping.clock.advanceBy(2 * 60 * 60_000); // 11:00, e.g. Ctrl+C for a fix
+    await stopping.system.endDay();
+    expect(midSweep).not.toHaveBeenCalled();
   });
 
   it('refuses live mode without an explicit broker', () => {

@@ -19,10 +19,12 @@ import type {
 } from '../market-data/candleRepository';
 import {
   CandleBackfiller,
+  type SweepResult,
   type HistoricalSource,
   type HistoryBarSource,
 } from '../market-data/backfill';
 import { HistoryLoader } from '../market-data/historyLoader';
+import { sessionFor } from '../market-data/sessionBuckets';
 import {
   InstrumentMaster,
   InstrumentTickSizes,
@@ -225,6 +227,8 @@ export function createTradingSystem(deps: TradingSystemDeps) {
 
   let cancelSchedule: (() => void) | undefined;
   let running = false;
+  /** When the current trading day was started; its session is swept at the end. */
+  let dayStartedAt: Date | undefined;
 
   return {
     hub,
@@ -339,6 +343,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
         },
       );
       running = true;
+      dayStartedAt = clock.now();
     },
 
     /** Stops every module after the session; also used on shutdown. */
@@ -351,12 +356,46 @@ export function createTradingSystem(deps: TradingSystemDeps) {
       executor.stop();
       await pipeline.stop();
       await this.settle();
+      const day = dayStartedAt;
+      dayStartedAt = undefined;
+      if (day && clock.now().getTime() >= sessionFor(day).close.getTime()) {
+        await this.repairDay(day);
+      }
       try {
         await deps.onDayEnded?.();
       } catch (error) {
         logger.error('End-of-day task failed', {
           reason: error instanceof Error ? error.message : String(error),
         });
+      }
+    },
+
+    /**
+     * Repairs missing or dirty 5m/15m candles of the session containing
+     * `day` from Kite history. Runs automatically after the close; can also
+     * be called for an earlier day. Never throws.
+     */
+    async repairDay(day: Date): Promise<SweepResult[]> {
+      try {
+        const results = await repairs.sweep(
+          deps.candles,
+          symbols,
+          day,
+          clock.now(),
+        );
+        const buckets = results.reduce((n, r) => n + r.buckets, 0);
+        logger.info('Candle sweep finished', {
+          tradeDate: istDate(day),
+          buckets,
+          symbols: results.filter((r) => r.buckets > 0).map((r) => r.symbol),
+        });
+        return results;
+      } catch (error) {
+        logger.error('Candle sweep failed', {
+          tradeDate: istDate(day),
+          reason: error instanceof Error ? error.message : String(error),
+        });
+        return [];
       }
     },
 
