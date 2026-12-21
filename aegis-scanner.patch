@@ -1,0 +1,2734 @@
+diff --git a/apps/backend/.eslintrc.js b/apps/backend/.eslintrc.js
+index 6a4f74c..9462aa6 100644
+--- a/apps/backend/.eslintrc.js
++++ b/apps/backend/.eslintrc.js
+@@ -12,6 +12,7 @@ const TRADING_DIRS = [
+   'execution',
+   'orchestrator',
+   'shared',
++  'scanner',
+ ];
+ 
+ // Pipeline files inside the pre-existing market-data directory.
+diff --git a/apps/backend/migrations/009_watchlist.sql b/apps/backend/migrations/009_watchlist.sql
+new file mode 100644
+index 0000000..55a5d8b
+--- /dev/null
++++ b/apps/backend/migrations/009_watchlist.sql
+@@ -0,0 +1,22 @@
++-- Daily stock selection by the scanner (one row per stock, latest stage wins).
++CREATE TABLE IF NOT EXISTS watchlist (
++  trade_date        DATE NOT NULL,
++  mode              TEXT NOT NULL,
++  symbol            TEXT NOT NULL,
++  stage             TEXT NOT NULL,
++  selected          BOOLEAN NOT NULL,
++  rank              INT,
++  score             NUMERIC(8, 4) NOT NULL,
++  prev_close        NUMERIC(12, 2),
++  rel_volume        NUMERIC(10, 4),
++  avg_range_pct     NUMERIC(8, 4),
++  gap_pct           NUMERIC(8, 4),
++  imbalance         NUMERIC(8, 4),
++  news_score        NUMERIC(6, 3) NOT NULL,
++  sector            TEXT,
++  fundamental_tier  TEXT NOT NULL,
++  excluded_reason   TEXT,
++  skipped_reason    TEXT,
++  decided_at        TIMESTAMPTZ NOT NULL,
++  PRIMARY KEY (trade_date, mode, symbol)
++);
+diff --git a/apps/backend/src/bus/events.ts b/apps/backend/src/bus/events.ts
+index 0248d58..62c5e48 100644
+--- a/apps/backend/src/bus/events.ts
++++ b/apps/backend/src/bus/events.ts
+@@ -1,3 +1,4 @@
++import type { WatchlistSelection } from '../types/scanner';
+ import type { Candle, CandleRepaired } from '../types/candle';
+ import type { AlertLevel, FeedState, Regime } from '../types/core';
+ import type { IndicatorSnapshot } from '../types/indicators';
+@@ -52,6 +53,7 @@ export interface BusEvents {
+   'position.closed': Position;
+   'pnl.updated': PnlUpdate;
+   'system.alert': SystemAlert;
++  'watchlist.selected': WatchlistSelection;
+ }
+ 
+ export type BusEventType = keyof BusEvents;
+diff --git a/apps/backend/src/config/referenceData.ts b/apps/backend/src/config/referenceData.ts
+index fbab388..94f8a24 100644
+--- a/apps/backend/src/config/referenceData.ts
++++ b/apps/backend/src/config/referenceData.ts
+@@ -67,8 +67,11 @@ function readReferenceFile<T>(
+   return parsed.data;
+ }
+ 
++/** apps/backend/data-ref, where all hand-maintained reference files live. */
++export const REFERENCE_DATA_DIR = join(__dirname, '../../data-ref');
++
+ export function loadReferenceData(
+-  directory = join(__dirname, '../../data-ref'),
++  directory = REFERENCE_DATA_DIR,
+ ): ReferenceData {
+   return deepFreeze({
+     sectors: readReferenceFile(directory, 'sectors.json', sectorsSchema),
+diff --git a/apps/backend/src/config/scanner.ts b/apps/backend/src/config/scanner.ts
+new file mode 100644
+index 0000000..29aabd7
+--- /dev/null
++++ b/apps/backend/src/config/scanner.ts
+@@ -0,0 +1,53 @@
++import { deepFreeze } from './deepFreeze';
++
++/**
++ * Pre-market stock selection (README.md section 6). The scanner searches a
++ * universe of stocks each morning and picks today's 5-6 to trade; only the
++ * picks (and the index) are streamed and traded.
++ */
++export const scannerConfig = deepFreeze({
++  /** false: trade the MARKET_DATA_WATCHLIST stocks every day (no scanning). */
++  enabled: true,
++  /**
++   * Where candidates come from:
++   * - NIFTY100: data-ref/ind_nifty100list.csv (NSE's constituents file)
++   * - FNO: stocks with futures on NFO, from the Kite instrument list
++   * Either falls back to MARKET_DATA_WATCHLIST when unavailable.
++   */
++  universe: 'NIFTY100' as 'NIFTY100' | 'FNO',
++  /** NSE's Nifty 100 constituents CSV, in apps/backend/data-ref/. */
++  nifty100File: 'ind_nifty100list.csv',
++  /** NSE reviews the index every March and September; warn when older. */
++  universeFileMaxAgeDays: 200,
++  /** Stocks selected per day. */
++  topN: 6,
++  /** At most this many selected stocks per sector (data-ref/sectors.json). */
++  maxPerSector: 2,
++  /** Pre-open is read after price discovery (09:08) and before the open. */
++  preOpenAt: '09:12',
++  /** Daily candles used for average volume. */
++  volumeLookbackDays: 20,
++  /** Daily candles used for average range. */
++  rangeLookbackDays: 10,
++  /** Fewer daily candles than this: excluded (not enough history). */
++  minHistoryDays: 10,
++  filters: {
++    /** No penny stocks. */
++    minPrice: 100,
++    /** Average daily range below this (percent of close) moves too little intraday. */
++    minAvgRangePct: 1.0,
++    /** A bigger pre-open gap is an event move; ORB also skips gaps above 2%. */
++    maxAbsGapPct: 5,
++  },
++  /** Score weights; they sum to 1 (README.md section 6.3). */
++  weights: {
++    relVolume: 0.35,
++    gap: 0.25,
++    range: 0.2,
++    news: 0.2,
++  },
++  /** Score multiplier for a CAUTION fundamentals tier. */
++  cautionScoreFactor: 0.8,
++});
++
++export type ScannerConfig = typeof scannerConfig;
+diff --git a/apps/backend/src/execution/executor.ts b/apps/backend/src/execution/executor.ts
+index 7d0cb95..94ca590 100644
+--- a/apps/backend/src/execution/executor.ts
++++ b/apps/backend/src/execution/executor.ts
+@@ -177,6 +177,17 @@ export class Executor {
+     return this.positions.get(signalId)?.ctx;
+   }
+ 
++  /** Symbols with an open position (they keep being streamed and managed). */
++  openSymbols(): string[] {
++    return [
++      ...new Set(
++        [...this.positions.values()]
++          .filter((m) => isOpen(m.ctx))
++          .map((m) => m.ctx.symbol),
++      ),
++    ];
++  }
++
+   openPositionCount(): number {
+     return [...this.positions.values()].filter((m) => isOpen(m.ctx)).length;
+   }
+@@ -381,6 +392,11 @@ export class Executor {
+     }
+   }
+ 
++  /** Whether price levels (used by the stall-at-level exit) are known for `symbol`. */
++  hasLevels(symbol: string): boolean {
++    return this.zones.has(symbol);
++  }
++
+   private onLevels(
+     list: ReadonlyArray<{ symbol: string; zones: number[] }>,
+   ): void {
+diff --git a/apps/backend/src/logger/domainWriter.spec.ts b/apps/backend/src/logger/domainWriter.spec.ts
+index 826df1e..48c5ea3 100644
+--- a/apps/backend/src/logger/domainWriter.spec.ts
++++ b/apps/backend/src/logger/domainWriter.spec.ts
+@@ -91,4 +91,51 @@ describe('DomainWriter', () => {
+     expect(queries).toHaveLength(1);
+     expect(logger.lines.some((l) => l.level === 'error')).toBe(true);
+   });
++
++  it('upserts one watchlist row per scanned stock, latest stage wins', async () => {
++    const { hub, writer, queries } = setup();
++
++    hub.forModule('scanner').emit('watchlist.selected', {
++      tradeDate: '2026-12-17',
++      stage: 'PRE_OPEN',
++      decidedAt: new Date('2026-12-17T03:42:00.000Z'),
++      selected: ['NSE:TCS'],
++      candidates: [
++        {
++          symbol: 'NSE:TCS',
++          sector: 'IT',
++          relVolume: 1.8,
++          avgRangePct: 1.9,
++          gapPct: 0.6,
++          newsScore: 0,
++          fundamentalTier: 'UNSCORED',
++          score: 0.62,
++          rank: 1,
++          selected: true,
++        },
++        {
++          symbol: 'NSE:SBIN',
++          newsScore: 0,
++          fundamentalTier: 'UNSCORED',
++          score: 0,
++          selected: false,
++          excludedReason: 'in ASM/GSM list',
++        },
++      ],
++    });
++    await writer.settle();
++
++    expect(queries).toHaveLength(2);
++    expect(queries[0].sql).toContain('ON CONFLICT (trade_date, mode, symbol)');
++    expect(queries[0].params.slice(0, 7)).toEqual([
++      '2026-12-17',
++      'paper',
++      'NSE:TCS',
++      'PRE_OPEN',
++      true,
++      1,
++      0.62,
++    ]);
++    expect(queries[1].params).toContain('in ASM/GSM list');
++  });
+ });
+diff --git a/apps/backend/src/logger/domainWriter.ts b/apps/backend/src/logger/domainWriter.ts
+index 8e9ed62..3f65628 100644
+--- a/apps/backend/src/logger/domainWriter.ts
++++ b/apps/backend/src/logger/domainWriter.ts
+@@ -60,6 +60,8 @@ export class DomainWriter {
+         return this.position(envelope.payload);
+       case 'rule.evaluated':
+         return this.ruleEvaluation(envelope.payload);
++      case 'watchlist.selected':
++        return this.watchlist(envelope.payload);
+       default:
+         return;
+     }
+@@ -210,4 +212,49 @@ export class DomainWriter {
+       ],
+     );
+   }
++
++  private async watchlist(
++    e: Extract<AnyEnvelope, { type: 'watchlist.selected' }>['payload'],
++  ): Promise<void> {
++    for (const c of e.candidates) {
++      await this.pool.query(
++        `INSERT INTO watchlist
++           (trade_date, mode, symbol, stage, selected, rank, score, prev_close,
++            rel_volume, avg_range_pct, gap_pct, imbalance, news_score, sector,
++            fundamental_tier, excluded_reason, skipped_reason, decided_at)
++         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
++         ON CONFLICT (trade_date, mode, symbol) DO UPDATE SET
++           stage = EXCLUDED.stage, selected = EXCLUDED.selected,
++           rank = EXCLUDED.rank, score = EXCLUDED.score,
++           prev_close = EXCLUDED.prev_close, rel_volume = EXCLUDED.rel_volume,
++           avg_range_pct = EXCLUDED.avg_range_pct, gap_pct = EXCLUDED.gap_pct,
++           imbalance = EXCLUDED.imbalance, news_score = EXCLUDED.news_score,
++           sector = EXCLUDED.sector,
++           fundamental_tier = EXCLUDED.fundamental_tier,
++           excluded_reason = EXCLUDED.excluded_reason,
++           skipped_reason = EXCLUDED.skipped_reason,
++           decided_at = EXCLUDED.decided_at`,
++        [
++          e.tradeDate,
++          this.mode,
++          c.symbol,
++          e.stage,
++          c.selected,
++          c.rank ?? null,
++          c.score,
++          c.prevClose ?? null,
++          c.relVolume ?? null,
++          c.avgRangePct ?? null,
++          c.gapPct ?? null,
++          c.imbalance ?? null,
++          c.newsScore,
++          c.sector ?? null,
++          c.fundamentalTier,
++          c.excludedReason ?? null,
++          c.skippedReason ?? null,
++          e.decidedAt,
++        ],
++      );
++    }
++  }
+ }
+diff --git a/apps/backend/src/market-data/historyLoader.spec.ts b/apps/backend/src/market-data/historyLoader.spec.ts
+index ed8a0c7..2d5016d 100644
+--- a/apps/backend/src/market-data/historyLoader.spec.ts
++++ b/apps/backend/src/market-data/historyLoader.spec.ts
+@@ -172,6 +172,42 @@ describe('HistoryLoader', () => {
+   );
+ });
+ 
++describe('HistoryLoader.ensureDaily', () => {
++  it('fetches daily history only for symbols not yet up to date', async () => {
++    const source = fakeSource(DAYS);
++    const { loader } = setup(source);
++
++    const first = await loader.ensureDaily(['NSE:A', 'NSE:B'], '2026-12-16');
++    expect(first).toEqual(['NSE:A', 'NSE:B']);
++    expect(source.calls).toEqual([
++      ['NSE:A', 'day'],
++      ['NSE:B', 'day'],
++    ]);
++
++    source.calls.length = 0;
++    const second = await loader.ensureDaily(
++      ['NSE:A', 'NSE:B', 'NSE:C'],
++      '2026-12-16',
++    );
++    expect(second).toEqual(['NSE:A', 'NSE:B', 'NSE:C']);
++    expect(source.calls).toEqual([['NSE:C', 'day']]);
++  });
++
++  it('leaves out a symbol whose history fails and keeps going', async () => {
++    const { loader, logger } = setup(fakeSource(DAYS, { failFor: 'NSE:B' }));
++
++    const ready = await loader.ensureDaily(
++      ['NSE:A', 'NSE:B', 'NSE:C'],
++      '2026-12-16',
++    );
++
++    expect(ready).toEqual(['NSE:A', 'NSE:C']);
++    expect(logger.lines.map((l) => l.message)).toContain(
++      'Universe daily history unavailable',
++    );
++  });
++});
++
+ describe('RateLimiter', () => {
+   it('spaces calls to at most N per second using the clock', async () => {
+     const clock = new SimClock(ist('08:00:00'));
+diff --git a/apps/backend/src/market-data/historyLoader.ts b/apps/backend/src/market-data/historyLoader.ts
+index 5981fd1..e1af927 100644
+--- a/apps/backend/src/market-data/historyLoader.ts
++++ b/apps/backend/src/market-data/historyLoader.ts
+@@ -84,6 +84,45 @@ export class HistoryLoader {
+     return results;
+   }
+ 
++  /**
++   * Makes sure each symbol has daily candles up to `latestTradeDate` (the
++   * previous trading day). Symbols already up to date cost no Kite call, so
++   * after the first day a 100-200 stock universe refreshes quickly.
++   * Returns the symbols whose daily history is usable.
++   */
++  async ensureDaily(
++    symbols: readonly string[],
++    latestTradeDate: string | undefined,
++  ): Promise<string[]> {
++    const today = istDate(this.deps.clock.now());
++    const ready: string[] = [];
++    let fetched = 0;
++    let failed = 0;
++    for (const symbol of symbols) {
++      try {
++        const stored = await this.deps.daily.readDaily(symbol, today, 1);
++        const last = stored[stored.length - 1]?.tradeDate;
++        if (!latestTradeDate || last !== latestTradeDate) {
++          await this.loadDaily(symbol);
++          fetched += 1;
++        }
++        ready.push(symbol);
++      } catch (error) {
++        failed += 1;
++        this.deps.logger.warn('Universe daily history unavailable', {
++          symbol,
++          reason: describeHistoryError(error),
++        });
++      }
++    }
++    this.deps.logger.info('Universe daily history ready', {
++      symbols: symbols.length,
++      fetched,
++      failed,
++    });
++    return ready;
++  }
++
+   private async loadDaily(symbol: string): Promise<void> {
+     const now = this.deps.clock.now();
+     const today = istDate(now);
+diff --git a/apps/backend/src/market-data/instrumentMaster.spec.ts b/apps/backend/src/market-data/instrumentMaster.spec.ts
+index 503fb75..8c9a17f 100644
+--- a/apps/backend/src/market-data/instrumentMaster.spec.ts
++++ b/apps/backend/src/market-data/instrumentMaster.spec.ts
+@@ -71,6 +71,39 @@ describe('InstrumentMaster and InstrumentTickSizes', () => {
+       ).resolves.toEqual([row]);
+       expect(getInstruments).toHaveBeenCalledWith('NSE');
+     });
++
++    it('lists F&O stock underlyings from NFO futures, without index futures', async () => {
++      const auth = new KiteAuthService();
++      const fut = (name: string, segment = 'NFO-FUT', type = 'FUT') => ({
++        exchange: 'NFO',
++        segment,
++        instrument_type: type,
++        name,
++        tradingsymbol: `${name}26DECFUT`,
++      });
++      const getInstruments = jest
++        .fn()
++        .mockResolvedValue([
++          fut('RELIANCE'),
++          fut('RELIANCE'),
++          fut('M&M'),
++          fut('BAJAJ-AUTO'),
++          fut('NIFTY'),
++          fut('BANKNIFTY'),
++          fut('TCS', 'NFO-OPT', 'CE'),
++        ]);
++      jest.spyOn(auth, 'marketDataClient').mockReturnValue({
++        getInstruments,
++        getLTP: jest.fn(),
++        getQuote: jest.fn(),
++        getHistoricalData: jest.fn(),
++      });
++
++      await expect(
++        new KiteInstrumentSource(auth).fnoUnderlyings(),
++      ).resolves.toEqual(['NSE:BAJAJ-AUTO', 'NSE:M&M', 'NSE:RELIANCE']);
++      expect(getInstruments).toHaveBeenCalledWith('NFO');
++    });
+   });
+ 
+   it('warns and uses the previous close when loading fails, then an override if no close', async () => {
+diff --git a/apps/backend/src/market-data/instrumentMaster.ts b/apps/backend/src/market-data/instrumentMaster.ts
+index 691823c..fc3559e 100644
+--- a/apps/backend/src/market-data/instrumentMaster.ts
++++ b/apps/backend/src/market-data/instrumentMaster.ts
+@@ -32,8 +32,34 @@ export class KiteInstrumentSource implements InstrumentSource {
+         lotSize: row.lot_size,
+       }));
+   }
++
++  /** NSE stocks that have futures on NFO (index futures excluded). */
++  async fnoUnderlyings(): Promise<string[]> {
++    const rows = await this.auth.marketDataClient().getInstruments('NFO');
++    if (!Array.isArray(rows)) throw new Error('Invalid NFO instrument master');
++    const names = new Set<string>();
++    for (const row of rows) {
++      if (row.segment !== 'NFO-FUT' || row.instrument_type !== 'FUT') continue;
++      const name = String(row.name ?? '').toUpperCase();
++      if (!name || INDEX_UNDERLYINGS.has(name)) continue;
++      if (!/^[A-Z0-9&._-]+$/.test(name)) continue;
++      names.add(`NSE:${name}`);
++    }
++    return [...names].sort();
++  }
+ }
+ 
++/** Index futures on NFO; these are not stocks. */
++const INDEX_UNDERLYINGS = new Set([
++  'NIFTY',
++  'BANKNIFTY',
++  'FINNIFTY',
++  'MIDCPNIFTY',
++  'NIFTYNXT50',
++  'SENSEX',
++  'BANKEX',
++]);
++
+ export class InstrumentMaster {
+   private day?: string;
+   private loading?: Promise<void>;
+diff --git a/apps/backend/src/market-data/market-data-collector.service.spec.ts b/apps/backend/src/market-data/market-data-collector.service.spec.ts
+index d2920de..ee47528 100644
+--- a/apps/backend/src/market-data/market-data-collector.service.spec.ts
++++ b/apps/backend/src/market-data/market-data-collector.service.spec.ts
+@@ -194,4 +194,33 @@ describe('MarketDataCollector', () => {
+     expect(feed.open).not.toHaveBeenCalled();
+     expect(collector.getStatus().status).toBe('start_failed');
+   });
++
++  it('resubscribes the feed to a new instrument list, and skips an unchanged one', async () => {
++    await collector.start();
++    expect(feed.open).toHaveBeenLastCalledWith(
++      ['NSE:TCS'],
++      expect.any(Function),
++      expect.any(Function),
++    );
++
++    await collector.resubscribe(['NSE:INFY', 'NSE:NIFTY 50']);
++    expect(stop).toHaveBeenCalled();
++    expect(feed.open).toHaveBeenLastCalledWith(
++      ['NSE:INFY', 'NSE:NIFTY 50'],
++      expect.any(Function),
++      expect.any(Function),
++    );
++    expect(collector.getStatus().watchlist).toEqual([
++      'NSE:INFY',
++      'NSE:NIFTY 50',
++    ]);
++
++    const opens = feed.open.mock.calls.length;
++    await collector.resubscribe(['NSE:NIFTY 50', 'NSE:INFY']);
++    expect(feed.open.mock.calls.length).toBe(opens);
++
++    await expect(collector.resubscribe([])).rejects.toThrow(
++      'No instruments to stream',
++    );
++  });
+ });
+diff --git a/apps/backend/src/market-data/market-data-collector.service.ts b/apps/backend/src/market-data/market-data-collector.service.ts
+index f2c7b85..a4b6d75 100644
+--- a/apps/backend/src/market-data/market-data-collector.service.ts
++++ b/apps/backend/src/market-data/market-data-collector.service.ts
+@@ -28,6 +28,8 @@ export class MarketDataCollector implements OnApplicationShutdown {
+   private lastGap: { detectedAt: string; recoveredAt: string | null } | null =
+     null;
+   private instruments: string[] = [];
++  /** Set by the trading day (today's picks); replaces the env watchlist. */
++  private override?: string[];
+   private thresholdMs = 60_000;
+   private startedAt = 0;
+   private readonly lastTicks = new Map<
+@@ -51,9 +53,11 @@ export class MarketDataCollector implements OnApplicationShutdown {
+   private async startCollection(): Promise<void> {
+     await this.stop();
+     this.failed = false;
+-    this.instruments = (process.env.MARKET_DATA_WATCHLIST || 'NSE:TCS')
+-      .split(',')
+-      .map((value) => value.trim());
++    this.instruments =
++      this.override ??
++      (process.env.MARKET_DATA_WATCHLIST || 'NSE:TCS')
++        .split(',')
++        .map((value) => value.trim());
+     const seconds = Number(process.env.MARKET_DATA_STALE_SECONDS || '60');
+     if (!Number.isInteger(seconds) || seconds < 1 || seconds > 86400) {
+       throw new Error('MARKET_DATA_STALE_SECONDS must be between 1 and 86400');
+@@ -95,6 +99,20 @@ export class MarketDataCollector implements OnApplicationShutdown {
+     }
+   }
+ 
++  /**
++   * Streams exactly `instruments` from now on (reconnecting the feed). Used
++   * by the trading day to follow the scanner's picks.
++   */
++  async resubscribe(instruments: readonly string[]): Promise<void> {
++    const next = [...new Set(instruments.map((value) => value.trim()))];
++    if (next.length === 0) throw new Error('No instruments to stream');
++    const current = [...this.instruments].sort().join(',');
++    if (this.stopFeed && current === [...next].sort().join(',')) return;
++    this.override = next;
++    this.logger.log(`Streaming ${next.length} instruments: ${next.join(', ')}`);
++    await this.start();
++  }
++
+   subscribe(listener: (event: CollectorEvent) => void): () => void {
+     this.listeners.add(listener);
+     listener({ type: 'status', status: this.status });
+diff --git a/apps/backend/src/market-data/market-data.service.ts b/apps/backend/src/market-data/market-data.service.ts
+index b13d9e3..70e4e58 100644
+--- a/apps/backend/src/market-data/market-data.service.ts
++++ b/apps/backend/src/market-data/market-data.service.ts
+@@ -135,6 +135,49 @@ export class MarketDataService {
+     return limits;
+   }
+ 
++  /**
++   * Pre-open prices for the scanner from the Kite quote API: after 09:08 the
++   * last price is the pre-open discovered price. Instruments Kite omits, or
++   * with no usable price, are left out.
++   */
++  async preOpenQuotes(instruments: readonly string[]): Promise<
++    Record<
++      string,
++      {
++        lastPrice: number;
++        prevClose?: number;
++        buyQty?: number;
++        sellQty?: number;
++      }
++    >
++  > {
++    const client = this.auth.marketDataClient();
++    const quotes = await client.getQuote([...instruments]);
++    const result: Record<
++      string,
++      {
++        lastPrice: number;
++        prevClose?: number;
++        buyQty?: number;
++        sellQty?: number;
++      }
++    > = {};
++    for (const instrument of instruments) {
++      const quote = quotes?.[instrument];
++      if (!quote || !(Number(quote.last_price) > 0)) continue;
++      const prevClose = Number(quote.ohlc?.close);
++      const buyQty = Number(quote.buy_quantity);
++      const sellQty = Number(quote.sell_quantity);
++      result[instrument] = {
++        lastPrice: Number(quote.last_price),
++        ...(prevClose > 0 ? { prevClose } : {}),
++        ...(Number.isFinite(buyQty) && buyQty >= 0 ? { buyQty } : {}),
++        ...(Number.isFinite(sellQty) && sellQty >= 0 ? { sellQty } : {}),
++      };
++    }
++    return result;
++  }
++
+   // Fetched server-side so the Kite access token never leaves the backend.
+   async referenceCandles(
+     instrument: unknown,
+diff --git a/apps/backend/src/orchestrator/trading.runtime.ts b/apps/backend/src/orchestrator/trading.runtime.ts
+index 761df96..d24a6dc 100644
+--- a/apps/backend/src/orchestrator/trading.runtime.ts
++++ b/apps/backend/src/orchestrator/trading.runtime.ts
+@@ -35,6 +35,14 @@ import { istDate } from '../clock/ist';
+ import { PgDailyStateStore } from '../risk-manager/dailyStateStore';
+ import { createTradingSystem, type TradingSystem } from './tradingSystem';
+ import { DayRoller } from './dayRoller';
++import { scannerConfig } from '../config/scanner';
++import { REFERENCE_DATA_DIR } from '../config/referenceData';
++import {
++  FnoUniverse,
++  Nifty100CsvUniverse,
++  type UniverseProvider,
++} from '../scanner/universe';
++import { PgSelectionStore } from '../scanner/selectionStore';
+ 
+ export interface TradingHealth {
+   enabled: boolean;
+@@ -123,6 +131,12 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
+       dailyStateStore: new PgDailyStateStore(pool, env.mode),
+       tagStore: executionStore,
+       circuits: this.marketData,
++      preOpen: this.marketData,
++      universe: this.universe(clock),
++      selections: new PgSelectionStore(pool, env.mode),
++      feed: {
++        subscribe: (instruments) => this.collector.resubscribe(instruments),
++      },
+       newId: uuidv7,
+       news: env.anthropicApiKey
+         ? {
+@@ -170,6 +184,23 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
+     });
+   }
+ 
++  /** The configured stock universe for the scanner (config/scanner.ts). */
++  private universe(clock: { now(): Date }): UniverseProvider {
++    const nifty100 = Nifty100CsvUniverse.inDirectory(
++      REFERENCE_DATA_DIR,
++      scannerConfig.nifty100File,
++      () => clock.now(),
++      scannerConfig.universeFileMaxAgeDays,
++    );
++    if (scannerConfig.universe === 'FNO') {
++      // Industries from the Nifty 100 file (when present) cap sectors for F&O too.
++      return new FnoUniverse(this.instruments, async () => {
++        return (await nifty100.load()).sectors;
++      });
++    }
++    return nifty100;
++  }
++
+   health(): TradingHealth {
+     return {
+       enabled: this.env?.tradingEnabled ?? false,
+diff --git a/apps/backend/src/orchestrator/tradingSystem.spec.ts b/apps/backend/src/orchestrator/tradingSystem.spec.ts
+index 73c1417..2f1b9e2 100644
+--- a/apps/backend/src/orchestrator/tradingSystem.spec.ts
++++ b/apps/backend/src/orchestrator/tradingSystem.spec.ts
+@@ -10,6 +10,8 @@ import { MemoryCandleRepository } from '../market-data/candleRepository';
+ import { loadCircuits, type CircuitSource } from './circuits';
+ import { scheduleDay } from './daySchedule';
+ import { createTradingSystem } from './tradingSystem';
++import { MemorySelectionStore } from '../scanner/selectionStore';
++import { scannerConfig } from '../config/scanner';
+ import type { ReferenceData } from '../config/referenceData';
+ 
+ const circuits: CircuitSource = {
+@@ -277,78 +279,107 @@ describe('scheduleDay', () => {
+   });
+ });
+ 
+-describe('startDay wiring (regression: stocks stuck DISABLED)', () => {
+-  it('enables a stock whose levels were computed during startDay', async () => {
+-    const clock = new SimClock(istTime('08:50:00'));
+-    const day = 24 * 60 * 60_000;
+-    const bars = async (
+-      _symbol: string,
+-      interval: string,
+-      from: Date,
+-      to: Date,
+-    ) => {
+-      const out: MinuteBar[] = [];
+-      if (interval !== 'day') {
+-        const step =
+-          (interval === '15minute' ? 15 : interval === '5minute' ? 5 : 1) *
+-          60_000;
+-        const firstDay = Math.floor(from.getTime() / day) * day;
+-        for (let d = firstDay; d < to.getTime(); d += day) {
+-          const open = d + (3 * 60 + 45) * 60_000; // 09:15 IST
+-          const close = d + 10 * 60 * 60_000; // 15:30 IST
+-          for (let t = open; t < close; t += step) {
+-            if (t < from.getTime() || t >= to.getTime()) continue;
+-            const i = out.length;
+-            out.push({
+-              start: new Date(t),
+-              open: 100 + (i % 7) * 0.1,
+-              high: 101 + (i % 7) * 0.1,
+-              low: 99 + (i % 7) * 0.1,
+-              close: 100.5 + (i % 7) * 0.1,
+-              volume: 10_000,
+-            });
+-          }
++const DAY = 24 * 60 * 60_000;
++
++/** Synthetic Kite history; `lastDayVolume` sets each stock's previous-day volume. */
++function syntheticHistory(lastDayVolume: Record<string, number> = {}) {
++  return async (
++    symbol: string,
++    interval: string,
++    from: Date,
++    to: Date,
++  ): Promise<MinuteBar[]> => {
++    const out: MinuteBar[] = [];
++    if (interval !== 'day') {
++      const step =
++        (interval === '15minute' ? 15 : interval === '5minute' ? 5 : 1) *
++        60_000;
++      const firstDay = Math.floor(from.getTime() / DAY) * DAY;
++      for (let d = firstDay; d < to.getTime(); d += DAY) {
++        const open = d + (3 * 60 + 45) * 60_000; // 09:15 IST
++        const close = d + 10 * 60 * 60_000; // 15:30 IST
++        for (let t = open; t < close; t += step) {
++          if (t < from.getTime() || t >= to.getTime()) continue;
++          const i = out.length;
++          out.push({
++            start: new Date(t),
++            open: 100 + (i % 7) * 0.1,
++            high: 101 + (i % 7) * 0.1,
++            low: 99 + (i % 7) * 0.1,
++            close: 100.5 + (i % 7) * 0.1,
++            volume: 10_000,
++          });
+         }
+-        return out;
+-      }
+-      for (let t = from.getTime(); t < to.getTime(); t += day) {
+-        const i = out.length;
+-        out.push({
+-          start: new Date(t),
+-          open: 100 + i * 0.1,
+-          high: 102 + i * 0.1,
+-          low: 98 + i * 0.1,
+-          close: 101 + i * 0.1,
+-          volume: 1_000_000,
+-        });
+       }
+       return out;
+-    };
+-    const system = createTradingSystem({
+-      clock,
+-      logger: new RecordingLogger(),
+-      mode: 'paper',
+-      watchlist: ['NSE:TCS'],
+-      candles: new MemoryCandleRepository(),
+-      history: { bars, minuteBars: async () => [] },
+-      instruments: {
+-        listInstruments: async () => [
+-          { symbol: 'NSE:TCS', instrumentToken: 1, tickSize: 0.1, lotSize: 1 },
+-          {
+-            symbol: 'NSE:NIFTY 50',
+-            instrumentToken: 2,
+-            tickSize: 0.05,
+-            lotSize: 1,
+-          },
+-        ],
++    }
++    for (let t = from.getTime(); t < to.getTime(); t += DAY) {
++      const i = out.length;
++      const last = t + DAY >= to.getTime();
++      out.push({
++        start: new Date(t),
++        open: 100 + i * 0.1,
++        high: 102 + i * 0.1,
++        low: 98 + i * 0.1,
++        close: 101 + i * 0.1,
++        volume: last ? lastDayVolume[symbol] ?? 1_000_000 : 1_000_000,
++      });
++    }
++    return out;
++  };
++}
++
++const UNIVERSE = ['NSE:TCS', 'NSE:INFY', 'NSE:SBIN', 'NSE:LT'];
++
++function dayHarness(
++  at: string,
++  extra: Partial<Parameters<typeof createTradingSystem>[0]> = {},
++  lastDayVolume: Record<string, number> = {},
++) {
++  const clock = new SimClock(istTime(at));
++  const logger = new RecordingLogger();
++  const subscriptions: string[][] = [];
++  const candles = new MemoryCandleRepository();
++  const system = createTradingSystem({
++    clock,
++    logger,
++    mode: 'paper',
++    watchlist: ['NSE:TCS'],
++    candles,
++    history: {
++      bars: syntheticHistory(lastDayVolume),
++      minuteBars: async () => [],
++    },
++    instruments: {
++      listInstruments: async () =>
++        [...UNIVERSE, 'NSE:NIFTY 50'].map((symbol, i) => ({
++          symbol,
++          instrumentToken: i + 1,
++          tickSize: 0.05,
++          lotSize: 1,
++        })),
++    },
++    snapshotStore: new MemorySnapshotStore(),
++    levelsStore: new MemoryLevelsStore(),
++    dailyStateStore: new MemoryDailyStateStore(),
++    circuits,
++    sleep: async () => undefined,
++    newId: () => 'id',
++    feed: {
++      subscribe: async (symbols) => {
++        subscriptions.push([...symbols]);
+       },
+-      snapshotStore: new MemorySnapshotStore(),
+-      levelsStore: new MemoryLevelsStore(),
+-      dailyStateStore: new MemoryDailyStateStore(),
+-      circuits,
+-      sleep: async () => undefined,
+-      newId: () => 'id',
+-    });
++    },
++    ...extra,
++  });
++  return { clock, logger, system, subscriptions, candles };
++}
++
++const flush = () => new Promise((resolve) => setImmediate(resolve));
++
++describe('startDay wiring (regression: stocks stuck DISABLED)', () => {
++  it('enables a stock whose levels were computed during startDay', async () => {
++    const { system } = dayHarness('08:50:00');
+     const levelsReady: string[][] = [];
+     system.hub.forModule('orchestrator').on('levels.ready', (e) => {
+       levelsReady.push(e.payload.map((l) => l.symbol));
+@@ -358,5 +389,145 @@ describe('startDay wiring (regression: stocks stuck DISABLED)', () => {
+ 
+     expect(levelsReady.at(-1)).toContain('NSE:TCS');
+     expect(system.signals.stateOf('NSE:TCS')?.state).toBe('IDLE');
++    // The executor also needs the levels (stall-at-level exit, M9).
++    expect(system.executor.hasLevels('NSE:TCS')).toBe(true);
++  });
++});
++
++describe('startDay stock selection', () => {
++  const universe = (symbols = UNIVERSE) => ({
++    load: async () => ({
++      source: 'NIFTY100' as const,
++      symbols,
++      sectors: {
++        'NSE:TCS': 'IT',
++        'NSE:INFY': 'IT',
++        'NSE:SBIN': 'BANK',
++        'NSE:LT': 'CONSTRUCTION',
++      },
++    }),
++  });
++
++  it('scans the universe, trades the picks and streams only them plus the index', async () => {
++    const { system, subscriptions } = dayHarness(
++      '08:50:00',
++      { universe: universe() },
++      { 'NSE:SBIN': 3_000_000, 'NSE:LT': 2_000_000 },
++    );
++
++    await system.startDay();
++
++    expect(system.scanner.selection?.stage).toBe('PRE_MARKET');
++    expect(system.picks.slice(0, 2)).toEqual(['NSE:SBIN', 'NSE:LT']);
++    expect(subscriptions.at(-1)).toEqual([...system.picks, 'NSE:NIFTY 50']);
++    expect(system.symbols).toEqual([...system.picks, 'NSE:NIFTY 50']);
++    for (const symbol of system.picks) {
++      expect(system.signals.stateOf(symbol)?.state).toBe('IDLE');
++    }
++  });
++
++  it('re-picks at 09:12 with the pre-open gap and switches the feed', async () => {
++    const held: { candles?: MemoryCandleRepository } = {};
++    const { clock, system, subscriptions, candles } = dayHarness(
++      '08:50:00',
++      {
++        universe: universe(),
++        scannerConfig: { ...scannerConfig, topN: 2 },
++        preOpen: {
++          // INFY gaps up 4% at the pre-open; the others open flat.
++          preOpenQuotes: async (symbols) => {
++            const out: Record<string, { lastPrice: number }> = {};
++            for (const symbol of symbols) {
++              const [prev] = await (
++                held.candles as MemoryCandleRepository
++              ).readDaily(symbol, '2026-12-17', 1);
++              out[symbol] = {
++                lastPrice: prev.close * (symbol === 'NSE:INFY' ? 1.04 : 1),
++              };
++            }
++            return out;
++          },
++        },
++      },
++      { 'NSE:SBIN': 3_000_000, 'NSE:LT': 2_000_000 },
++    );
++    held.candles = candles;
++
++    await system.startDay();
++    expect(system.picks).toEqual(['NSE:SBIN', 'NSE:LT']);
++    expect(subscriptions.at(-1)).toEqual([
++      'NSE:SBIN',
++      'NSE:LT',
++      'NSE:NIFTY 50',
++    ]);
++
++    clock.advanceTo(istTime('09:12:00'));
++    for (let i = 0; i < 50 && system.picks.includes('NSE:LT'); i += 1) {
++      await flush();
++    }
++
++    expect(system.scanner.selection?.stage).toBe('PRE_OPEN');
++    expect(system.picks).toEqual(['NSE:SBIN', 'NSE:INFY']);
++    expect(subscriptions.at(-1)).toEqual([
++      'NSE:SBIN',
++      'NSE:INFY',
++      'NSE:NIFTY 50',
++    ]);
++    expect(system.signals.stateOf('NSE:INFY')?.state).toBe('IDLE');
++  });
++
++  it('resumes saved picks after a restart instead of scanning again', async () => {
++    const load = jest.fn(universe().load);
++    const selections = new MemorySelectionStore();
++    selections.saved.set('2026-12-17', {
++      stage: 'PRE_OPEN',
++      selected: ['NSE:INFY'],
++    });
++    const { system, subscriptions } = dayHarness('11:00:00', {
++      universe: { load },
++      selections,
++    });
++
++    await system.startDay();
++
++    expect(load).not.toHaveBeenCalled();
++    expect(system.picks).toEqual(['NSE:INFY']);
++    expect(subscriptions.at(-1)).toEqual(['NSE:INFY', 'NSE:NIFTY 50']);
++  });
++
++  it('falls back to the watchlist when the universe cannot be loaded', async () => {
++    const { system, logger } = dayHarness('08:50:00', {
++      universe: {
++        load: async () => {
++          throw new Error('ind_nifty100list.csv: no such file');
++        },
++      },
++    });
++
++    await system.startDay();
++
++    expect(system.picks).toEqual(['NSE:TCS']);
++    expect(
++      logger.lines.some(
++        (l) =>
++          l.level === 'warn' &&
++          l.message.startsWith(
++            'Trading the MARKET_DATA_WATCHLIST stocks today',
++          ),
++      ),
++    ).toBe(true);
++  });
++
++  it('keeps streaming a stock with an open position even when it is not picked', async () => {
++    const { system, subscriptions } = dayHarness('08:50:00', {
++      universe: universe(['NSE:INFY', 'NSE:SBIN', 'NSE:LT']),
++    });
++    jest.spyOn(system.executor, 'openSymbols').mockReturnValue(['NSE:TCS']);
++
++    await system.startDay();
++
++    expect(system.picks).not.toContain('NSE:TCS');
++    expect(subscriptions.at(-1)).toContain('NSE:TCS');
++    expect(system.symbols).toContain('NSE:TCS');
+   });
+ });
+diff --git a/apps/backend/src/orchestrator/tradingSystem.ts b/apps/backend/src/orchestrator/tradingSystem.ts
+index df4e263..13ab9be 100644
+--- a/apps/backend/src/orchestrator/tradingSystem.ts
++++ b/apps/backend/src/orchestrator/tradingSystem.ts
+@@ -60,6 +60,11 @@ import { SymbolMapper } from '../news/symbolMapper';
+ import { loadCircuits, type CircuitSource } from './circuits';
+ import { scheduleDay } from './daySchedule';
+ import { checkReferenceData } from './referenceDataChecks';
++import { Scanner } from '../scanner/scanner';
++import type { ScannerConfig } from '../config/scanner';
++import type { FeedControl, PreOpenSource } from '../scanner/ports';
++import type { UniverseProvider } from '../scanner/universe';
++import type { SelectionStore } from '../scanner/selectionStore';
+ 
+ /** Everything the trading system needs from the outside world. */
+ export interface TradingSystemDeps {
+@@ -77,6 +82,16 @@ export interface TradingSystemDeps {
+   levelsStore: LevelsStore;
+   dailyStateStore: DailyStateStore;
+   circuits: CircuitSource;
++  /** Pre-open prices for the scanner (Kite quotes); without it the scanner ranks without gaps. */
++  preOpen?: PreOpenSource;
++  /** Stocks the scanner searches each morning; without it the watchlist is traded. */
++  universe?: UniverseProvider;
++  /** Today's saved picks, so a restart resumes the same stocks. */
++  selections?: SelectionStore;
++  /** Points the live feed at today's instruments; without it the feed is left as is. */
++  feed?: FeedControl;
++  /** Overrides config/scanner.ts (tests, replays). */
++  scannerConfig?: ScannerConfig;
+   newId: () => string;
+   /** Omit for the PaperBroker; a live broker is only accepted when mode is live. */
+   broker?: Broker;
+@@ -107,9 +122,18 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+     throw new Error('Live mode requires durable execution recovery and tags.');
+   }
+   const referenceData = deps.referenceData ?? getReferenceData();
+-  const symbols = [
+-    ...new Set([...deps.watchlist, instrumentConfig.indexSymbol]),
++  const indexSymbol = instrumentConfig.indexSymbol;
++  const withIndex = (stocks: readonly string[]) => [
++    ...new Set([...stocks, indexSymbol]),
+   ];
++  /** Instruments streamed and processed today: picks, held stocks, the index. */
++  let symbols = withIndex(deps.watchlist);
++  /** Stocks that may open new trades today. */
++  let picks: string[] = [];
++  /** The universe the scanner ranked today (re-ranked at 09:12). */
++  let dayUniverse:
++    | { symbols: string[]; sectors: Record<string, string> }
++    | undefined;
+   const hub = new InProcessBus(clock, mode, logger);
+   const master = new InstrumentMaster(clock, deps.instruments, logger);
+   const tickSizes = new InstrumentTickSizes(
+@@ -225,18 +249,183 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+     tagStore: deps.tagStore,
+   });
+ 
++  const scanner = new Scanner({
++    clock,
++    bus: hub.forModule('scanner'),
++    daily: deps.candles,
++    news: deps.news ? newsBook : new NeutralNews(),
++    sectors: referenceData.sectors,
++    restricted: referenceData.asmGsm.symbols,
++    ...(deps.preOpen ? { preOpen: deps.preOpen } : {}),
++    logger,
++    alert: (level, message) => alert.emit('system.alert', { level, message }),
++    ...(deps.scannerConfig ? { config: deps.scannerConfig } : {}),
++  });
++
+   let cancelSchedule: (() => void) | undefined;
+   let running = false;
+   /** When the current trading day was started; its session is swept at the end. */
+   let dayStartedAt: Date | undefined;
+ 
++  const fallback = (reason: string): string[] => {
++    const message = `Trading the MARKET_DATA_WATCHLIST stocks today: ${reason}`;
++    logger.warn(message);
++    alert.emit('system.alert', { level: 'warn', message });
++    dayUniverse = undefined;
++    return [...deps.watchlist];
++  };
++
++  /** Today's picks: saved ones after a restart, else a fresh scan, else the watchlist. */
++  const choosePicks = async (
++    previousTradingDay: string | undefined,
++  ): Promise<string[]> => {
++    if (!scanner.enabled) return fallback('scanner disabled');
++    if (!deps.universe) return fallback('no stock universe configured');
++    const today = istDate(clock.now());
++    try {
++      const saved = await deps.selections?.load(today);
++      if (saved && (saved.stage === 'PRE_OPEN' || !scanner.isBeforePreOpen())) {
++        logger.info("Resuming today's saved picks", {
++          stage: saved.stage,
++          picks: saved.selected,
++        });
++        return saved.selected;
++      }
++    } catch (error) {
++      logger.warn('Saved picks unavailable; scanning again', {
++        reason: error instanceof Error ? error.message : String(error),
++      });
++    }
++    let universe;
++    try {
++      universe = await deps.universe.load();
++    } catch (error) {
++      return fallback(
++        `universe unavailable (${
++          error instanceof Error ? error.message : String(error)
++        })`,
++      );
++    }
++    if (universe.warning) {
++      logger.warn(universe.warning);
++      alert.emit('system.alert', { level: 'warn', message: universe.warning });
++    }
++    const known = universe.symbols.filter(
++      (symbol) => master.tickSize(symbol) !== undefined,
++    );
++    // Without an instrument master (e.g. it failed to load) keep everything.
++    const listed = known.length > 0 ? known : universe.symbols;
++    const ready = await loader.ensureDaily(listed, previousTradingDay);
++    dayUniverse = { symbols: ready, sectors: { ...universe.sectors } };
++    const stage = scanner.isBeforePreOpen() ? 'PRE_MARKET' : 'PRE_OPEN';
++    const selection = await scanner.run(stage, dayUniverse);
++    if (!selection) return fallback('scan failed');
++    return selection.selected;
++  };
++
++  /** Loads, subscribes and starts processing for `stocks` (today's picks). */
++  const activate = async (stocks: readonly string[]): Promise<void> => {
++    const held = executor.openSymbols();
++    symbols = withIndex([...stocks, ...held]);
++    const historyResults = await loader.ensure(symbols);
++    const failed = historyResults.filter((r) => !r.ok);
++    if (failed.length > 0) {
++      logger.warn('Trading without history for some symbols', {
++        symbols: failed.map((r) => r.symbol),
++      });
++    }
++    const closes = new Map<string, number>();
++    for (const symbol of stocks) {
++      if (master.tickSize(symbol) !== undefined) continue;
++      try {
++        const daily = await deps.candles.readDaily(
++          symbol,
++          istDate(clock.now()),
++          1,
++        );
++        const previous = daily[daily.length - 1];
++        if (previous) closes.set(symbol, previous.close);
++      } catch (error) {
++        logger.warn('Previous close unavailable for tick size', {
++          symbol,
++          reason: error instanceof Error ? error.message : String(error),
++        });
++      }
++    }
++    tickSizes.setPreviousCloses(closes);
++    const eligible = stocks.filter((symbol) => {
++      try {
++        tickSizes.tickSize(symbol);
++        return true;
++      } catch (error) {
++        const reason = error instanceof Error ? error.message : String(error);
++        logger.error('Symbol excluded: tick size unavailable', {
++          symbol,
++          reason,
++        });
++        alert.emit('system.alert', {
++          level: 'error',
++          message: `Tick size unavailable for ${symbol}; excluded today`,
++        });
++        return false;
++      }
++    });
++    picks = eligible;
++    // The engine must subscribe before levels.run emits `levels.ready`
++    // (the bus does not replay events); risk and the executor already are.
++    signals.start(eligible, indexSymbol);
++    await levels.run(symbols);
++    await indicators.start(symbols);
++    await loadCircuits(deps.circuits, quotes, [...stocks, ...held], logger);
++    if (deps.feed) {
++      try {
++        await deps.feed.subscribe(symbols);
++      } catch (error) {
++        const reason = error instanceof Error ? error.message : String(error);
++        logger.error("Could not point the feed at today's stocks", {
++          reason,
++        });
++        alert.emit('system.alert', {
++          level: 'critical',
++          message: `Market feed not subscribed to today's stocks: ${reason}`,
++        });
++      }
++    }
++    pipeline.start(symbols);
++    logger.info('Trading today', { picks: eligible, held, symbols });
++  };
++
++  /** 09:12: re-rank with the pre-open gap; switch stocks if the picks changed. */
++  const repick = async (): Promise<void> => {
++    if (!running || !dayUniverse) return;
++    const selection = await scanner.run('PRE_OPEN', dayUniverse);
++    if (!selection || !running) return;
++    const next = selection.selected;
++    const same =
++      next.length === picks.length && next.every((s) => picks.includes(s));
++    if (same) return;
++    if (clock.now().getTime() >= sessionFor(clock.now()).open.getTime()) {
++      logger.warn(
++        'Pre-open picks arrived after the open; keeping earlier picks',
++      );
++      return;
++    }
++    await activate(next);
++  };
++
+   return {
+     hub,
+-    symbols,
++    get symbols(): readonly string[] {
++      return symbols;
++    },
++    get picks(): readonly string[] {
++      return picks;
++    },
+     quotes,
+     executor,
+     risk,
+     signals,
++    scanner,
+     pipeline,
+     get running(): boolean {
+       return running;
+@@ -247,26 +436,28 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+       if (running) pipeline.handleEvent(input);
+     },
+ 
+-    /** Pre-market preparation, then live processing for the rest of the day. */
++    /**
++     * Start of day: recover state, find today's stocks (scanner), load and
++     * stream them, then process live. If the day starts before 09:12 the
++     * picks are re-ranked at 09:12 with the pre-open gap.
++     */
+     async startDay(): Promise<void> {
+       if (running) return;
++      scanner.reset();
+       await master.load();
+-      const historyResults = await loader.ensure(symbols);
+-      const failed = historyResults.filter((r) => !r.ok);
+-      if (failed.length > 0) {
+-        logger.warn('Trading without history for some symbols', {
+-          symbols: failed.map((r) => r.symbol),
+-        });
+-      }
++      // Everything that must hear `levels.ready`, and the executor's recovered
++      // positions (their stocks stay streamed), come first.
++      await risk.start();
++      await executor.recover();
++      executor.start();
++
++      // The index's history gives the previous trading day.
++      const indexReady = (await loader.ensure([indexSymbol]))[0]?.ok ?? false;
+       let previousTradingDay: string | undefined;
+-      if (
+-        historyResults.some(
+-          (r) => r.symbol === instrumentConfig.indexSymbol && r.ok,
+-        )
+-      ) {
++      if (indexReady) {
+         try {
+           const daily = await deps.candles.readDaily(
+-            instrumentConfig.indexSymbol,
++            indexSymbol,
+             istDate(clock.now()),
+             1,
+           );
+@@ -285,54 +476,8 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+         alert,
+         previousTradingDay,
+       );
+-      const closes = new Map<string, number>();
+-      for (const symbol of deps.watchlist) {
+-        if (master.tickSize(symbol) !== undefined) continue;
+-        try {
+-          const daily = await deps.candles.readDaily(
+-            symbol,
+-            istDate(clock.now()),
+-            1,
+-          );
+-          const previous = daily[daily.length - 1];
+-          if (previous) closes.set(symbol, previous.close);
+-        } catch (error) {
+-          logger.warn('Previous close unavailable for tick size', {
+-            symbol,
+-            reason: error instanceof Error ? error.message : String(error),
+-          });
+-        }
+-      }
+-      tickSizes.setPreviousCloses(closes);
+-      const eligible = deps.watchlist.filter((symbol) => {
+-        try {
+-          tickSizes.tickSize(symbol);
+-          return true;
+-        } catch (error) {
+-          const reason = error instanceof Error ? error.message : String(error);
+-          logger.error('Symbol excluded: tick size unavailable', {
+-            symbol,
+-            reason,
+-          });
+-          alert.emit('system.alert', {
+-            level: 'error',
+-            message: `Tick size unavailable for ${symbol}; excluded today`,
+-          });
+-          return false;
+-        }
+-      });
+-      // The engine must subscribe before levels.run emits `levels.ready`:
+-      // the bus does not replay events, and a stock only leaves DISABLED
+-      // when it sees its levels. Starting it afterwards left every stock
+-      // DISABLED for the whole day.
+-      signals.start(eligible, instrumentConfig.indexSymbol);
+-      await levels.run(symbols);
+-      await indicators.start(symbols);
+-      await risk.start();
+-      await executor.recover();
+-      executor.start();
+-      await loadCircuits(deps.circuits, quotes, deps.watchlist, logger);
+-      pipeline.start(symbols);
++
++      await activate(await choosePicks(previousTradingDay));
+       await news?.start();
+       cancelSchedule = scheduleDay(
+         clock,
+@@ -344,12 +489,16 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+       );
+       running = true;
+       dayStartedAt = clock.now();
++      if (dayUniverse && scanner.isBeforePreOpen()) {
++        scanner.schedulePreOpen(() => void repick());
++      }
+     },
+ 
+     /** Stops every module after the session; also used on shutdown. */
+     async endDay(): Promise<void> {
+       cancelSchedule?.();
+       running = false;
++      scanner.stop();
+       news?.stop();
+       signals.stop();
+       risk.stop();
+diff --git a/apps/backend/src/scanner/ports.ts b/apps/backend/src/scanner/ports.ts
+new file mode 100644
+index 0000000..95e3783
+--- /dev/null
++++ b/apps/backend/src/scanner/ports.ts
+@@ -0,0 +1,31 @@
++import type { FundamentalTier } from '../types/scanner';
++
++export interface PreOpenQuote {
++  /** Pre-open discovered price (after 09:08) or the live price later. */
++  lastPrice: number;
++  /** Previous session's close, as reported by the exchange. */
++  prevClose?: number;
++  buyQty?: number;
++  sellQty?: number;
++}
++
++/** Pre-open prices (the Kite quote API in production). */
++export interface PreOpenSource {
++  preOpenQuotes(
++    symbols: readonly string[],
++  ): Promise<Record<string, PreOpenQuote>>;
++}
++
++/** Fundamentals tier per stock; not wired yet, so stocks are UNSCORED. */
++export interface FundamentalGate {
++  tierFor(symbol: string): Promise<FundamentalTier>;
++}
++
++export interface NewsScores {
++  effectiveScore(symbol: string, at: Date): number;
++}
++
++/** Subscribes the live market-data feed to exactly these instruments. */
++export interface FeedControl {
++  subscribe(symbols: readonly string[]): Promise<void>;
++}
+diff --git a/apps/backend/src/scanner/rank.spec.ts b/apps/backend/src/scanner/rank.spec.ts
+new file mode 100644
+index 0000000..9bc40e5
+--- /dev/null
++++ b/apps/backend/src/scanner/rank.spec.ts
+@@ -0,0 +1,174 @@
++import { scannerConfig } from '../config/scanner';
++import type { DailyCandle } from '../types/candle';
++import type { ScanCandidate } from '../types/scanner';
++import { buildCandidate, selectWatchlist, type CandidateInput } from './rank';
++
++/** `days` daily candles ending yesterday; the last one has `lastVolume`. */
++function daily(
++  symbol: string,
++  options: {
++    close?: number;
++    rangePct?: number;
++    volume?: number;
++    lastVolume?: number;
++    days?: number;
++  } = {},
++): DailyCandle[] {
++  const { close = 1000, rangePct = 2, volume = 1_000_000, days = 20 } = options;
++  const lastVolume = options.lastVolume ?? volume;
++  return Array.from({ length: days }, (_, i) => ({
++    symbol,
++    tradeDate: `2026-11-${String(i + 1).padStart(2, '0')}`,
++    open: close,
++    high: close * (1 + rangePct / 200),
++    low: close * (1 - rangePct / 200),
++    close,
++    volume: i === days - 1 ? lastVolume : volume,
++  }));
++}
++
++function input(
++  symbol: string,
++  overrides: Partial<CandidateInput> = {},
++): CandidateInput {
++  return {
++    symbol,
++    daily: daily(symbol),
++    newsScore: 0,
++    restricted: false,
++    fundamentalTier: 'UNSCORED',
++    ...overrides,
++  };
++}
++
++describe('buildCandidate', () => {
++  it('measures relative volume, average range, gap and imbalance', () => {
++    const c = buildCandidate(
++      input('NSE:TCS', {
++        daily: daily('NSE:TCS', { volume: 1_000_000, lastVolume: 2_900_000 }),
++        preOpen: { lastPrice: 1010, buyQty: 300, sellQty: 100 },
++      }),
++    );
++    // avg of 19 x 1.0M and 1 x 2.9M = 1.095M; 2.9 / 1.095
++    expect(c.relVolume).toBeCloseTo(2.648, 3);
++    expect(c.avgRangePct).toBeCloseTo(2, 6);
++    expect(c.gapPct).toBeCloseTo(1, 6);
++    expect(c.imbalance).toBeCloseTo(0.5, 6);
++    expect(c.excludedReason).toBeUndefined();
++  });
++
++  it.each([
++    [
++      'too little history',
++      { daily: daily('X', { days: 5 }) },
++      'only 5 daily candles',
++    ],
++    ['ASM/GSM', { restricted: true }, 'in ASM/GSM list'],
++    [
++      'fundamentals',
++      { fundamentalTier: 'EXCLUDE' as const },
++      'fundamentals EXCLUDE',
++    ],
++    ['penny stock', { daily: daily('X', { close: 50 }) }, 'price below 100'],
++    [
++      'quiet stock',
++      { daily: daily('X', { rangePct: 0.6 }) },
++      'average range 0.60% below 1%',
++    ],
++    ['event gap', { preOpen: { lastPrice: 1070 } }, 'gap 7.00% beyond 5%'],
++  ])('excludes a stock for %s', (_name, overrides, reason) => {
++    expect(buildCandidate(input('X', overrides)).excludedReason).toBe(reason);
++  });
++
++  it('keeps a stock with no pre-open quote (gap unknown)', () => {
++    const c = buildCandidate(input('X'));
++    expect(c.gapPct).toBeUndefined();
++    expect(c.excludedReason).toBeUndefined();
++  });
++});
++
++describe('selectWatchlist', () => {
++  const candidate = (
++    symbol: string,
++    fields: Partial<ScanCandidate>,
++  ): ScanCandidate => ({
++    symbol,
++    newsScore: 0,
++    fundamentalTier: 'UNSCORED',
++    score: 0,
++    selected: false,
++    relVolume: 1,
++    avgRangePct: 2,
++    ...fields,
++  });
++
++  it('ranks by the weighted score and selects the top N', () => {
++    const config = { ...scannerConfig, topN: 2 };
++    const { selected, candidates } = selectWatchlist(
++      [
++        candidate('NSE:A', { relVolume: 3, gapPct: 2, avgRangePct: 3 }),
++        candidate('NSE:B', { relVolume: 1, gapPct: 0, avgRangePct: 1.5 }),
++        candidate('NSE:C', { relVolume: 2, gapPct: -1, avgRangePct: 2 }),
++      ],
++      config,
++    );
++    expect(selected).toEqual(['NSE:A', 'NSE:C']);
++    expect(candidates.find((c) => c.symbol === 'NSE:B')).toMatchObject({
++      rank: 3,
++      selected: false,
++      skippedReason: 'outside top 2',
++    });
++    // A is best on every measure: all three scaled to 1, no news.
++    expect(candidates[0].score).toBeCloseTo(0.8, 6);
++  });
++
++  it('caps selections per sector and fills with the next best', () => {
++    const config = { ...scannerConfig, topN: 3, maxPerSector: 2 };
++    const { selected, candidates } = selectWatchlist(
++      [
++        candidate('NSE:HDFCBANK', { sector: 'BANK', relVolume: 3 }),
++        candidate('NSE:ICICIBANK', { sector: 'BANK', relVolume: 2.9 }),
++        candidate('NSE:SBIN', { sector: 'BANK', relVolume: 2.8 }),
++        candidate('NSE:TCS', { sector: 'IT', relVolume: 1 }),
++      ],
++      config,
++    );
++    expect(selected).toEqual(['NSE:HDFCBANK', 'NSE:ICICIBANK', 'NSE:TCS']);
++    expect(candidates.find((c) => c.symbol === 'NSE:SBIN')?.skippedReason).toBe(
++      'sector BANK already has 2',
++    );
++  });
++
++  it('adds news strength and discounts CAUTION fundamentals', () => {
++    const { candidates } = selectWatchlist([
++      candidate('NSE:A', { newsScore: -0.8 }),
++      candidate('NSE:B', { newsScore: 0, fundamentalTier: 'CAUTION' }),
++    ]);
++    const a = candidates.find((c) => c.symbol === 'NSE:A');
++    const b = candidates.find((c) => c.symbol === 'NSE:B');
++    // Equal measures scale to 0.5: 0.35*0.5 + 0.2*0.5 = 0.275; gap unknown = 0.
++    expect(a?.score).toBeCloseTo(0.275 + 0.2 * 0.8, 6);
++    expect(b?.score).toBeCloseTo(0.275 * 0.8, 6);
++  });
++
++  it('breaks ties by symbol so replays are deterministic', () => {
++    const { selected } = selectWatchlist(
++      [candidate('NSE:Z', {}), candidate('NSE:A', {})],
++      { ...scannerConfig, topN: 1 },
++    );
++    expect(selected).toEqual(['NSE:A']);
++  });
++
++  it('never selects excluded stocks and lists them with score 0', () => {
++    const { selected, candidates } = selectWatchlist([
++      candidate('NSE:A', { excludedReason: 'in ASM/GSM list', relVolume: 9 }),
++      candidate('NSE:B', {}),
++    ]);
++    expect(selected).toEqual(['NSE:B']);
++    expect(candidates.find((c) => c.symbol === 'NSE:A')).toMatchObject({
++      score: 0,
++      selected: false,
++      excludedReason: 'in ASM/GSM list',
++    });
++  });
++});
+diff --git a/apps/backend/src/scanner/rank.ts b/apps/backend/src/scanner/rank.ts
+new file mode 100644
+index 0000000..f4bebb3
+--- /dev/null
++++ b/apps/backend/src/scanner/rank.ts
+@@ -0,0 +1,147 @@
++import type { DailyCandle } from '../types/candle';
++import type { FundamentalTier, ScanCandidate } from '../types/scanner';
++import { scannerConfig, type ScannerConfig } from '../config/scanner';
++import type { PreOpenQuote } from './ports';
++
++export interface CandidateInput {
++  symbol: string;
++  /** Daily candles before today, oldest first. */
++  daily: readonly DailyCandle[];
++  preOpen?: PreOpenQuote;
++  newsScore: number;
++  sector?: string;
++  restricted: boolean;
++  fundamentalTier: FundamentalTier;
++}
++
++const mean = (xs: readonly number[]) =>
++  xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : Number.NaN;
++
++const finite = (x: number | undefined): x is number =>
++  x !== undefined && Number.isFinite(x);
++
++/** Measures one stock and applies the hard filters. Pure. */
++export function buildCandidate(
++  input: CandidateInput,
++  config: ScannerConfig = scannerConfig,
++): ScanCandidate {
++  const { daily } = input;
++  const last = daily[daily.length - 1];
++  const volumeWindow = daily.slice(-config.volumeLookbackDays);
++  const rangeWindow = daily.slice(-config.rangeLookbackDays);
++  const avgVolume = mean(volumeWindow.map((d) => d.volume));
++  const relVolume = last && avgVolume > 0 ? last.volume / avgVolume : undefined;
++  const avgRangePct = mean(
++    rangeWindow
++      .filter((d) => d.close > 0)
++      .map((d) => ((d.high - d.low) / d.close) * 100),
++  );
++  const prevClose = last?.close ?? input.preOpen?.prevClose;
++  const gapPct =
++    input.preOpen && finite(prevClose) && prevClose > 0
++      ? ((input.preOpen.lastPrice - prevClose) / prevClose) * 100
++      : undefined;
++  const buy = input.preOpen?.buyQty ?? 0;
++  const sell = input.preOpen?.sellQty ?? 0;
++  const imbalance = buy + sell > 0 ? (buy - sell) / (buy + sell) : undefined;
++
++  const candidate: ScanCandidate = {
++    symbol: input.symbol,
++    ...(input.sector ? { sector: input.sector } : {}),
++    ...(finite(prevClose) ? { prevClose } : {}),
++    ...(finite(relVolume) ? { relVolume } : {}),
++    ...(finite(avgRangePct) ? { avgRangePct } : {}),
++    ...(finite(gapPct) ? { gapPct } : {}),
++    ...(finite(imbalance) ? { imbalance } : {}),
++    newsScore: input.newsScore,
++    fundamentalTier: input.fundamentalTier,
++    score: 0,
++    selected: false,
++  };
++
++  const { filters } = config;
++  const reason =
++    daily.length < config.minHistoryDays
++      ? `only ${daily.length} daily candles`
++      : input.restricted
++      ? 'in ASM/GSM list'
++      : input.fundamentalTier === 'EXCLUDE'
++      ? 'fundamentals EXCLUDE'
++      : !finite(prevClose) || prevClose < filters.minPrice
++      ? `price below ${filters.minPrice}`
++      : !finite(avgRangePct) || avgRangePct < filters.minAvgRangePct
++      ? `average range ${
++          finite(avgRangePct) ? avgRangePct.toFixed(2) : 'n/a'
++        }% below ${filters.minAvgRangePct}%`
++      : finite(gapPct) && Math.abs(gapPct) > filters.maxAbsGapPct
++      ? `gap ${gapPct.toFixed(2)}% beyond ${filters.maxAbsGapPct}%`
++      : undefined;
++  return reason ? { ...candidate, excludedReason: reason } : candidate;
++}
++
++/** Min-max scaling to 0..1 across the eligible stocks (0.5 when all equal). */
++function scaler(values: readonly number[]): (x: number | undefined) => number {
++  const finiteValues = values.filter(Number.isFinite);
++  const lo = Math.min(...finiteValues);
++  const hi = Math.max(...finiteValues);
++  return (x) => {
++    if (!finite(x) || finiteValues.length === 0) return 0;
++    if (hi === lo) return 0.5;
++    return (x - lo) / (hi - lo);
++  };
++}
++
++/**
++ * Scores eligible stocks, ranks them, and selects the top N subject to the
++ * per-sector cap. Ties break by symbol so replays are deterministic. Pure.
++ */
++export function selectWatchlist(
++  candidates: readonly ScanCandidate[],
++  config: ScannerConfig = scannerConfig,
++): { selected: string[]; candidates: ScanCandidate[] } {
++  const eligible = candidates.filter((c) => !c.excludedReason);
++  const relVol = scaler(eligible.map((c) => c.relVolume ?? Number.NaN));
++  const gap = scaler(
++    eligible.map((c) => (finite(c.gapPct) ? Math.abs(c.gapPct) : Number.NaN)),
++  );
++  const range = scaler(eligible.map((c) => c.avgRangePct ?? Number.NaN));
++  const w = config.weights;
++
++  const scored = eligible.map((c) => {
++    const raw =
++      w.relVolume * relVol(c.relVolume) +
++      w.gap * gap(finite(c.gapPct) ? Math.abs(c.gapPct) : undefined) +
++      w.range * range(c.avgRangePct) +
++      w.news * Math.min(1, Math.abs(c.newsScore));
++    const factor =
++      c.fundamentalTier === 'CAUTION' ? config.cautionScoreFactor : 1;
++    return { ...c, score: Number((raw * factor).toFixed(6)) };
++  });
++  scored.sort((a, b) => b.score - a.score || a.symbol.localeCompare(b.symbol));
++
++  const perSector = new Map<string, number>();
++  const selected: string[] = [];
++  const ranked = scored.map((c, index) => {
++    const rank = index + 1;
++    if (selected.length >= config.topN) {
++      return { ...c, rank, skippedReason: `outside top ${config.topN}` };
++    }
++    const sectorKey = c.sector ?? `__${c.symbol}`;
++    const used = perSector.get(sectorKey) ?? 0;
++    if (c.sector && used >= config.maxPerSector) {
++      return {
++        ...c,
++        rank,
++        skippedReason: `sector ${c.sector} already has ${config.maxPerSector}`,
++      };
++    }
++    perSector.set(sectorKey, used + 1);
++    selected.push(c.symbol);
++    return { ...c, rank, selected: true };
++  });
++
++  const excluded = candidates
++    .filter((c) => c.excludedReason)
++    .map((c) => ({ ...c, score: 0, selected: false }));
++  return { selected, candidates: [...ranked, ...excluded] };
++}
+diff --git a/apps/backend/src/scanner/scanner.spec.ts b/apps/backend/src/scanner/scanner.spec.ts
+new file mode 100644
+index 0000000..76f1cfc
+--- /dev/null
++++ b/apps/backend/src/scanner/scanner.spec.ts
+@@ -0,0 +1,144 @@
++import { SimClock } from '../clock/simClock';
++import { InProcessBus } from '../bus/inProcessBus';
++import { scannerConfig } from '../config/scanner';
++import { RecordingLogger } from '../../test/mocks/memoryEventStore';
++import { istTime } from '../../test/factories/risk';
++import type { DailyCandle } from '../types/candle';
++import type { WatchlistSelection } from '../types/scanner';
++import type { PreOpenSource } from './ports';
++import { Scanner, type ScannerDeps } from './scanner';
++
++const history = (symbol: string, volume: number): DailyCandle[] =>
++  Array.from({ length: 20 }, (_, i) => ({
++    symbol,
++    tradeDate: `2026-11-${String(i + 1).padStart(2, '0')}`,
++    open: 1000,
++    high: 1010,
++    low: 990,
++    close: 1000,
++    volume: i === 19 ? volume : 1_000_000,
++  }));
++
++function setup(at: string, overrides: Partial<ScannerDeps> = {}) {
++  const clock = new SimClock(istTime(at));
++  const logger = new RecordingLogger();
++  const bus = new InProcessBus(clock, 'paper', logger);
++  const selections: WatchlistSelection[] = [];
++  bus.forModule('signal-engine').on('watchlist.selected', (e) => {
++    selections.push(e.payload);
++  });
++  const alerts: string[] = [];
++  const volumes: Record<string, number> = {
++    'NSE:A': 3_000_000,
++    'NSE:B': 2_000_000,
++    'NSE:C': 1_000_000,
++  };
++  const scanner = new Scanner({
++    clock,
++    bus: bus.forModule('scanner'),
++    daily: {
++      readDaily: async (symbol: string) => history(symbol, volumes[symbol]),
++    },
++    news: { effectiveScore: () => 0 },
++    sectors: {},
++    restricted: [],
++    logger,
++    alert: (_level, message) => alerts.push(message),
++    config: { ...scannerConfig, topN: 2 },
++    ...overrides,
++  });
++  return { clock, scanner, selections, alerts, logger };
++}
++
++const universe = { symbols: ['NSE:A', 'NSE:B', 'NSE:C'] };
++
++describe('Scanner', () => {
++  it('ranks pre-market without quotes, and pre-open with the gap', async () => {
++    const preOpen: PreOpenSource = {
++      preOpenQuotes: jest.fn(async () => ({
++        'NSE:A': { lastPrice: 1000 },
++        'NSE:B': { lastPrice: 1000 },
++        'NSE:C': { lastPrice: 1030 }, // 3% gap moves C up
++      })),
++    };
++    const { clock, scanner, selections } = setup('08:40:00', { preOpen });
++
++    const first = await scanner.run('PRE_MARKET', universe);
++    expect(first).toMatchObject({
++      stage: 'PRE_MARKET',
++      selected: ['NSE:A', 'NSE:B'],
++    });
++    expect(preOpen.preOpenQuotes).not.toHaveBeenCalled();
++
++    clock.advanceTo(istTime('09:12:00'));
++    const second = await scanner.run('PRE_OPEN', universe);
++    expect(preOpen.preOpenQuotes).toHaveBeenCalledWith(universe.symbols);
++    expect(second?.selected).toContain('NSE:C');
++    expect(
++      second?.candidates.find((c) => c.symbol === 'NSE:C')?.gapPct,
++    ).toBeCloseTo(3, 6);
++    expect(selections.map((s) => s.stage)).toEqual(['PRE_MARKET', 'PRE_OPEN']);
++    expect(scanner.selection?.stage).toBe('PRE_OPEN');
++  });
++
++  it('uses universe sectors for the cap, with data-ref sectors taking priority', async () => {
++    const { scanner } = setup('09:20:00', {
++      sectors: { 'NSE:B': 'IT' },
++      config: { ...scannerConfig, topN: 3, maxPerSector: 1 },
++    });
++    const selection = await scanner.run('PRE_OPEN', {
++      ...universe,
++      sectors: { 'NSE:A': 'BANK', 'NSE:B': 'BANK', 'NSE:C': 'BANK' },
++    });
++    // A and C share BANK (cap 1); B is IT per data-ref.
++    expect(selection?.selected).toEqual(['NSE:A', 'NSE:B']);
++  });
++
++  it('schedules the pre-open stage at 09:12 and can cancel it', () => {
++    const { clock, scanner } = setup('08:40:00');
++    const fired = jest.fn();
++    expect(scanner.isBeforePreOpen()).toBe(true);
++    scanner.schedulePreOpen(fired);
++    clock.advanceTo(istTime('09:11:59'));
++    expect(fired).not.toHaveBeenCalled();
++    clock.advanceTo(istTime('09:12:00'));
++    expect(fired).toHaveBeenCalledTimes(1);
++
++    const again = setup('08:40:00');
++    const cancelled = jest.fn();
++    again.scanner.schedulePreOpen(cancelled);
++    again.scanner.stop();
++    again.clock.advanceTo(istTime('09:30:00'));
++    expect(cancelled).not.toHaveBeenCalled();
++    expect(again.scanner.isBeforePreOpen()).toBe(false);
++  });
++
++  it('ranks without gaps when pre-open quotes fail', async () => {
++    const { scanner, logger } = setup('09:20:00', {
++      preOpen: {
++        preOpenQuotes: async () => {
++          throw new Error('TokenException');
++        },
++      },
++    });
++    const selection = await scanner.run('PRE_OPEN', universe);
++    expect(selection?.selected).toEqual(['NSE:A', 'NSE:B']);
++    expect(logger.lines.map((l) => l.message)).toContain(
++      'Pre-open quotes unavailable; ranking without gap',
++    );
++  });
++
++  it('excludes stocks whose daily candles cannot be read and alerts when none qualify', async () => {
++    const { scanner, alerts } = setup('09:20:00', {
++      daily: {
++        readDaily: async () => {
++          throw new Error('db down');
++        },
++      },
++    });
++    const selection = await scanner.run('PRE_OPEN', universe);
++    expect(selection?.selected).toEqual([]);
++    expect(selection?.candidates.every((c) => c.excludedReason)).toBe(true);
++    expect(alerts[0]).toContain('selected no stocks');
++  });
++});
+diff --git a/apps/backend/src/scanner/scanner.ts b/apps/backend/src/scanner/scanner.ts
+new file mode 100644
+index 0000000..073fa36
+--- /dev/null
++++ b/apps/backend/src/scanner/scanner.ts
+@@ -0,0 +1,221 @@
++import type { Bus } from '../bus/bus';
++import type { Cancel, Clock } from '../clock/clock';
++import { istDate, istDayStart, parseHhmm } from '../clock/ist';
++import { scannerConfig, type ScannerConfig } from '../config/scanner';
++import type { AppLogger } from '../logger/appLogger';
++import type { DailyCandleStore } from '../market-data/candleRepository';
++import { sessionFor } from '../market-data/sessionBuckets';
++import type { DailyCandle } from '../types/candle';
++import type { AlertLevel } from '../types/core';
++import type {
++  FundamentalTier,
++  ScanStage,
++  WatchlistSelection,
++} from '../types/scanner';
++import type {
++  FundamentalGate,
++  NewsScores,
++  PreOpenQuote,
++  PreOpenSource,
++} from './ports';
++import { buildCandidate, selectWatchlist } from './rank';
++
++const MINUTE_MS = 60_000;
++
++export interface ScannerDeps {
++  clock: Clock;
++  bus: Bus;
++  daily: Pick<DailyCandleStore, 'readDaily'>;
++  news: NewsScores;
++  /** Hand-maintained sectors (data-ref/sectors.json); they win over the universe's. */
++  sectors: Readonly<Record<string, string>>;
++  restricted: readonly string[];
++  preOpen?: PreOpenSource;
++  fundamentals?: FundamentalGate;
++  logger: AppLogger;
++  alert: (level: AlertLevel, message: string) => void;
++  config?: ScannerConfig;
++}
++
++/**
++ * Ranks a universe of stocks and picks today's to trade.
++ *
++ * PRE_MARKET: previous-day activity, average range, news and hard filters.
++ * PRE_OPEN (09:12): the same plus the pre-open gap and order imbalance.
++ * Each run emits `watchlist.selected`. The trading system decides when to
++ * run each stage and what to do with the picks. Never throws.
++ */
++export class Scanner {
++  private readonly config: ScannerConfig;
++  private timer?: Cancel;
++  private latest?: WatchlistSelection;
++
++  constructor(private readonly deps: ScannerDeps) {
++    this.config = deps.config ?? scannerConfig;
++  }
++
++  get enabled(): boolean {
++    return this.config.enabled;
++  }
++
++  get selection(): WatchlistSelection | undefined {
++    return this.latest;
++  }
++
++  /** The pre-open time today (09:12 by default). */
++  preOpenAt(now: Date = this.deps.clock.now()): Date {
++    return new Date(
++      istDayStart(now).getTime() + parseHhmm(this.config.preOpenAt) * MINUTE_MS,
++    );
++  }
++
++  /** Whether the pre-open stage is still ahead today. */
++  isBeforePreOpen(now: Date = this.deps.clock.now()): boolean {
++    return now.getTime() < this.preOpenAt(now).getTime();
++  }
++
++  /** Runs `fn` at the pre-open time today; replaces any pending run. */
++  schedulePreOpen(fn: () => void): void {
++    this.stop();
++    const now = this.deps.clock.now();
++    const delay = this.preOpenAt(now).getTime() - now.getTime();
++    if (delay < 0) return;
++    this.timer = this.deps.clock.after(delay, () => {
++      this.timer = undefined;
++      fn();
++    });
++  }
++
++  /** Whether today's session has already closed. */
++  isAfterClose(now: Date = this.deps.clock.now()): boolean {
++    return now.getTime() >= sessionFor(now).close.getTime();
++  }
++
++  stop(): void {
++    this.timer?.();
++    this.timer = undefined;
++  }
++
++  /** Forgets the day's selection (start of a new day). */
++  reset(): void {
++    this.stop();
++    this.latest = undefined;
++  }
++
++  /** Runs one stage and emits the selection. */
++  async run(
++    stage: ScanStage,
++    universe: {
++      symbols: readonly string[];
++      sectors?: Readonly<Record<string, string>>;
++    },
++  ): Promise<WatchlistSelection | undefined> {
++    try {
++      const now = this.deps.clock.now();
++      const tradeDate = istDate(now);
++      const quotes =
++        stage === 'PRE_OPEN'
++          ? await this.quotes(universe.symbols)
++          : ({} as Record<string, PreOpenQuote>);
++      const limit = Math.max(
++        this.config.volumeLookbackDays,
++        this.config.rangeLookbackDays,
++      );
++
++      const candidates = [];
++      for (const symbol of universe.symbols) {
++        const daily = await this.daily(symbol, tradeDate, limit);
++        const sector = this.deps.sectors[symbol] ?? universe.sectors?.[symbol];
++        candidates.push(
++          buildCandidate(
++            {
++              symbol,
++              daily,
++              ...(quotes[symbol] ? { preOpen: quotes[symbol] } : {}),
++              newsScore: this.deps.news.effectiveScore(symbol, now),
++              ...(sector ? { sector } : {}),
++              restricted: this.deps.restricted.includes(symbol),
++              fundamentalTier: await this.tier(symbol),
++            },
++            this.config,
++          ),
++        );
++      }
++      const { selected, candidates: ranked } = selectWatchlist(
++        candidates,
++        this.config,
++      );
++      const selection: WatchlistSelection = {
++        tradeDate,
++        stage,
++        decidedAt: now,
++        selected,
++        candidates: ranked,
++      };
++      this.latest = selection;
++      this.deps.logger.info('Watchlist selected', {
++        tradeDate,
++        stage,
++        selected,
++        excluded: ranked
++          .filter((c) => c.excludedReason)
++          .map((c) => `${c.symbol}: ${c.excludedReason}`),
++      });
++      if (selected.length === 0) {
++        const message = `Scanner (${stage}) selected no stocks; no new trades today unless a later stage selects some`;
++        this.deps.logger.warn(message);
++        this.deps.alert('warn', message);
++      }
++      this.deps.bus.emit('watchlist.selected', selection);
++      return selection;
++    } catch (error) {
++      const reason = error instanceof Error ? error.message : String(error);
++      this.deps.logger.error('Scanner stage failed', { stage, reason });
++      this.deps.alert('error', `Scanner ${stage} failed (${reason})`);
++      return undefined;
++    }
++  }
++
++  private async quotes(
++    symbols: readonly string[],
++  ): Promise<Record<string, PreOpenQuote>> {
++    if (!this.deps.preOpen || symbols.length === 0) return {};
++    try {
++      return await this.deps.preOpen.preOpenQuotes(symbols);
++    } catch (error) {
++      const reason = error instanceof Error ? error.message : String(error);
++      this.deps.logger.warn(
++        'Pre-open quotes unavailable; ranking without gap',
++        {
++          reason,
++        },
++      );
++      return {};
++    }
++  }
++
++  private async daily(
++    symbol: string,
++    tradeDate: string,
++    limit: number,
++  ): Promise<DailyCandle[]> {
++    try {
++      return await this.deps.daily.readDaily(symbol, tradeDate, limit);
++    } catch (error) {
++      this.deps.logger.warn('Scanner could not read daily candles', {
++        symbol,
++        reason: error instanceof Error ? error.message : String(error),
++      });
++      return [];
++    }
++  }
++
++  private async tier(symbol: string): Promise<FundamentalTier> {
++    if (!this.deps.fundamentals) return 'UNSCORED';
++    try {
++      return await this.deps.fundamentals.tierFor(symbol);
++    } catch {
++      return 'UNSCORED';
++    }
++  }
++}
+diff --git a/apps/backend/src/scanner/selectionStore.spec.ts b/apps/backend/src/scanner/selectionStore.spec.ts
+new file mode 100644
+index 0000000..567e611
+--- /dev/null
++++ b/apps/backend/src/scanner/selectionStore.spec.ts
+@@ -0,0 +1,22 @@
++import { PgSelectionStore } from './selectionStore';
++
++describe('PgSelectionStore', () => {
++  const store = (rows: unknown[]) =>
++    new PgSelectionStore({ query: (async () => ({ rows })) as never }, 'paper');
++
++  it('returns nothing when the day has no saved picks', async () => {
++    await expect(store([]).load('2026-12-17')).resolves.toBeUndefined();
++  });
++
++  it('returns the picks in rank order and the latest stage', async () => {
++    const saved = await store([
++      { stage: 'PRE_OPEN', symbol: 'NSE:LT', selected: true, rank: 2 },
++      { stage: 'PRE_OPEN', symbol: 'NSE:SBIN', selected: true, rank: 1 },
++      { stage: 'PRE_OPEN', symbol: 'NSE:TCS', selected: false, rank: 3 },
++    ]).load('2026-12-17');
++    expect(saved).toEqual({
++      stage: 'PRE_OPEN',
++      selected: ['NSE:SBIN', 'NSE:LT'],
++    });
++  });
++});
+diff --git a/apps/backend/src/scanner/selectionStore.ts b/apps/backend/src/scanner/selectionStore.ts
+new file mode 100644
+index 0000000..4833df6
+--- /dev/null
++++ b/apps/backend/src/scanner/selectionStore.ts
+@@ -0,0 +1,66 @@
++import type { Pool } from 'pg';
++import type { TradingMode } from '../types/core';
++import type { ScanStage } from '../types/scanner';
++
++export interface SavedSelection {
++  stage: ScanStage;
++  selected: string[];
++}
++
++/** Today's saved picks, so a restart resumes the same stocks. */
++export interface SelectionStore {
++  load(tradeDate: string): Promise<SavedSelection | undefined>;
++}
++
++/** Reads the `watchlist` table written by the DomainWriter. */
++export class PgSelectionStore implements SelectionStore {
++  constructor(
++    private readonly pool: Pick<Pool, 'query'>,
++    private readonly mode: TradingMode,
++  ) {}
++
++  async load(tradeDate: string): Promise<SavedSelection | undefined> {
++    const { rows } = await this.pool.query<{
++      stage: string;
++      symbol: string;
++      selected: boolean;
++      rank: number | null;
++    }>(
++      `SELECT stage, symbol, selected, rank FROM watchlist
++        WHERE trade_date = $1 AND mode = $2`,
++      [tradeDate, this.mode],
++    );
++    return toSaved(rows);
++  }
++}
++
++/** In-memory store for tests and replay. */
++export class MemorySelectionStore implements SelectionStore {
++  readonly saved = new Map<string, SavedSelection>();
++
++  async load(tradeDate: string): Promise<SavedSelection | undefined> {
++    return this.saved.get(tradeDate);
++  }
++}
++
++function toSaved(
++  rows: ReadonlyArray<{
++    stage: string;
++    symbol: string;
++    selected: boolean;
++    rank: number | null;
++  }>,
++): SavedSelection | undefined {
++  if (rows.length === 0) return undefined;
++  const stage: ScanStage = rows.some((r) => r.stage === 'PRE_OPEN')
++    ? 'PRE_OPEN'
++    : 'PRE_MARKET';
++  const selected = rows
++    .filter((r) => r.selected)
++    .sort(
++      (a, b) =>
++        (a.rank ?? 0) - (b.rank ?? 0) || a.symbol.localeCompare(b.symbol),
++    )
++    .map((r) => r.symbol);
++  return { stage, selected };
++}
+diff --git a/apps/backend/src/scanner/universe.spec.ts b/apps/backend/src/scanner/universe.spec.ts
+new file mode 100644
+index 0000000..6535940
+--- /dev/null
++++ b/apps/backend/src/scanner/universe.spec.ts
+@@ -0,0 +1,118 @@
++import { mkdtemp, utimes, writeFile } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import {
++  FnoUniverse,
++  Nifty100CsvUniverse,
++  parseConstituentsCsv,
++} from './universe';
++
++const header = 'Company Name,Industry,Symbol,Series,ISIN Code';
++const row = (symbol: string, industry = 'Information Technology') =>
++  `"${symbol} Ltd.",${industry},${symbol},EQ,INE000000000`;
++
++describe('parseConstituentsCsv', () => {
++  it("reads NSE's constituents file: symbols with their industry", () => {
++    const csv = [
++      '\uFEFF' + header,
++      row('TCS'),
++      '"Mahindra & Mahindra Ltd.",Automobile and Auto Components,M&M,EQ,INE101A01026',
++      row('BAJAJ-AUTO', 'Automobile and Auto Components'),
++      'Some Bond,Financial Services,XYZ,N1,INE000',
++      '',
++    ].join('\r\n');
++    const { symbols, sectors } = parseConstituentsCsv(csv);
++    expect(symbols).toEqual(['NSE:TCS', 'NSE:M&M', 'NSE:BAJAJ-AUTO']);
++    expect(sectors['NSE:M&M']).toBe('AUTOMOBILE AND AUTO COMPONENTS');
++    expect(sectors['NSE:TCS']).toBe('INFORMATION TECHNOLOGY');
++  });
++
++  it('rejects a file without a Symbol column', () => {
++    expect(() => parseConstituentsCsv('Name,Code\nA,1')).toThrow(
++      'no Symbol column',
++    );
++  });
++});
++
++describe('Nifty100CsvUniverse', () => {
++  async function file(rows: number, ageDays: number) {
++    const dir = await mkdtemp(join(tmpdir(), 'universe-'));
++    const path = join(dir, 'ind_nifty100list.csv');
++    const lines = [header];
++    for (let i = 0; i < rows; i += 1) lines.push(row(`STOCK${i}`));
++    await writeFile(path, lines.join('\n'));
++    const mtime =
++      new Date('2026-12-17T00:00:00Z').getTime() - ageDays * 86_400_000;
++    await utimes(path, mtime / 1000, mtime / 1000);
++    return dir;
++  }
++  const now = () => new Date('2026-12-17T03:00:00Z');
++
++  it('loads ~100 stocks and warns when the file is old', async () => {
++    const fresh = await Nifty100CsvUniverse.inDirectory(
++      await file(100, 30),
++      'ind_nifty100list.csv',
++      now,
++      200,
++    ).load();
++    expect(fresh.symbols).toHaveLength(100);
++    expect(fresh.warning).toBeUndefined();
++
++    const old = await Nifty100CsvUniverse.inDirectory(
++      await file(100, 250),
++      'ind_nifty100list.csv',
++      now,
++      200,
++    ).load();
++    expect(old.warning).toMatch(/250 days old/);
++  });
++
++  it('refuses a truncated file and a missing one', async () => {
++    await expect(
++      Nifty100CsvUniverse.inDirectory(
++        await file(10, 1),
++        'ind_nifty100list.csv',
++        now,
++        200,
++      ).load(),
++    ).rejects.toThrow('lists only 10 stocks');
++    await expect(
++      Nifty100CsvUniverse.inDirectory(
++        tmpdir(),
++        'missing-file.csv',
++        now,
++        200,
++      ).load(),
++    ).rejects.toThrow();
++  });
++});
++
++describe('FnoUniverse', () => {
++  const names = Array.from({ length: 60 }, (_, i) => `NSE:F${i}`);
++
++  it('lists F&O stocks with sectors when available, without failing on missing sectors', async () => {
++    const withSectors = await new FnoUniverse(
++      { fnoUnderlyings: async () => [...names, names[0]] },
++      async () => ({ 'NSE:F1': 'METALS' }),
++    ).load();
++    expect(withSectors.symbols).toHaveLength(60);
++    expect(withSectors.sectors['NSE:F1']).toBe('METALS');
++
++    const noSectors = await new FnoUniverse(
++      { fnoUnderlyings: async () => names },
++      async () => {
++        throw new Error('no csv');
++      },
++    ).load();
++    expect(noSectors.sectors).toEqual({});
++  });
++
++  it('refuses an implausibly short F&O list', async () => {
++    await expect(
++      new FnoUniverse(
++        { fnoUnderlyings: async () => ['NSE:A'] },
++        async () => ({}),
++      ).load(),
++    ).rejects.toThrow('only 1 F&O stocks');
++  });
++});
+diff --git a/apps/backend/src/scanner/universe.ts b/apps/backend/src/scanner/universe.ts
+new file mode 100644
+index 0000000..fd043a2
+--- /dev/null
++++ b/apps/backend/src/scanner/universe.ts
+@@ -0,0 +1,157 @@
++import { readFile, stat } from 'node:fs/promises';
++import { join } from 'node:path';
++
++/** Candidates for the day, with an industry per stock when known. */
++export interface Universe {
++  source: 'NIFTY100' | 'FNO' | 'WATCHLIST';
++  symbols: string[];
++  /** "NSE:SYMBOL" -> industry/sector, for the per-sector cap. */
++  sectors: Record<string, string>;
++  /** Set when the source looks out of date. */
++  warning?: string;
++}
++
++export interface UniverseProvider {
++  load(): Promise<Universe>;
++}
++
++const SYMBOL = /^[A-Z0-9&._-]+$/;
++const DAY_MS = 24 * 60 * 60 * 1000;
++
++/** Splits one CSV line, honouring double-quoted fields. */
++function splitCsvLine(line: string): string[] {
++  const out: string[] = [];
++  let field = '';
++  let quoted = false;
++  for (let i = 0; i < line.length; i += 1) {
++    const ch = line[i];
++    if (quoted) {
++      if (ch === '"' && line[i + 1] === '"') {
++        field += '"';
++        i += 1;
++      } else if (ch === '"') {
++        quoted = false;
++      } else {
++        field += ch;
++      }
++    } else if (ch === '"') {
++      quoted = true;
++    } else if (ch === ',') {
++      out.push(field.trim());
++      field = '';
++    } else {
++      field += ch;
++    }
++  }
++  out.push(field.trim());
++  return out;
++}
++
++/**
++ * Parses NSE's index constituents CSV ("Company Name, Industry, Symbol,
++ * Series, ISIN Code"). Keeps EQ-series rows with a valid symbol. Throws on a
++ * file without the expected columns.
++ */
++export function parseConstituentsCsv(text: string): {
++  symbols: string[];
++  sectors: Record<string, string>;
++} {
++  const lines = text
++    .replace(/^\uFEFF/, '')
++    .split(/\r?\n/)
++    .filter((line) => line.trim() !== '');
++  if (lines.length === 0) throw new Error('empty constituents file');
++  const header = splitCsvLine(lines[0]).map((h) => h.toLowerCase());
++  const symbolCol = header.indexOf('symbol');
++  const industryCol = header.indexOf('industry');
++  const seriesCol = header.indexOf('series');
++  if (symbolCol < 0) throw new Error('constituents file has no Symbol column');
++
++  const symbols: string[] = [];
++  const sectors: Record<string, string> = {};
++  for (const line of lines.slice(1)) {
++    const cells = splitCsvLine(line);
++    const raw = (cells[symbolCol] ?? '').toUpperCase();
++    const series =
++      seriesCol >= 0 ? (cells[seriesCol] ?? '').toUpperCase() : 'EQ';
++    if (!SYMBOL.test(raw) || series !== 'EQ') continue;
++    const symbol = `NSE:${raw}`;
++    if (symbols.includes(symbol)) continue;
++    symbols.push(symbol);
++    const industry = industryCol >= 0 ? cells[industryCol] : '';
++    if (industry) sectors[symbol] = industry.toUpperCase();
++  }
++  return { symbols, sectors };
++}
++
++/** Nifty 100 from NSE's constituents CSV in data-ref/. */
++export class Nifty100CsvUniverse implements UniverseProvider {
++  constructor(
++    private readonly path: string,
++    private readonly now: () => Date,
++    private readonly maxAgeDays: number,
++  ) {}
++
++  static inDirectory(
++    directory: string,
++    file: string,
++    now: () => Date,
++    maxAgeDays: number,
++  ): Nifty100CsvUniverse {
++    return new Nifty100CsvUniverse(join(directory, file), now, maxAgeDays);
++  }
++
++  async load(): Promise<Universe> {
++    const [text, info] = await Promise.all([
++      readFile(this.path, 'utf8'),
++      stat(this.path),
++    ]);
++    const { symbols, sectors } = parseConstituentsCsv(text);
++    if (symbols.length < 50) {
++      throw new Error(
++        `${this.path} lists only ${symbols.length} stocks; expected about 100`,
++      );
++    }
++    const ageDays = (this.now().getTime() - info.mtime.getTime()) / DAY_MS;
++    return {
++      source: 'NIFTY100',
++      symbols,
++      sectors,
++      ...(ageDays > this.maxAgeDays
++        ? {
++            warning: `Nifty 100 constituents file is ${Math.floor(
++              ageDays,
++            )} days old; download the current one from niftyindices.com`,
++          }
++        : {}),
++    };
++  }
++}
++
++/** Source of F&O underlyings (the Kite NFO instrument list in production). */
++export interface FnoSource {
++  /** NSE stock symbols ("NSE:SYMBOL") that have futures on NFO. */
++  fnoUnderlyings(): Promise<string[]>;
++}
++
++/** Stocks with futures on NFO; sectors come from `sectors` when known. */
++export class FnoUniverse implements UniverseProvider {
++  constructor(
++    private readonly source: FnoSource,
++    private readonly sectors: () => Promise<Record<string, string>>,
++  ) {}
++
++  async load(): Promise<Universe> {
++    const symbols = [...new Set(await this.source.fnoUnderlyings())].sort();
++    if (symbols.length < 50) {
++      throw new Error(`only ${symbols.length} F&O stocks found`);
++    }
++    let sectors: Record<string, string> = {};
++    try {
++      sectors = await this.sectors();
++    } catch {
++      // Sectors are optional for F&O; unknown sectors are not capped.
++    }
++    return { source: 'FNO', symbols, sectors };
++  }
++}
+diff --git a/apps/backend/src/signal-engine/engine.spec.ts b/apps/backend/src/signal-engine/engine.spec.ts
+index 100790a..66f9086 100644
+--- a/apps/backend/src/signal-engine/engine.spec.ts
++++ b/apps/backend/src/signal-engine/engine.spec.ts
+@@ -261,6 +261,42 @@ describe('SignalEngine', () => {
+     });
+   });
+ 
++  it('only evaluates stocks the scanner selected today', () => {
++    const h = harness();
++    openDay(h);
++    h.hub.forModule('scanner').emit('watchlist.selected', {
++      tradeDate: '2026-12-17',
++      stage: 'PRE_OPEN',
++      decidedAt: istAt('09:12:00'),
++      selected: [INFY],
++      candidates: [],
++    });
++
++    closeCandle(
++      h,
++      '11:00',
++      { [TCS]: pullbackWindow(TCS), [INFY]: pullbackWindow(INFY, 1.3) },
++      { quarter: true },
++    );
++
++    expect(h.ofType('signal.created').map((e) => e.payload.symbol)).toEqual([
++      INFY,
++    ]);
++    expect(
++      h
++        .ofType('rule.evaluated')
++        .filter((e) => e.payload.ts.getTime() === istAt('11:00:00').getTime())
++        .map((e) => e.payload.symbol),
++    ).toEqual([INFY]);
++    expect(h.engine.isSelected(TCS)).toBe(false);
++  });
++
++  it('trades every watchlist stock until a selection arrives', () => {
++    const h = harness();
++    expect(h.engine.isSelected(TCS)).toBe(true);
++    expect(h.engine.isSelected(INFY)).toBe(true);
++  });
++
+   it('ranks the batch by score and emits the best signal first', () => {
+     const h = harness();
+     openDay(h);
+diff --git a/apps/backend/src/signal-engine/engine.ts b/apps/backend/src/signal-engine/engine.ts
+index 0bc6ea4..ddad2b2 100644
+--- a/apps/backend/src/signal-engine/engine.ts
++++ b/apps/backend/src/signal-engine/engine.ts
+@@ -96,6 +96,11 @@ export class SignalEngine {
+   private niftyChange15mPct: number | undefined;
+   private shockUntil = Number.NEGATIVE_INFINITY;
+   private indexLevels: LevelsSnapshot | undefined;
++  /**
++   * Today's scanner selection. Undefined until the scanner reports (or when
++   * it is disabled): then every watchlist stock may trade.
++   */
++  private selected: ReadonlySet<string> | undefined;
+   private latestIndex5m: IndicatorSnapshot | undefined;
+ 
+   constructor(private readonly deps: SignalEngineDeps) {
+@@ -126,6 +131,7 @@ export class SignalEngine {
+     this.niftyChange15mPct = undefined;
+     this.shockUntil = Number.NEGATIVE_INFINITY;
+     this.indexLevels = undefined;
++    this.selected = undefined;
+     this.latestIndex5m = undefined;
+     for (const symbol of this.stocks) {
+       this.runtimes.set(symbol, {
+@@ -150,12 +156,20 @@ export class SignalEngine {
+     return this.runtimes.get(symbol)?.machine;
+   }
+ 
++  /** Whether `symbol` may open new trades today (scanner selection). */
++  isSelected(symbol: string): boolean {
++    return this.selected === undefined || this.selected.has(symbol);
++  }
++
+   private subscribe(): void {
+     if (this.subscribed) return;
+     this.subscribed = true;
+     const { bus } = this.deps;
+     bus.on('levels.ready', (e) => this.onLevelsReady(e.payload));
+     bus.on('levels.updated', (e) => this.onLevelsUpdated(e.payload));
++    bus.on('watchlist.selected', (e) => {
++      this.selected = new Set(e.payload.selected);
++    });
+     bus.on('indicators.updated', (e) => this.onSnapshot(e.payload));
+     bus.on('feed.health', (e) => {
+       this.feed = e.payload.state;
+@@ -292,6 +306,8 @@ export class SignalEngine {
+ 
+     const candidates: Array<{ signal: Signal; score: number }> = [];
+     for (const symbol of this.stocks) {
++      // Not picked by today's scanner: no new trades (no evaluation either).
++      if (!this.isSelected(symbol)) continue;
+       const snapshot = batch.snap5.get(symbol);
+       const runtime = this.runtimes.get(symbol);
+       if (!snapshot || !runtime) continue;
+diff --git a/apps/backend/src/types/core.ts b/apps/backend/src/types/core.ts
+index 6ed91ff..076480e 100644
+--- a/apps/backend/src/types/core.ts
++++ b/apps/backend/src/types/core.ts
+@@ -11,6 +11,7 @@ export const MODULE_NAMES = [
+   'execution',
+   'logger',
+   'orchestrator',
++  'scanner',
+ ] as const;
+ export type ModuleName = (typeof MODULE_NAMES)[number];
+ 
+diff --git a/apps/backend/src/types/scanner.ts b/apps/backend/src/types/scanner.ts
+new file mode 100644
+index 0000000..4c8060d
+--- /dev/null
++++ b/apps/backend/src/types/scanner.ts
+@@ -0,0 +1,38 @@
++export type ScanStage = 'PRE_MARKET' | 'PRE_OPEN';
++
++/** Result of a fundamentals check, when one is available. */
++export type FundamentalTier = 'PASS' | 'CAUTION' | 'EXCLUDE' | 'UNSCORED';
++
++export interface ScanCandidate {
++  symbol: string;
++  sector?: string;
++  prevClose?: number;
++  /** Previous day's volume / average volume over the lookback. */
++  relVolume?: number;
++  /** Mean (high - low) / close over the lookback, in percent. */
++  avgRangePct?: number;
++  /** (pre-open price - previous close) / previous close, in percent. */
++  gapPct?: number;
++  /** (buy qty - sell qty) / (buy qty + sell qty) in the pre-open book. */
++  imbalance?: number;
++  newsScore: number;
++  fundamentalTier: FundamentalTier;
++  /** Set when a hard filter removed the stock. */
++  excludedReason?: string;
++  /** 0..1; 0 for excluded stocks. */
++  score: number;
++  /** 1-based position among eligible stocks; undefined when excluded. */
++  rank?: number;
++  selected: boolean;
++  /** Why an eligible stock was not selected (e.g. sector cap). */
++  skippedReason?: string;
++}
++
++/** The scanner's decision for the day; the latest one replaces earlier ones. */
++export interface WatchlistSelection {
++  tradeDate: string;
++  stage: ScanStage;
++  decidedAt: Date;
++  selected: string[];
++  candidates: ScanCandidate[];
++}
+diff --git a/docs/user-manual.md b/docs/user-manual.md
+index 98ff589..4118e37 100644
+--- a/docs/user-manual.md
++++ b/docs/user-manual.md
+@@ -147,6 +147,15 @@ Invalid or missing files prevent the enabled pipeline from starting.
+   of the list. The shipped empty list and old date are placeholders, not a
+   statement that no securities are restricted.
+ 
++- `ind_nifty100list.csv` is NSE's **Nifty 100 constituents file**, used by the
++  stock scanner (section 5.5). Download it from niftyindices.com (Indices →
++  Nifty 100 → constituents / "Index Constituent" CSV) and save it unchanged in
++  `apps/backend/data-ref/`. NSE reviews the index every March and September;
++  replace the file after each review. Its `Industry` column also gives every
++  stock a sector for the 2-per-sector cap (`sectors.json` entries win).
++  Without the file the scanner falls back to `MARKET_DATA_WATCHLIST`, and the
++  day start warns when the file is more than 200 days old.
++
+ The day-start logs and `system.alert` warn about missing sectors, stale or
+ future-dated ASM/GSM data, and no market-wide event in the next 30 days.
+ The previous trading day comes from freshly loaded Nifty daily history, including
+@@ -170,11 +179,16 @@ complete exchange calendar.
+ 
+ Logging in is what starts everything: the market-data collector begins recording ticks, and when its feed first reports *connected* the trading day starts automatically (if `TRADING_ENABLED=true`). Starting the day means:
+ 
+-1. Load missing history (daily and intraday candles) from Kite.
+-2. Compute levels and seed the indicators.
+-3. Start the signal engine, risk manager, executor and news poller.
+-4. Load circuit limits from the Kite quote API.
+-5. Schedule the 15:15 square-off and the 15:30 wind-down.
++1. Start the risk manager and executor (recovering any open positions).
++2. **Pick today's stocks** with the scanner (section 5.5), or resume today's
++   saved picks after a restart.
++3. Point the live feed at the picks, NIFTY 50 and any stock with an open
++   position, and load their history (daily and intraday candles) from Kite.
++4. Compute levels, seed the indicators and start the signal engine.
++5. Load circuit limits, start the news poller, and schedule the 15:15
++   square-off and the 15:30 wind-down.
++6. If it is before 09:12, re-rank at 09:12 with the pre-open prices and switch
++   stocks if the picks changed (always before the 09:15 open).
+ 
+ If you log in **after** 09:15, the partial candles are flagged incomplete and repaired from Kite history in the background. A time that has already passed (for example 15:15 when you log in at 15:20) is skipped, never fired late.
+ 
+@@ -194,7 +208,45 @@ The system stops itself, writes the last events, and runs the analytics ETL for
+ 
+ **5.4 Next morning**
+ 
+-Log in again at `/kite/login`. Restart the backend if you stopped it.
++Log in again at `/kite/login` (Kite sessions expire daily). A backend left
++running starts the new day by itself once the feed connects.
++
++**5.5 Stock selection (scanner)**
++
++Each morning the scanner searches a **universe** and picks the day's stocks.
++Settings are in `src/config/scanner.ts`:
++
++| Setting | Default | Meaning |
++|---|---|---|
++| `universe` | `NIFTY100` | `NIFTY100` (from `data-ref/ind_nifty100list.csv`) or `FNO` (stocks with futures, from the Kite instrument list; trading is still cash intraday only) |
++| `topN` | 6 | Stocks picked per day |
++| `maxPerSector` | 2 | At most this many picks per sector |
++| `preOpenAt` | 09:12 | When pre-open prices are read |
++| `filters` | price ≥ ₹100, average range ≥ 1%, gap ≤ 5% | Hard filters |
++| `weights` | rel. volume 0.35, gap 0.25, range 0.20, news 0.20 | Ranking score |
++| `enabled` | true | `false` trades `MARKET_DATA_WATCHLIST` every day |
++
++1. **Pre-market** (at day start): daily candles for the universe are refreshed
++   (only missing days; the first day takes about a minute). Stocks in ASM/GSM,
++   priced under ₹100, moving under 1% a day, or with under 10 days of history
++   are dropped. The rest are ranked by previous-day relative volume, average
++   daily range and news.
++2. **Pre-open** (09:12): one Kite quote call adds the pre-open gap and order
++   imbalance; gaps above 5% are dropped as event moves. The top 6 are picked,
++   at most 2 per sector.
++3. Only the picks can open new trades. Picks are stored in the `watchlist`
++   table with every stock's score and the reason any stock was excluded or
++   skipped.
++
++If the universe cannot be loaded, the scan fails, or the scanner is disabled,
++the day trades `MARKET_DATA_WATCHLIST` instead and says so in the logs and
++`system.alert`. Check the picks with:
++
++```sql
++SELECT symbol, stage, rank, round(score, 3) AS score, selected,
++       excluded_reason, skipped_reason
++FROM watchlist WHERE trade_date = current_date ORDER BY selected DESC, rank;
++```
+ 
+ ## 6. Checking that it is healthy
+ 
