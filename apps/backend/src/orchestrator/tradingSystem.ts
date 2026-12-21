@@ -3,7 +3,7 @@ import type { Clock } from '../clock/clock';
 import { istDate } from '../clock/ist';
 import { instrumentConfig } from '../config/instruments';
 import { marketConfig } from '../config/market';
-import { restrictedConfig } from '../config/restricted';
+import { getReferenceData, type ReferenceData } from '../config/referenceData';
 import { riskConfig } from '../config/risk';
 import { rules } from '../config/rules';
 import { IndicatorEngine } from '../indicators/engine';
@@ -57,6 +57,7 @@ import { NewsScorer } from '../news/scorer';
 import { SymbolMapper } from '../news/symbolMapper';
 import { loadCircuits, type CircuitSource } from './circuits';
 import { scheduleDay } from './daySchedule';
+import { checkReferenceData } from './referenceDataChecks';
 
 /** Everything the trading system needs from the outside world. */
 export interface TradingSystemDeps {
@@ -65,6 +66,8 @@ export interface TradingSystemDeps {
   mode: TradingMode;
   /** Stocks to trade; the regime index is added automatically. */
   watchlist: readonly string[];
+  /** One validated snapshot, shared across all reference-data consumers. */
+  referenceData?: ReferenceData;
   candles: CandleRepository & CandleReader & DailyCandleStore;
   history: HistoryBarSource & HistoricalSource;
   instruments?: InstrumentSource;
@@ -101,6 +104,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
   if (mode === 'live' && (!deps.tagStore || !deps.recovery)) {
     throw new Error('Live mode requires durable execution recovery and tags.');
   }
+  const referenceData = deps.referenceData ?? getReferenceData();
   const symbols = [
     ...new Set([...deps.watchlist, instrumentConfig.indexSymbol]),
   ];
@@ -192,8 +196,8 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     history: indicators,
     news: deps.news ? newsBook : new NeutralNews(),
     tickSizes,
-    sectors: new ConfigSectors(),
-    events: new ConfigEventCalendar(),
+    sectors: new ConfigSectors(referenceData),
+    events: new ConfigEventCalendar(referenceData),
     logger,
     newId: deps.newId,
   });
@@ -202,7 +206,9 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     bus: hub.forModule('risk-manager'),
     quotes,
     margin: { availableMargin: () => gateway.availableMargin() },
-    restricted: new ConfigRestrictedList(restrictedConfig),
+    restricted: new ConfigRestrictedList({
+      asmGsm: referenceData.asmGsm.symbols,
+    }),
     store: deps.dailyStateStore,
     logger,
   });
@@ -241,12 +247,40 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     async startDay(): Promise<void> {
       if (running) return;
       await master.load();
-      const failed = (await loader.ensure(symbols)).filter((r) => !r.ok);
+      const historyResults = await loader.ensure(symbols);
+      const failed = historyResults.filter((r) => !r.ok);
       if (failed.length > 0) {
         logger.warn('Trading without history for some symbols', {
           symbols: failed.map((r) => r.symbol),
         });
       }
+      let previousTradingDay: string | undefined;
+      if (
+        historyResults.some(
+          (r) => r.symbol === instrumentConfig.indexSymbol && r.ok,
+        )
+      ) {
+        try {
+          const daily = await deps.candles.readDaily(
+            instrumentConfig.indexSymbol,
+            istDate(clock.now()),
+            1,
+          );
+          previousTradingDay = daily[0]?.tradeDate;
+        } catch (error) {
+          logger.warn('Unable to read previous trading day', {
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      checkReferenceData(
+        referenceData,
+        deps.watchlist,
+        clock,
+        logger,
+        alert,
+        previousTradingDay,
+      );
       const closes = new Map<string, number>();
       for (const symbol of deps.watchlist) {
         if (master.tickSize(symbol) !== undefined) continue;

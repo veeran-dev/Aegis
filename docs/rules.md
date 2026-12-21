@@ -484,6 +484,16 @@ switch (p.state) {
 
 ---
 
+### 10.3 Risk-manager cost check
+
+| ID | Rule |
+|---|---|
+| `COST_TO_RISK` | Estimate round-trip charges for the sized quantity using the larger of T2 and stop exit values; reject if charges divided by initial risk exceed `maxCostToRiskR`. Rates use the IST decision date. |
+
+This estimate assumes one exit order and excludes slippage and additional charges
+from partial exits. `MIN_REWARD_RISK` still gates on T2; its detail also reports
+the configured T1/T2 blended reward in R. Missing rates reject the trade.
+
 ## 11. Conflict resolution and priorities
 
 | Situation | Rule |

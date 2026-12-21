@@ -1,5 +1,5 @@
 import { ConfigEventCalendar } from '../staticInputs';
-import type { ScheduledEvent } from '../../config/instruments';
+import type { ScheduledEvent } from '../../config/referenceData';
 import { istAt } from '../../../test/factories/signals';
 import { evaluateGates, isNiftyShock, type GateInput } from './gates';
 
@@ -124,20 +124,37 @@ describe('isNiftyShock (G8 trigger)', () => {
 
 describe('ConfigEventCalendar (G7 input)', () => {
   const calendar = new ConfigEventCalendar({
-    indexSymbol: 'NSE:NIFTY 50',
-    tickSizes: {},
-    sectors: {},
     events: [{ name: 'Budget speech', at: '2026-12-17T11:00:00+05:30' }],
   });
 
   it('finds an event that starts within the window, inclusive at both ends', () => {
-    expect(calendar.eventWithin(istAt('10:45:00'), 15)?.name).toBe(
+    expect(calendar.eventWithin(istAt('10:45:00'), 15, 'NSE:TCS')?.name).toBe(
       'Budget speech',
     );
-    expect(calendar.eventWithin(istAt('11:00:00'), 15)?.name).toBe(
+    expect(calendar.eventWithin(istAt('11:00:00'), 15, 'NSE:TCS')?.name).toBe(
       'Budget speech',
     );
-    expect(calendar.eventWithin(istAt('10:44:59'), 15)).toBeUndefined();
-    expect(calendar.eventWithin(istAt('11:00:01'), 15)).toBeUndefined();
+    expect(
+      calendar.eventWithin(istAt('10:44:59'), 15, 'NSE:TCS'),
+    ).toBeUndefined();
+    expect(
+      calendar.eventWithin(istAt('11:00:01'), 15, 'NSE:TCS'),
+    ).toBeUndefined();
+  });
+
+  it.each([
+    ['ALL', 'NSE:INFY', '10:45:00', true],
+    ['NSE:TCS', 'NSE:TCS', '10:45:00', true],
+    ['NSE:TCS', 'NSE:INFY', '10:45:00', false],
+    ['NSE:TCS', 'NSE:TCS', '10:44:59', false],
+    ['ALL', 'NSE:INFY', '11:00:01', false],
+  ])('G7 scope %s for %s at %s blocks=%s', (scope, symbol, time, blocked) => {
+    const scoped = new ConfigEventCalendar({
+      events: [{ name: 'Event', at: '2026-12-17T11:00:00+05:30', scope }],
+    });
+    const upcomingEvent = scoped.eventWithin(istAt(time), 15, symbol);
+    expect(failedIds(gateInput({ upcomingEvent })).includes('G7')).toBe(
+      blocked,
+    );
   });
 });

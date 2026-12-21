@@ -1,4 +1,4 @@
-import type { ScheduledEvent } from '../config/instruments';
+import type { ScheduledEvent } from '../config/referenceData';
 import type { IntradayTimeframe } from '../types/core';
 import type { IndicatorSnapshot } from '../types/indicators';
 
@@ -13,7 +13,11 @@ export interface SectorProvider {
 
 export interface EventCalendar {
   /** The first scheduled event starting within `minutes` after `now`, if any. */
-  eventWithin(now: Date, minutes: number): ScheduledEvent | undefined;
+  eventWithin(
+    now: Date,
+    minutes: number,
+    symbol: string,
+  ): ScheduledEvent | undefined;
 }
 
 /** Read API of the News module. */

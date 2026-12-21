@@ -53,16 +53,17 @@ function setup(source: HistoryBarSource) {
   const clock = new SimClock(ist('08:00:00'));
   const repository = new MemoryCandleRepository();
   const alerts: string[] = [];
+  const logger = new RecordingLogger();
   const loader = new HistoryLoader({
     clock,
     source,
     candles: repository,
     daily: repository,
-    logger: new RecordingLogger(),
+    logger,
     alert: (_level, message) => alerts.push(message),
     sleep: async () => undefined,
   });
-  return { loader, repository, alerts };
+  return { loader, repository, alerts, logger };
 }
 
 const DAYS = [
@@ -130,6 +131,45 @@ describe('HistoryLoader', () => {
     expect(results[0].ok).toBe(false);
     expect(alerts[0]).toContain('no daily candles');
   });
+
+  it.each([
+    [
+      { error_type: 'InputException', message: 'Historical data unavailable' },
+      'InputException: Historical data unavailable',
+    ],
+    [{ message: 'Historical data unavailable' }, 'Historical data unavailable'],
+    [{ message: 503 }, '[object Object]'],
+    [new Error('kite down'), 'kite down'],
+    ['connection closed', 'connection closed'],
+  ])(
+    'reports history rejection %p in logs and alerts',
+    async (error, reason) => {
+      const source = fakeSource(DAYS);
+      const bars = source.bars;
+      source.bars = async (symbol, ...args) => {
+        if (symbol === 'NSE:M&M') throw error;
+        return bars(symbol, ...args);
+      };
+      const { loader, alerts, logger } = setup(source);
+
+      const results = await loader.ensure(['NSE:M&M', 'NSE:TCS']);
+
+      expect(results).toEqual([
+        { symbol: 'NSE:M&M', ok: false },
+        { symbol: 'NSE:TCS', ok: true },
+      ]);
+      expect(alerts).toEqual([`History load failed for NSE:M&M: ${reason}`]);
+      expect(logger.lines).toContainEqual({
+        level: 'error',
+        message: 'History load failed',
+        fields: {
+          symbol: 'NSE:M&M',
+          reason,
+          correlationId: 'history:NSE:M&M',
+        },
+      });
+    },
+  );
 });
 
 describe('RateLimiter', () => {

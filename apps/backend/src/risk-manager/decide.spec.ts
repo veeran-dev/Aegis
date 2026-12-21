@@ -1,5 +1,7 @@
 import * as fc from 'fast-check';
 import { riskConfig } from '../config/risk';
+import { istDate } from '../clock/ist';
+import { computeCharges, ratesFor } from '../shared/charges';
 import {
   riskAccount,
   riskMarket,
@@ -76,6 +78,27 @@ describe('decideRisk', () => {
       );
 
     expect(run()).toBe(run());
+  });
+
+  it('rejects with a reported cost check when no rates exist for the IST date', () => {
+    const now = istTime('10:30:00', '2020-01-01');
+    const decision = decideRisk(
+      riskSignal(),
+      riskAccount(),
+      riskMarket({ now }),
+      riskConfig,
+      now,
+    );
+
+    expect(decision.approved).toBe(false);
+    expect(
+      decision.checks.find((check) => check.id === 'COST_TO_RISK'),
+    ).toEqual({
+      id: 'COST_TO_RISK',
+      passed: false,
+      detail: 'No cost rates are effective on 2020-01-01',
+    });
+    expect(decision.checks).toHaveLength(RISK_CHECKS.length + 1);
   });
 
   it('does not mutate its inputs', () => {
@@ -201,6 +224,17 @@ describe('risk invariants (property based)', () => {
         expect(
           decision.quantity * signal.entry * riskConfig.marginFactor,
         ).toBeLessThanOrEqual(acct.availableMargin * tolerance);
+        const entryValue = decision.quantity * signal.entry;
+        const exitValue =
+          decision.quantity * Math.max(signal.t2, signal.stopLoss);
+        const charges = computeCharges(
+          signal.side === 'BUY' ? entryValue : exitValue,
+          signal.side === 'BUY' ? exitValue : entryValue,
+          ratesFor(istDate(NOW)),
+        ).total;
+        expect(charges / (decision.quantity * risk)).toBeLessThanOrEqual(
+          riskConfig.maxCostToRiskR + 1e-9,
+        );
         expect(acct.killSwitch).toBe(false);
         expect(acct.tradesToday).toBeLessThan(riskConfig.maxTradesPerDay);
         expect(decision.checks.every((c) => c.passed)).toBe(true);

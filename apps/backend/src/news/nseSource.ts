@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { Announcement } from '../types/news';
 import type { AnnouncementSource } from './ports';
 import { createHash } from 'node:crypto';
+import { newsConfig } from '../config/news';
 
 const HOME = 'https://www.nseindia.com';
 const API = `${HOME}/api/corporate-announcements?index=equities`;
@@ -10,7 +11,6 @@ const HEADERS = {
   accept: 'application/json, text/plain, */*',
   referer: `${HOME}/companies-listing/corporate-filings-announcements`,
 };
-const FETCH_TIMEOUT_MS = 15_000;
 const IST_OFFSETS = { hours: 5, minutes: 30 };
 const MONTHS = [
   'jan',
@@ -91,28 +91,59 @@ export class NseAnnouncementSource implements AnnouncementSource {
     if (!this.cookie) await this.refreshCookie();
     let response = await this.get();
     if (response.status === 401 || response.status === 403) {
+      await response.body?.cancel();
       await this.refreshCookie();
       response = await this.get();
     }
-    if (!response.ok) throw new Error(`NSE returned HTTP ${response.status}`);
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`NSE returned HTTP ${response.status}`);
+    }
     return parseNseAnnouncements(await response.json());
   }
 
   private get(): Promise<Response> {
-    return fetch(API, {
-      headers: { ...HEADERS, cookie: this.cookie },
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    return this.request(API, 'announcements', {
+      ...HEADERS,
+      cookie: this.cookie,
     });
   }
 
   private async refreshCookie(): Promise<void> {
-    const response = await fetch(HOME, {
-      headers: HEADERS,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
+    const response = await this.request(HOME, 'session', HEADERS);
+    // The home-page body is not needed, but must be released before the API call.
+    await response.body?.cancel();
+    if (!response.ok) {
+      throw new Error(`NSE session returned HTTP ${response.status}`);
+    }
     this.cookie = response.headers
       .getSetCookie()
       .map((value) => value.split(';')[0])
       .join('; ');
+    if (!this.cookie) throw new Error('NSE session returned no cookies');
+  }
+
+  private async request(
+    url: string,
+    stage: 'session' | 'announcements',
+    headers: Record<string, string>,
+  ): Promise<Response> {
+    try {
+      return await fetch(url, {
+        headers,
+        signal: AbortSignal.timeout(newsConfig.fetchTimeoutMs),
+      });
+    } catch (error) {
+      const reason =
+        typeof error === 'object' &&
+        error !== null &&
+        'name' in error &&
+        error.name === 'TimeoutError'
+          ? `timed out after ${newsConfig.fetchTimeoutMs}ms`
+          : `failed: ${error instanceof Error ? error.message : String(error)}`;
+      const failure = new Error(`NSE ${stage} request ${reason}`);
+      Object.defineProperty(failure, 'cause', { value: error });
+      throw failure;
+    }
   }
 }

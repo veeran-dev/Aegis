@@ -1,24 +1,37 @@
-import { instrumentConfig, type InstrumentConfig } from '../config/instruments';
+import { getReferenceData, type ReferenceData } from '../config/referenceData';
 import type { EventCalendar, NewsScoreProvider, SectorProvider } from './ports';
 
-/** Sectors from `config/instruments.ts`. */
+/** Sectors from the validated reference snapshot. */
 export class ConfigSectors implements SectorProvider {
-  constructor(private readonly config: InstrumentConfig = instrumentConfig) {}
+  constructor(
+    private readonly config: Pick<
+      ReferenceData,
+      'sectors'
+    > = getReferenceData(),
+  ) {}
 
   sectorOf(symbol: string): string | undefined {
     return this.config.sectors[symbol];
   }
 }
 
-/** Scheduled events from `config/instruments.ts`. */
+/** Scheduled events from the validated reference snapshot. */
 export class ConfigEventCalendar implements EventCalendar {
-  constructor(private readonly config: InstrumentConfig = instrumentConfig) {}
+  constructor(
+    private readonly config: Pick<ReferenceData, 'events'> = getReferenceData(),
+  ) {}
 
-  eventWithin(now: Date, minutes: number) {
+  eventWithin(now: Date, minutes: number, symbol: string) {
     const limit = now.getTime() + minutes * 60_000;
     return this.config.events.find((event) => {
       const at = Date.parse(event.at);
-      return at >= now.getTime() && at <= limit;
+      return (
+        (event.scope === undefined ||
+          event.scope === 'ALL' ||
+          event.scope === symbol) &&
+        at >= now.getTime() &&
+        at <= limit
+      );
     });
   }
 }

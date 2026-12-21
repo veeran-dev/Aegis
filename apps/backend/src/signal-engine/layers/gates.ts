@@ -1,6 +1,6 @@
 import { istMinutesOfDay, parseHhmm } from '../../clock/ist';
 import { rules, type RulesConfig } from '../../config/rules';
-import type { ScheduledEvent } from '../../config/instruments';
+import type { ScheduledEvent } from '../../config/referenceData';
 import type { FeedState } from '../../types/core';
 import type { RuleResult } from '../../types/signal';
 import { allRequiredPassed, fmt, rule } from '../rule';

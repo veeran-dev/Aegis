@@ -68,8 +68,12 @@ export class HistoryLoader {
         for (const spec of INTRADAY) await this.loadIntraday(symbol, spec);
         results.push({ symbol, ok: true });
       } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        this.deps.logger.error('History load failed', { symbol, reason });
+        const reason = describeHistoryError(error);
+        this.deps.logger.error('History load failed', {
+          symbol,
+          reason,
+          correlationId: `history:${symbol}`,
+        });
         this.deps.alert(
           'error',
           `History load failed for ${symbol}: ${reason}`,
@@ -136,6 +140,21 @@ export class HistoryLoader {
     }
     await this.deps.candles.upsert(candles);
   }
+}
+
+function describeHistoryError(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'message' in error &&
+    typeof error.message === 'string'
+  ) {
+    return 'error_type' in error && typeof error.error_type === 'string'
+      ? `${error.error_type}: ${error.message}`
+      : error.message;
+  }
+  return String(error);
 }
 
 function toCandle(

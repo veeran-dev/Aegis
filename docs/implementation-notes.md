@@ -89,7 +89,7 @@ sectors and the event calendar are static config (`config/instruments.ts`).
 ## Risk manager (M4)
 - **All checks always run**; a rejection lists every failed check, and `QTY_POSITIVE` is the last one.
   Checks: KILL_SWITCH, DAILY_LOSS_LIMIT, MAX_TRADES_DAY, MAX_OPEN_POSITIONS, ONE_POSITION_PER_SYMBOL,
-  LOSS_STREAK, TIME_WINDOW, STOP_LOSS_PRESENT, MIN/MAX_STOP_DISTANCE, MIN_REWARD_RISK, RISK_PER_TRADE,
+  LOSS_STREAK, TIME_WINDOW, STOP_LOSS_PRESENT, MIN/MAX_STOP_DISTANCE, MIN_REWARD_RISK, COST_TO_RISK, RISK_PER_TRADE,
   MAX_POSITION_VALUE, MARGIN_AVAILABLE, PRICE_SANITY, SPREAD_CHECK, DEPTH_CHECK, CIRCUIT_CHECK,
   ASM_GSM, HIGH_IMPACT_NEWS, SIGNAL_FRESH, COOLDOWN, FEED_HEALTH.
 - **Added beyond the spec table:** `DEPTH_CHECK` (the depth half of rule F5, which needs the quantity

@@ -19,7 +19,7 @@ import {
   ConfigSectors,
   NeutralNews,
 } from './staticInputs';
-import type { SectorProvider, TickSizeProvider } from './ports';
+import type { EventCalendar, SectorProvider, TickSizeProvider } from './ports';
 
 const INDEX = 'NSE:NIFTY 50';
 const TCS = 'NSE:TCS';
@@ -46,7 +46,11 @@ const snap = (
 });
 
 function harness(
-  options: { sectors?: SectorProvider; stocks?: string[] } = {},
+  options: {
+    sectors?: SectorProvider;
+    stocks?: string[];
+    calendar?: EventCalendar;
+  } = {},
 ) {
   const clock = new SimClock(istAt('08:30:00'));
   const logger = new RecordingLogger();
@@ -64,7 +68,7 @@ function harness(
     news: new NeutralNews(),
     tickSizes: fixedTick,
     sectors: options.sectors ?? new ConfigSectors(),
-    events: new ConfigEventCalendar(),
+    events: options.calendar ?? new ConfigEventCalendar(),
     logger,
     newId: () => `sig-${++counter}`,
   });
@@ -180,6 +184,42 @@ function closeCandle(
 }
 
 describe('SignalEngine', () => {
+  it('applies G7 only to the symbol of a scoped event', () => {
+    const h = harness({
+      calendar: new ConfigEventCalendar({
+        events: [
+          {
+            name: 'TCS results',
+            at: '2026-12-17T11:10:00+05:30',
+            scope: TCS,
+          },
+        ],
+      }),
+    });
+    openDay(h);
+    closeCandle(
+      h,
+      '11:00',
+      { [TCS]: pullbackWindow(TCS), [INFY]: pullbackWindow(INFY) },
+      { quarter: true },
+    );
+    expect(
+      h.ofType('signal.created').map((event) => event.payload.symbol),
+    ).toEqual([INFY]);
+    const tcs = h
+      .ofType('rule.evaluated')
+      .find(
+        (event) =>
+          event.payload.symbol === TCS &&
+          event.payload.ts.getTime() === istAt('11:00:00').getTime(),
+      );
+    expect(tcs?.payload.results).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: 'G7', passed: false }),
+      ]),
+    );
+  });
+
   it('emits a complete signal with correlationId, and rule.evaluated for every stock', () => {
     const h = harness();
     openDay(h);

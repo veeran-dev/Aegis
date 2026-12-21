@@ -9,6 +9,7 @@ import { MemoryCandleRepository } from '../market-data/candleRepository';
 import { loadCircuits, type CircuitSource } from './circuits';
 import { scheduleDay } from './daySchedule';
 import { createTradingSystem } from './tradingSystem';
+import type { ReferenceData } from '../config/referenceData';
 
 const circuits: CircuitSource = {
   circuitLimits: async () => ({
@@ -20,6 +21,7 @@ const circuits: CircuitSource = {
 function setup(
   at = '08:50:00',
   instruments?: Parameters<typeof createTradingSystem>[0]['instruments'],
+  referenceData?: ReferenceData,
 ) {
   const clock = new SimClock(istTime(at));
   const logger = new RecordingLogger();
@@ -30,6 +32,7 @@ function setup(
     logger,
     mode: 'paper',
     watchlist: ['NSE:TCS'],
+    referenceData,
     candles,
     history: { bars: async () => [], minuteBars: async () => [] },
     instruments,
@@ -44,6 +47,31 @@ function setup(
 }
 
 describe('createTradingSystem', () => {
+  it('emits reference warnings when the day starts', async () => {
+    const { system, logger } = setup('08:50:00', undefined, {
+      sectors: {},
+      events: [],
+      asmGsm: { asOf: '1970-01-01', symbols: [] },
+    });
+    const alerts: string[] = [];
+    system.hub.forModule('orchestrator').on('system.alert', (event) => {
+      if (event.payload.level === 'warn') alerts.push(event.payload.message);
+    });
+    await system.startDay();
+    expect(alerts).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('Missing sector'),
+        expect.stringContaining('ASM/GSM reference data'),
+        expect.stringContaining('No ALL-scope'),
+      ]),
+    );
+    for (const message of alerts) {
+      expect(logger.lines).toContainEqual(
+        expect.objectContaining({ level: 'warn', message }),
+      );
+    }
+  });
+
   it('loads the instrument master before starting and does not reload during the day', async () => {
     const listInstruments = jest.fn().mockResolvedValue([
       {

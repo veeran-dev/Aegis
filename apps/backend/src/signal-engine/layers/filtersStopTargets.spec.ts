@@ -4,6 +4,7 @@ import { directionOf } from '../../shared/direction';
 import { runFilters, type FilterInput } from './filters';
 import { computeStop } from './stop';
 import { computeTargets } from './targets';
+import { ConfigSectors } from '../staticInputs';
 
 const LONG = directionOf('BUY');
 const SHORT = directionOf('SELL');
@@ -129,6 +130,21 @@ describe('Layer 4: filters F1-F8', () => {
       outcome(filterInput({ sector, openSectors: new Set(open) }), 'F6')
         ?.passed,
     ).toBe(expected);
+  });
+
+  it('F6 blocks another BANK position using the loaded reference sectors', () => {
+    const sectors = new ConfigSectors();
+    const openSector = sectors.sectorOf('NSE:HDFCBANK');
+    expect(openSector).toBe('BANK');
+    expect(
+      outcome(
+        filterInput({
+          sector: sectors.sectorOf('NSE:ICICIBANK'),
+          openSectors: new Set(openSector ? [openSector] : []),
+        }),
+        'F6',
+      )?.passed,
+    ).toBe(false);
   });
 
   it.each([

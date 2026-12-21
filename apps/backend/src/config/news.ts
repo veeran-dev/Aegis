@@ -2,6 +2,7 @@ import { deepFreeze } from './deepFreeze';
 
 export const newsConfig = deepFreeze({
   pollIntervalMs: 150_000,
+  fetchTimeoutMs: 15_000,
   llm: {
     /** Overridable with ANTHROPIC_MODEL. */
     model: 'claude-haiku-4-5',

@@ -119,13 +119,41 @@ Thresholds live in `apps/backend/src/config/`. They are code, so change them wit
 | File | What to do |
 |---|---|
 | `risk.ts` | **Set your real numbers.** Capital, risk per trade (default 1%), max open positions (2), max trades per day (5), daily loss limit (2%), losing-streak limit (3), entry window, stop distance limits, minimum reward:risk. The shipped values are placeholders. **Only a human should edit this file; never loosen it casually.** |
-| `restricted.ts` | The NSE ASM/GSM surveillance list. Currently empty. Copy the current list from NSE and review it every day; the risk manager rejects these symbols |
-| `instruments.ts` | Tick-size overrides (default 0.05), the symbol-to-sector map (used by the sector-concentration filter) and scheduled events such as RBI policy days (the system skips trading around them). Currently empty |
+| `instruments.ts` | The regime index and optional tick-size overrides. See the instrument master and previous-close fallback for tick sizes |
 | `rules.ts` | Every strategy parameter (times, ORB size limits, volume ratios, RSI limits, ATR stop multiples). Change one thing at a time and judge it from the dashboard |
 | `costs.ts` | Brokerage, STT, exchange, SEBI, stamp duty and GST rates used by analytics. **Verify against your broker's charges page**; add a new dated entry rather than editing old ones |
 | `execution.ts` | Entry order protection (0.1%), stop retries, paper slippage (1 tick), breakeven offset |
 | `news.ts` | Poll interval, model settings, 90-minute decay, routine-filing keywords |
 | `market.ts` | Session times, candle settings, history sizes |
+
+### Reference data
+
+Maintain the versioned JSON files in `apps/backend/data-ref/` before starting
+the trading pipeline. They are read once per process; restart after changes.
+Invalid or missing files prevent the enabled pipeline from starting.
+
+- `sectors.json` maps `NSE:SYMBOL` to a nonempty sector name. The 12 practice
+  stocks are seeded; verify them and add every watchlist stock. Unknown sectors
+  still pass F6, so a missing-sector warning requires attention.
+- `events.json` is an array such as
+  `[{"name":"RBI policy","at":"2026-12-17T10:00:00+05:30","scope":"ALL"}]`.
+  Enter RBI MPC and Union Budget dates from official calendars, and watchlist
+  results dates from the NSE calendar. Use the `+05:30` offset. `ALL` (also the
+  default when scope is omitted) pauses all symbols; `NSE:SYMBOL` pauses only
+  that symbol. G7 applies in the 15 minutes up to and including the event.
+- `asm-gsm.json` contains, for example,
+  `{"asOf":"2026-12-17","symbols":["NSE:EXAMPLE"]}`. Refresh it from the
+  official NSE ASM/GSM surveillance lists each morning; `asOf` is the IST date
+  of the list. The shipped empty list and old date are placeholders, not a
+  statement that no securities are restricted.
+
+The day-start logs and `system.alert` warn about missing sectors, stale or
+future-dated ASM/GSM data, and no market-wide event in the next 30 days.
+The previous trading day comes from freshly loaded Nifty daily history, including
+exchange holidays. If history is unavailable, the system warns and falls back
+to the previous weekday, which may also warn on an exchange holiday. These are
+warnings, not trading blocks; review the data rather than relying on them as a
+complete exchange calendar.
 
 ## 5. A trading day, step by step
 
@@ -315,6 +343,11 @@ Key database tables: `market_ticks`, `candles`, `indicator_snapshots`, `levels_d
 |---|---|
 | `/health` shows `enabled: false` | `TRADING_ENABLED` is not `true` in `.env`. Fix and restart |
 | `running: false` after login | The day starts only when the feed first reports `connected`. Check `/market-data/status`; check logs for "Trading day failed to start" |
+| Trading day fails with `column "short_id" does not exist` | Apply pending migrations with `npm run migrate` from `apps/backend`; migration 008 adds the persisted broker-tag mapping. The next feed connection retries day startup. A restart loses the in-memory paper order book |
+| "History load failed" for a symbol | The log and alert include Kite's error message and error type when supplied. Check the historical data subscription, session and connection; do not assume the symbol is invalid |
+| "Announcement fetch failed" | NSE polling failed, not trading startup or the LLM call. `NSE session request` identifies the homepage cookie request; `NSE announcements request` identifies the API request. Each times out after `newsConfig.fetchTimeoutMs` (15 seconds); polling retries on the next 150-second interval without blocking trading. Check NSE reachability from the backend host and any HTTP errors. Missing news does not mean no adverse announcements exist |
+| ASM/GSM `asOf 1970-01-01` or no ALL-scope event warning | Reference data still contains placeholders. Maintain `data-ref/asm-gsm.json` from official surveillance lists and `data-ref/events.json` from verified calendars; do not invent dates or events just to silence warnings |
+| Kite stream heartbeat timed out | No WebSocket message arrived for over 30 seconds. The stream reconnects automatically; check the connection and market-data status if it repeats. This is separate from database migration failures |
 | Backend fails at start with "Invalid environment" | A required variable is missing or invalid (for example `DATABASE_URL`). The message names the variable, never its value |
 | "Only TRADING_MODE=paper is supported" | You set another mode. Use `paper` |
 | Signals appear but are all rejected for the circuit check | Circuit limits did not load (Kite quote error or not logged in). Look for "Circuit limits could not be loaded"; log in again and restart |
@@ -331,7 +364,7 @@ Key database tables: `market_ticks`, `candles`, `indicator_snapshots`, `levels_d
 - Paper only; no live broker yet.
 - A backend restart in the middle of the day **loses open paper positions** (the kill switch and daily state survive).
 - No manual kill-switch endpoint.
-- Reference data (ASM/GSM, sectors, events, tick sizes) is empty until you fill it in.
+- ASM/GSM and events are empty placeholders until you fill them in; verify and maintain the seeded sectors.
 - News: NSE only, no BSE feed; market cap and revenue are not yet passed into the prompt.
 - Analytics: no signal-funnel view, trade-replay chart or backtest runs yet.
 - Paper fills come from tick prices with fixed slippage. They ignore queue position and market impact, so real results will be somewhat worse.

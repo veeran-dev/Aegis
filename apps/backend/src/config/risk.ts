@@ -10,6 +10,8 @@ export const riskConfig = deepFreeze({
   capital: 200_000,
   riskPerTradePct: 0.01,
   maxPositionValuePct: 0.25,
+  /** Reject a trade whose estimated round-trip charges exceed this fraction of its risk (R). 0.15 = 15% of R. */
+  maxCostToRiskR: 0.15,
   /** Required margin per rupee of position value (MIS leverage assumption). */
   marginFactor: 0.2,
   maxOpenPositions: 2,

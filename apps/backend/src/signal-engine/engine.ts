@@ -335,7 +335,7 @@ export class SignalEngine {
           feed: this.feed,
           tradesToday: this.tradesToday,
           maxTradesPerDay: this.maxTrades,
-          upcomingEvent: this.deps.events.eventWithin(snapshot.ts, 15),
+          upcomingEvent: this.deps.events.eventWithin(snapshot.ts, 15, symbol),
           niftyChange15mPct: this.niftyChange15mPct,
           niftyShockActive: snapshot.ts.getTime() < this.shockUntil,
         },

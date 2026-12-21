@@ -1,4 +1,5 @@
 import { riskConfig } from '../config/risk';
+import { computeCharges, ratesFor } from '../shared/charges';
 import {
   riskAccount,
   riskMarket,
@@ -12,6 +13,7 @@ import {
   RISK_CHECKS,
   asmGsm,
   circuitCheck,
+  costToRisk,
   dailyLossLimit,
   depthCheck,
   feedHealthy,
@@ -280,6 +282,104 @@ describe('STOP_LOSS_PRESENT / stop distance / reward-risk', () => {
     expect(passes(minRewardRisk, { signal: { ...sell, t2: 1_020 } })).toBe(
       false,
     );
+  });
+
+  it.each([
+    [{ t2: 1_012 }, 'reward/risk 1.50 >= 1.5; blended 1.25R'],
+    [
+      { side: 'SELL' as const, stopLoss: 1_008, riskPerShare: 8, t2: 984 },
+      'reward/risk 2.00 >= 1.5; blended 1.50R',
+    ],
+  ])(
+    'reports blended reward without changing the T2 gate',
+    (signal, detail) => {
+      expect(minRewardRisk(input({ signal }))).toMatchObject({
+        passed: true,
+        detail,
+      });
+    },
+  );
+});
+
+describe('COST_TO_RISK', () => {
+  it.each([
+    [300, 0.003, false],
+    [300, 0.006, false],
+    [1_500, 0.003, false],
+    [1_500, 0.012, true],
+    [3_000, 0.003, false],
+    [3_000, 0.006, false],
+  ])(
+    'entry %s with stop fraction %s -> passed=%s',
+    (entry, fraction, expected) => {
+      const risk = entry * fraction;
+      const check = costToRisk(
+        input({
+          signal: {
+            entry,
+            stopLoss: entry - risk,
+            riskPerShare: risk,
+            t2: entry + 2 * risk,
+          },
+          account: { capital: 200_000 },
+        }),
+      );
+
+      expect(check.passed).toBe(expected);
+      expect(check.detail).toMatch(/charges ₹[\d.]+, risk ₹[\d.]+, [\d.]+R/);
+    },
+  );
+
+  it('passes at exactly the configured limit and rejects just above it', () => {
+    const charges = computeCharges(
+      50_000,
+      50_800,
+      ratesFor('2026-12-17'),
+    ).total;
+    const exactRisk = charges / (50 * riskConfig.maxCostToRiskR);
+    const check = (risk: number) =>
+      costToRisk(
+        input({
+          signal: { stopLoss: 1_000 - risk, riskPerShare: risk, t2: 1_016 },
+        }),
+      );
+
+    expect(charges / (50 * exactRisk)).toBeCloseTo(0.15, 12);
+    expect(check(exactRisk).passed).toBe(true);
+    expect(check(exactRisk - 0.001).passed).toBe(false);
+  });
+
+  it('uses the larger exit value and the correct buy and sell legs for shorts', () => {
+    const signal = {
+      side: 'SELL' as const,
+      stopLoss: 1_012,
+      riskPerShare: 12,
+      t2: 976,
+    };
+    const check = costToRisk(input({ signal }));
+    const charges = computeCharges(
+      50 * 1_012,
+      50 * 1_000,
+      ratesFor('2026-12-17'),
+    ).total;
+
+    expect(check.detail).toContain(`charges ₹${charges.toFixed(2)}`);
+    expect(check.detail).toContain(`risk ₹600.00`);
+    expect(check.passed).toBe(true);
+  });
+
+  it('uses the IST date rather than the UTC date for the rates', () => {
+    const check = costToRisk(
+      input({ market: { now: new Date('2024-09-30T20:00:00.000Z') } }),
+    );
+
+    expect(check.passed).toBe(true);
+  });
+
+  it('rejects invalid prices and zero-sized positions', () => {
+    expect(passes(costToRisk, { signal: { t2: Number.NaN } })).toBe(false);
+    expect(passes(costToRisk, { account: { availableMargin: 0 } })).toBe(false);
+    expect(passes(costToRisk, { signal: { stopLoss: 1_000 } })).toBe(false);
   });
 });
 

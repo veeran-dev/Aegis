@@ -1,5 +1,11 @@
-import { istMinutesOfDay, parseHhmm } from '../clock/ist';
+import { istDate, istMinutesOfDay, parseHhmm } from '../clock/ist';
 import type { RiskConfig } from '../config/risk';
+import { rules } from '../config/rules';
+import {
+  computeCharges,
+  MissingCostRatesError,
+  ratesFor,
+} from '../shared/charges';
 import type { AccountState, RiskCheckResult } from '../types/risk';
 import type { Signal } from '../types/signal';
 import type { MarketView } from './ports';
@@ -132,10 +138,52 @@ export const minRewardRisk: RiskCheck = ({ signal, cfg, size }) => {
   const reward =
     signal.side === 'BUY' ? signal.t2 - signal.entry : signal.entry - signal.t2;
   const ratio = size.riskPerShare > 0 ? reward / size.riskPerShare : 0;
+  const { t1ExitFrac, t1R } = rules.targets;
+  const blended = t1ExitFrac * t1R + (1 - t1ExitFrac) * ratio;
   return result(
     'MIN_REWARD_RISK',
     ratio >= cfg.minRewardRisk - EPSILON,
-    `reward/risk ${ratio.toFixed(2)} >= ${cfg.minRewardRisk}`,
+    `reward/risk ${ratio.toFixed(2)} >= ${
+      cfg.minRewardRisk
+    }; blended ${blended.toFixed(2)}R`,
+  );
+};
+
+export const costToRisk: RiskCheck = ({ signal, market, cfg, size }) => {
+  const { entry, stopLoss, t2, side } = signal;
+  const risk = size.quantity * size.riskPerShare;
+  if (
+    ![entry, stopLoss, t2, size.quantity, risk].every(Number.isFinite) ||
+    entry <= 0 ||
+    stopLoss <= 0 ||
+    t2 <= 0 ||
+    size.quantity <= 0 ||
+    risk <= 0
+  ) {
+    return result('COST_TO_RISK', false, 'invalid prices, quantity, or risk');
+  }
+  const entryValue = size.quantity * entry;
+  const exitValue = size.quantity * Math.max(t2, stopLoss);
+  const buyValue = side === 'BUY' ? entryValue : exitValue;
+  const sellValue = side === 'BUY' ? exitValue : entryValue;
+  let charges: number;
+  try {
+    charges = computeCharges(
+      buyValue,
+      sellValue,
+      ratesFor(istDate(market.now)),
+    ).total;
+  } catch (error) {
+    if (!(error instanceof MissingCostRatesError)) throw error;
+    return result('COST_TO_RISK', false, error.message);
+  }
+  const ratio = charges / risk;
+  return result(
+    'COST_TO_RISK',
+    Number.isFinite(ratio) && ratio <= cfg.maxCostToRiskR + EPSILON,
+    `charges ₹${charges.toFixed(2)}, risk ₹${risk.toFixed(2)}, ${ratio.toFixed(
+      4,
+    )}R <= ${cfg.maxCostToRiskR}R`,
   );
 };
 
@@ -306,6 +354,7 @@ export const RISK_CHECKS: readonly RiskCheck[] = [
   minStopDistance,
   maxStopDistance,
   minRewardRisk,
+  costToRisk,
   riskPerTrade,
   maxPositionValue,
   marginAvailable,

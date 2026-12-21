@@ -1,5 +1,6 @@
 import type { Bus } from '../bus/bus';
-import { restrictedConfig, type RestrictedConfig } from '../config/restricted';
+import { getReferenceData } from '../config/referenceData';
+import type { RestrictedConfig } from '../config/restricted';
 import type { Quote, QuoteProvider, RestrictedList } from './ports';
 
 /**
@@ -50,9 +51,13 @@ export class TickQuoteCache implements QuoteProvider {
   }
 }
 
-/** ASM/GSM membership from `config/restricted.ts`. */
+/** ASM/GSM membership from the validated reference snapshot. */
 export class ConfigRestrictedList implements RestrictedList {
-  constructor(private readonly config: RestrictedConfig = restrictedConfig) {}
+  constructor(
+    private readonly config: RestrictedConfig = {
+      asmGsm: getReferenceData().asmGsm.symbols,
+    },
+  ) {}
 
   isRestricted(symbol: string): boolean {
     return this.config.asmGsm.includes(symbol);

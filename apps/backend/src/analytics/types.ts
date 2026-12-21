@@ -1,4 +1,7 @@
 import type { Regime, Side, TradingMode } from '../types/core';
+import type { CostBreakdown } from '../shared/charges';
+
+export type { CostBreakdown } from '../shared/charges';
 
 export type TimeBucket =
   | '09:30-10:00'
@@ -19,16 +22,6 @@ export type NewsBucket =
 
 /** Whether the trade went with the market (Nifty regime), against it, or in a flat market. */
 export type MarketAlignment = 'WITH' | 'AGAINST' | 'SIDEWAYS';
-
-export interface CostBreakdown {
-  brokerage: number;
-  stt: number;
-  exchangeTxn: number;
-  sebiFee: number;
-  stampDuty: number;
-  gst: number;
-  total: number;
-}
 
 export interface TradeFact {
   positionId: string;
