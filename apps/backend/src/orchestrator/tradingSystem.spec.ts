@@ -1,3 +1,4 @@
+import type { MinuteBar } from '../market-data/backfill';
 import { SimClock } from '../clock/simClock';
 import { istTime } from '../../test/factories/risk';
 import { kiteTickEvent } from '../../test/factories/tick';
@@ -251,5 +252,89 @@ describe('scheduleDay', () => {
     clock.advanceBy(7 * 60 * 60_000);
 
     expect(fired).toEqual([]);
+  });
+});
+
+describe('startDay wiring (regression: stocks stuck DISABLED)', () => {
+  it('enables a stock whose levels were computed during startDay', async () => {
+    const clock = new SimClock(istTime('08:50:00'));
+    const day = 24 * 60 * 60_000;
+    const bars = async (
+      _symbol: string,
+      interval: string,
+      from: Date,
+      to: Date,
+    ) => {
+      const out: MinuteBar[] = [];
+      if (interval !== 'day') {
+        const step =
+          (interval === '15minute' ? 15 : interval === '5minute' ? 5 : 1) *
+          60_000;
+        const firstDay = Math.floor(from.getTime() / day) * day;
+        for (let d = firstDay; d < to.getTime(); d += day) {
+          const open = d + (3 * 60 + 45) * 60_000; // 09:15 IST
+          const close = d + 10 * 60 * 60_000; // 15:30 IST
+          for (let t = open; t < close; t += step) {
+            if (t < from.getTime() || t >= to.getTime()) continue;
+            const i = out.length;
+            out.push({
+              start: new Date(t),
+              open: 100 + (i % 7) * 0.1,
+              high: 101 + (i % 7) * 0.1,
+              low: 99 + (i % 7) * 0.1,
+              close: 100.5 + (i % 7) * 0.1,
+              volume: 10_000,
+            });
+          }
+        }
+        return out;
+      }
+      for (let t = from.getTime(); t < to.getTime(); t += day) {
+        const i = out.length;
+        out.push({
+          start: new Date(t),
+          open: 100 + i * 0.1,
+          high: 102 + i * 0.1,
+          low: 98 + i * 0.1,
+          close: 101 + i * 0.1,
+          volume: 1_000_000,
+        });
+      }
+      return out;
+    };
+    const system = createTradingSystem({
+      clock,
+      logger: new RecordingLogger(),
+      mode: 'paper',
+      watchlist: ['NSE:TCS'],
+      candles: new MemoryCandleRepository(),
+      history: { bars, minuteBars: async () => [] },
+      instruments: {
+        listInstruments: async () => [
+          { symbol: 'NSE:TCS', instrumentToken: 1, tickSize: 0.1, lotSize: 1 },
+          {
+            symbol: 'NSE:NIFTY 50',
+            instrumentToken: 2,
+            tickSize: 0.05,
+            lotSize: 1,
+          },
+        ],
+      },
+      snapshotStore: new MemorySnapshotStore(),
+      levelsStore: new MemoryLevelsStore(),
+      dailyStateStore: new MemoryDailyStateStore(),
+      circuits,
+      sleep: async () => undefined,
+      newId: () => 'id',
+    });
+    const levelsReady: string[][] = [];
+    system.hub.forModule('orchestrator').on('levels.ready', (e) => {
+      levelsReady.push(e.payload.map((l) => l.symbol));
+    });
+
+    await system.startDay();
+
+    expect(levelsReady.at(-1)).toContain('NSE:TCS');
+    expect(system.signals.stateOf('NSE:TCS')?.state).toBe('IDLE');
   });
 });

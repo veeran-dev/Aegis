@@ -6,11 +6,19 @@ import { newsConfig } from '../config/news';
 
 const HOME = 'https://www.nseindia.com';
 const API = `${HOME}/api/corporate-announcements?index=equities`;
+/**
+ * NSE's bot protection tends to stall (not reject) requests that do not look
+ * like a browser, which shows up as timeouts. Send ordinary browser headers.
+ */
 const HEADERS = {
-  'user-agent': 'Mozilla/5.0 (compatible; trading-news/1.0)',
+  'user-agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   accept: 'application/json, text/plain, */*',
+  'accept-language': 'en-US,en;q=0.9',
   referer: `${HOME}/companies-listing/corporate-filings-announcements`,
 };
+/** NSE session cookies are short-lived; start a new session after this. */
+const SESSION_MAX_AGE_MS = 4 * 60_000;
 const IST_OFFSETS = { hours: 5, minutes: 30 };
 const MONTHS = [
   'jan',
@@ -83,44 +91,83 @@ export function parseNseAnnouncements(json: unknown): Announcement[] {
   return announcements;
 }
 
-/** NSE corporate announcements. NSE needs a session cookie from the home page. */
+/**
+ * NSE corporate announcements. NSE needs session cookies from a page visit;
+ * they expire within minutes and responses may rotate them. The cookie jar is
+ * updated from every response, the session is renewed when it gets old, and
+ * it is dropped after ANY failure so a stale cookie is never reused forever
+ * (which turned one timeout into a timeout on every later poll).
+ */
 export class NseAnnouncementSource implements AnnouncementSource {
-  private cookie = '';
+  private jar = new Map<string, string>();
+  private sessionAt = 0;
+
+  constructor(private readonly now: () => number = () => performance.now()) {}
 
   async fetch(): Promise<Announcement[]> {
-    if (!this.cookie) await this.refreshCookie();
-    let response = await this.get();
-    if (response.status === 401 || response.status === 403) {
-      await response.body?.cancel();
-      await this.refreshCookie();
-      response = await this.get();
+    try {
+      if (!this.hasFreshSession()) await this.refreshCookie();
+      let response = await this.get();
+      if (response.status === 401 || response.status === 403) {
+        await response.body?.cancel();
+        await this.refreshCookie();
+        response = await this.get();
+      }
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`NSE returned HTTP ${response.status}`);
+      }
+      return parseNseAnnouncements(await response.json());
+    } catch (error) {
+      this.resetSession();
+      throw error;
     }
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new Error(`NSE returned HTTP ${response.status}`);
-    }
-    return parseNseAnnouncements(await response.json());
   }
 
-  private get(): Promise<Response> {
-    return this.request(API, 'announcements', {
+  private hasFreshSession(): boolean {
+    return (
+      this.jar.size > 0 && this.now() - this.sessionAt < SESSION_MAX_AGE_MS
+    );
+  }
+
+  private resetSession(): void {
+    this.jar.clear();
+    this.sessionAt = 0;
+  }
+
+  private async get(): Promise<Response> {
+    const response = await this.request(API, 'announcements', {
       ...HEADERS,
-      cookie: this.cookie,
+      cookie: this.cookieHeader(),
     });
+    this.absorbCookies(response);
+    return response;
   }
 
   private async refreshCookie(): Promise<void> {
+    this.resetSession();
     const response = await this.request(HOME, 'session', HEADERS);
     // The home-page body is not needed, but must be released before the API call.
     await response.body?.cancel();
     if (!response.ok) {
       throw new Error(`NSE session returned HTTP ${response.status}`);
     }
-    this.cookie = response.headers
-      .getSetCookie()
-      .map((value) => value.split(';')[0])
-      .join('; ');
-    if (!this.cookie) throw new Error('NSE session returned no cookies');
+    this.absorbCookies(response);
+    if (this.jar.size === 0) throw new Error('NSE session returned no cookies');
+    this.sessionAt = this.now();
+  }
+
+  private absorbCookies(response: Response): void {
+    for (const header of response.headers.getSetCookie()) {
+      const pair = header.split(';')[0];
+      const eq = pair.indexOf('=');
+      if (eq <= 0) continue;
+      this.jar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+    }
+  }
+
+  private cookieHeader(): string {
+    return [...this.jar].map(([name, value]) => `${name}=${value}`).join('; ');
   }
 
   private async request(

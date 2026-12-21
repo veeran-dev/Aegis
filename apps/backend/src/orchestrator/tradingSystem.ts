@@ -317,9 +317,13 @@ export function createTradingSystem(deps: TradingSystemDeps) {
           return false;
         }
       });
+      // The engine must subscribe before levels.run emits `levels.ready`:
+      // the bus does not replay events, and a stock only leaves DISABLED
+      // when it sees its levels. Starting it afterwards left every stock
+      // DISABLED for the whole day.
+      signals.start(eligible, instrumentConfig.indexSymbol);
       await levels.run(symbols);
       await indicators.start(symbols);
-      signals.start(eligible, instrumentConfig.indexSymbol);
       await risk.start();
       await executor.recover();
       executor.start();

@@ -55,7 +55,8 @@ describe('NSE announcements', () => {
         if (stage === 'announcements')
           fetchMock.mockResolvedValueOnce(session());
         fetchMock.mockRejectedValueOnce(timeout);
-        if (stage === 'session') fetchMock.mockResolvedValueOnce(session());
+        // Any failure drops the session, so the next poll starts a new one.
+        fetchMock.mockResolvedValueOnce(session());
         fetchMock.mockResolvedValueOnce(new Response('[]'));
         const source = new NseAnnouncementSource();
 
@@ -89,6 +90,83 @@ describe('NSE announcements', () => {
         'NSE session returned no cookies',
       );
       expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('sends browser-like headers', async () => {
+      const fetchMock = jest
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(session())
+        .mockResolvedValueOnce(new Response('[]'));
+
+      await new NseAnnouncementSource().fetch();
+
+      const headers = fetchMock.mock.calls[1][1]?.headers as Record<
+        string,
+        string
+      >;
+      expect(headers['user-agent']).toMatch(/Chrome\//);
+      expect(headers['accept-language']).toBeDefined();
+    });
+
+    it('starts a new session after an announcements failure instead of reusing the stale cookie', async () => {
+      const fetchMock = jest
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(session())
+        .mockResolvedValueOnce(new Response(null, { status: 503 }))
+        .mockResolvedValueOnce(session())
+        .mockResolvedValueOnce(new Response('[]'));
+      const source = new NseAnnouncementSource();
+
+      await expect(source.fetch()).rejects.toThrow('NSE returned HTTP 503');
+      await expect(source.fetch()).resolves.toEqual([]);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect(fetchMock.mock.calls[2][0]).not.toContain('/api/');
+    });
+
+    it('keeps cookies rotated by API responses', async () => {
+      const rotated = new Response('[]', {
+        headers: [['set-cookie', 'session=rotated; Path=/']],
+      });
+      const fetchMock = jest
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(session())
+        .mockResolvedValueOnce(rotated)
+        .mockResolvedValueOnce(new Response('[]'));
+      const source = new NseAnnouncementSource();
+
+      await source.fetch();
+      await source.fetch();
+
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        3,
+        expect.stringContaining('/api/'),
+        expect.objectContaining({
+          headers: expect.objectContaining({ cookie: 'session=rotated' }),
+        }),
+      );
+    });
+
+    it('renews the session once it is older than 4 minutes', async () => {
+      let t = 0;
+      const fetchMock = jest
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(session())
+        .mockResolvedValueOnce(new Response('[]'))
+        .mockResolvedValueOnce(new Response('[]'))
+        .mockResolvedValueOnce(session())
+        .mockResolvedValueOnce(new Response('[]'));
+      const source = new NseAnnouncementSource(() => t);
+
+      await source.fetch();
+      t = 3 * 60_000;
+      await source.fetch();
+      t = 5 * 60_000;
+      await source.fetch();
+
+      const sessionCalls = fetchMock.mock.calls.filter(
+        ([url]) => !String(url).includes('/api/'),
+      );
+      expect(sessionCalls).toHaveLength(2);
     });
 
     it('refreshes the cookie and retries once when the API rejects the session', async () => {

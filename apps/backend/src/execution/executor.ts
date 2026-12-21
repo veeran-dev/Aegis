@@ -120,6 +120,7 @@ export class Executor {
   private chain: Promise<void> = Promise.resolve();
   private killSwitch = false;
   private closedRealized = 0;
+  private lastPnl?: { realized: number; unrealized: number };
   private lastPnlAt = Number.NEGATIVE_INFINITY;
   private stopReconcile: Cancel | undefined;
   private started = false;
@@ -1042,7 +1043,6 @@ export class Executor {
   private emitPnl(force: boolean): void {
     const now = this.deps.clock.now().getTime();
     if (!force && now - this.lastPnlAt < this.config.pnlMinIntervalMs) return;
-    this.lastPnlAt = now;
     let realized = this.closedRealized;
     let unrealized = 0;
     for (const managed of this.positions.values()) {
@@ -1051,6 +1051,17 @@ export class Executor {
       realized += pnl.realized;
       unrealized += pnl.unrealized;
     }
+    // Unchanged P&L (e.g. no open positions) is not news: skip it so the
+    // event log is not flooded with one identical row per second.
+    if (
+      !force &&
+      this.lastPnl?.realized === realized &&
+      this.lastPnl.unrealized === unrealized
+    ) {
+      return;
+    }
+    this.lastPnlAt = now;
+    this.lastPnl = { realized, unrealized };
     this.deps.bus.emit('pnl.updated', { realized, unrealized });
   }
 
