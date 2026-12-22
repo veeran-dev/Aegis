@@ -6,6 +6,8 @@ export type FundamentalTier = 'PASS' | 'CAUTION' | 'EXCLUDE' | 'UNSCORED';
 export interface ScanCandidate {
   symbol: string;
   sector?: string;
+  /** Business group (data-ref/groups.json), for the per-group cap. */
+  group?: string;
   prevClose?: number;
   /** Previous day's volume / average volume over the lookback. */
   relVolume?: number;

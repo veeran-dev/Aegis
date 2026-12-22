@@ -15,6 +15,26 @@ export class ConfigSectors implements SectorProvider {
   }
 }
 
+/**
+ * Sectors for the day: the universe file's industries (set each morning) with
+ * data-ref/sectors.json on top. The scanner's per-sector cap and the engine's
+ * same-sector filter (F6) then use the same names for every pick.
+ */
+export class DaySectors implements SectorProvider {
+  private day: Readonly<Record<string, string>> = {};
+
+  constructor(private readonly overrides: Readonly<Record<string, string>>) {}
+
+  /** Replaces the day's universe sectors (overrides still win). */
+  setUniverse(sectors: Readonly<Record<string, string>>): void {
+    this.day = { ...sectors };
+  }
+
+  sectorOf(symbol: string): string | undefined {
+    return this.overrides[symbol] ?? this.day[symbol];
+  }
+}
+
 /** Scheduled events from the validated reference snapshot. */
 export class ConfigEventCalendar implements EventCalendar {
   constructor(

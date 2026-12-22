@@ -25,7 +25,8 @@
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:e2e": "jest --config ./test/jest-e2e.json",
     "sim": "ts-node scripts/sim-server.ts",
-    "sim:compare": "ts-node scripts/sim-compare.ts"
+    "sim:compare": "ts-node scripts/sim-compare.ts",
+    "scanner:scorecard": "ts-node scripts/scanner-scorecard.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

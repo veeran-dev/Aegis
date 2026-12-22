@@ -132,10 +132,10 @@ describe('Layer 4: filters F1-F8', () => {
     ).toBe(expected);
   });
 
-  it('F6 blocks another BANK position using the loaded reference sectors', () => {
+  it('F6 blocks another financial-services position using the loaded reference sectors', () => {
     const sectors = new ConfigSectors();
     const openSector = sectors.sectorOf('NSE:HDFCBANK');
-    expect(openSector).toBe('BANK');
+    expect(openSector).toBe('FINANCIAL SERVICES');
     expect(
       outcome(
         filterInput({

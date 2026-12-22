@@ -139,6 +139,74 @@ describe('selectWatchlist', () => {
     );
   });
 
+  it('caps selections per business group across sectors', () => {
+    const config = {
+      ...scannerConfig,
+      topN: 3,
+      maxPerSector: 3,
+      maxPerGroup: 2,
+    };
+    const { selected, candidates } = selectWatchlist(
+      [
+        candidate('NSE:ADANIENT', {
+          sector: 'METALS',
+          group: 'ADANI',
+          relVolume: 3,
+        }),
+        candidate('NSE:ADANIENSOL', {
+          sector: 'POWER',
+          group: 'ADANI',
+          relVolume: 2.9,
+        }),
+        candidate('NSE:AMBUJACEM', {
+          sector: 'CEMENT',
+          group: 'ADANI',
+          relVolume: 2.8,
+        }),
+        candidate('NSE:HAL', { sector: 'CAPITAL GOODS', relVolume: 1 }),
+      ],
+      config,
+    );
+    expect(selected).toEqual(['NSE:ADANIENT', 'NSE:ADANIENSOL', 'NSE:HAL']);
+    expect(
+      candidates.find((c) => c.symbol === 'NSE:AMBUJACEM')?.skippedReason,
+    ).toBe('group ADANI already has 2');
+  });
+
+  it('the sector cap is checked before the group cap', () => {
+    const config = {
+      ...scannerConfig,
+      topN: 2,
+      maxPerSector: 1,
+      maxPerGroup: 1,
+    };
+    const { selected } = selectWatchlist(
+      [
+        candidate('NSE:ADANIPOWER', {
+          sector: 'POWER',
+          group: 'ADANI',
+          relVolume: 3,
+        }),
+        candidate('NSE:ADANIGREEN', {
+          sector: 'POWER',
+          group: 'ADANI',
+          relVolume: 2.9,
+        }),
+        candidate('NSE:NTPC', { sector: 'POWER', relVolume: 2 }),
+        candidate('NSE:TCS', { sector: 'IT', relVolume: 1 }),
+      ],
+      config,
+    );
+    // ADANIGREEN fails the sector cap first; NTPC also POWER: TCS fills.
+    expect(selected).toEqual(['NSE:ADANIPOWER', 'NSE:TCS']);
+  });
+
+  it('defaults: 20 picks, at most 3 per sector and 2 per group', () => {
+    expect(scannerConfig.topN).toBe(20);
+    expect(scannerConfig.maxPerSector).toBe(3);
+    expect(scannerConfig.maxPerGroup).toBe(2);
+  });
+
   it('adds news strength and discounts CAUTION fundamentals', () => {
     const { candidates } = selectWatchlist([
       candidate('NSE:A', { newsScore: -0.8 }),

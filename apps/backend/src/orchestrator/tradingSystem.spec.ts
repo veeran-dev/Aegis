@@ -58,6 +58,7 @@ describe('createTradingSystem', () => {
   it('emits reference warnings when the day starts', async () => {
     const { system, logger } = setup('08:50:00', undefined, {
       sectors: {},
+      groups: {},
       events: [],
       asmGsm: { asOf: '1970-01-01', symbols: [] },
     });
@@ -426,6 +427,40 @@ describe('startDay stock selection', () => {
     }
   });
 
+  it('gives the engine the universe sectors for every pick', async () => {
+    const withLt = (symbols = UNIVERSE) => ({
+      load: async () => ({
+        ...(await universe(symbols).load()),
+        // LT has no sector anywhere: the only pick the F6 filter cannot see.
+        sectors: {
+          'NSE:TCS': 'INFORMATION TECHNOLOGY',
+          'NSE:INFY': 'INFORMATION TECHNOLOGY',
+          'NSE:SBIN': 'FINANCIAL SERVICES',
+        },
+      }),
+    });
+    const { system, logger } = dayHarness('08:50:00', {
+      universe: withLt(),
+      // No sectors.json overrides: sectors come from the universe alone.
+      referenceData: {
+        sectors: {},
+        groups: {},
+        events: [],
+        asmGsm: { asOf: '2026-12-16', symbols: [] },
+      },
+    });
+
+    await system.startDay();
+
+    const warning = logger.lines.find(
+      (l) =>
+        l.message ===
+        'Picks without a sector: the same-sector filter skips them',
+    );
+    expect(system.picks).toContain('NSE:LT');
+    expect(warning?.fields?.symbols).toEqual(['NSE:LT']);
+  });
+
   it('re-picks at 09:12 with the pre-open gap and switches the feed', async () => {
     const held: { candles?: MemoryCandleRepository } = {};
     const { clock, system, subscriptions, candles } = dayHarness(
@@ -490,7 +525,8 @@ describe('startDay stock selection', () => {
 
     await system.startDay();
 
-    expect(load).not.toHaveBeenCalled();
+    // Loaded once for the day's sectors only; the saved picks are kept.
+    expect(load).toHaveBeenCalledTimes(1);
     expect(system.picks).toEqual(['NSE:INFY']);
     expect(subscriptions.at(-1)).toEqual(['NSE:INFY', 'NSE:NIFTY 50']);
   });

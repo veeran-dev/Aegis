@@ -10,6 +10,7 @@ export interface CandidateInput {
   preOpen?: PreOpenQuote;
   newsScore: number;
   sector?: string;
+  group?: string;
   restricted: boolean;
   fundamentalTier: FundamentalTier;
 }
@@ -48,6 +49,7 @@ export function buildCandidate(
   const candidate: ScanCandidate = {
     symbol: input.symbol,
     ...(input.sector ? { sector: input.sector } : {}),
+    ...(input.group ? { group: input.group } : {}),
     ...(finite(prevClose) ? { prevClose } : {}),
     ...(finite(relVolume) ? { relVolume } : {}),
     ...(finite(avgRangePct) ? { avgRangePct } : {}),
@@ -93,7 +95,7 @@ function scaler(values: readonly number[]): (x: number | undefined) => number {
 
 /**
  * Scores eligible stocks, ranks them, and selects the top N subject to the
- * per-sector cap. Ties break by symbol so replays are deterministic. Pure.
+ * per-sector and per-group caps. Ties break by symbol so replays are deterministic. Pure.
  */
 export function selectWatchlist(
   candidates: readonly ScanCandidate[],
@@ -120,6 +122,7 @@ export function selectWatchlist(
   scored.sort((a, b) => b.score - a.score || a.symbol.localeCompare(b.symbol));
 
   const perSector = new Map<string, number>();
+  const perGroup = new Map<string, number>();
   const selected: string[] = [];
   const ranked = scored.map((c, index) => {
     const rank = index + 1;
@@ -135,7 +138,16 @@ export function selectWatchlist(
         skippedReason: `sector ${c.sector} already has ${config.maxPerSector}`,
       };
     }
+    const groupUsed = c.group ? perGroup.get(c.group) ?? 0 : 0;
+    if (c.group && groupUsed >= config.maxPerGroup) {
+      return {
+        ...c,
+        rank,
+        skippedReason: `group ${c.group} already has ${config.maxPerGroup}`,
+      };
+    }
     perSector.set(sectorKey, used + 1);
+    if (c.group) perGroup.set(c.group, groupUsed + 1);
     selected.push(c.symbol);
     return { ...c, rank, selected: true };
   });

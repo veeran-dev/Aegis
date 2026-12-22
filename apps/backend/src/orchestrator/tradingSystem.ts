@@ -49,7 +49,7 @@ import { RiskManager } from '../risk-manager/riskManager';
 import { SignalEngine } from '../signal-engine/engine';
 import {
   ConfigEventCalendar,
-  ConfigSectors,
+  DaySectors,
   NeutralNews,
 } from '../signal-engine/staticInputs';
 import { NewsBook } from '../news/effectiveScore';
@@ -223,13 +223,14 @@ export function createTradingSystem(deps: TradingSystemDeps) {
         logger,
       })
     : undefined;
+  const daySectors = new DaySectors(referenceData.sectors);
   const signals = new SignalEngine({
     clock,
     bus: hub.forModule('signal-engine'),
     history: indicators,
     news: deps.news ? newsBook : new NeutralNews(),
     tickSizes,
-    sectors: new ConfigSectors(referenceData),
+    sectors: daySectors,
     events: new ConfigEventCalendar(referenceData),
     logger,
     newId: deps.newId,
@@ -263,6 +264,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     daily: deps.candles,
     news: deps.news ? newsBook : new NeutralNews(),
     sectors: referenceData.sectors,
+    groups: referenceData.groups,
     restricted: referenceData.asmGsm.symbols,
     ...(deps.preOpen ? { preOpen: deps.preOpen } : {}),
     logger,
@@ -297,6 +299,14 @@ export function createTradingSystem(deps: TradingSystemDeps) {
           stage: saved.stage,
           picks: saved.selected,
         });
+        // Sectors still come from the universe, for the same-sector filter.
+        try {
+          daySectors.setUniverse((await deps.universe.load()).sectors);
+        } catch (error) {
+          logger.warn('Universe sectors unavailable after resume', {
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        }
         return saved.selected;
       }
     } catch (error) {
@@ -314,6 +324,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
         })`,
       );
     }
+    daySectors.setUniverse(universe.sectors);
     if (universe.warning) {
       logger.warn(universe.warning);
       alert.emit('system.alert', { level: 'warn', message: universe.warning });
@@ -379,6 +390,12 @@ export function createTradingSystem(deps: TradingSystemDeps) {
       }
     });
     picks = eligible;
+    const noSector = eligible.filter((s) => !daySectors.sectorOf(s));
+    if (noSector.length > 0) {
+      logger.warn('Picks without a sector: the same-sector filter skips them', {
+        symbols: noSector,
+      });
+    }
     // The engine must subscribe before levels.run emits `levels.ready`
     // (the bus does not replay events); risk and the executor already are.
     signals.start(eligible, indexSymbol);

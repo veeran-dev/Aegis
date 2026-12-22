@@ -1,0 +1,1493 @@
+From 1e0ee8c48b75828bfadfa77073e744d67e15c89b Mon Sep 17 00:00:00 2001
+From: aegis <aegis@local>
+Date: Wed, 23 Dec 2026 00:44:37 +0530
+Subject: [PATCH] scanner: 20 picks, consistent sectors for scanner and F6,
+ group cap, scorecard
+
+---
+ apps/backend/data-ref/groups.json             |   8 +
+ apps/backend/data-ref/sectors.json            |  24 +-
+ apps/backend/package.json                     |   3 +-
+ apps/backend/scripts/scanner-scorecard.ts     | 157 +++++++++
+ apps/backend/src/config/referenceData.spec.ts |  34 +-
+ apps/backend/src/config/referenceData.ts      |  15 +-
+ apps/backend/src/config/scanner.ts            |  22 +-
+ .../orchestrator/referenceDataChecks.spec.ts  |   3 +
+ .../src/orchestrator/tradingSystem.spec.ts    |  38 ++-
+ .../backend/src/orchestrator/tradingSystem.ts |  21 +-
+ apps/backend/src/scanner/rank.spec.ts         |  68 ++++
+ apps/backend/src/scanner/rank.ts              |  14 +-
+ apps/backend/src/scanner/scanner.spec.ts      |  37 ++
+ apps/backend/src/scanner/scanner.ts           |  29 ++
+ apps/backend/src/scanner/scorecard.spec.ts    | 163 +++++++++
+ apps/backend/src/scanner/scorecard.ts         | 323 ++++++++++++++++++
+ .../layers/filtersStopTargets.spec.ts         |   4 +-
+ .../src/signal-engine/staticInputs.spec.ts    |  24 ++
+ .../backend/src/signal-engine/staticInputs.ts |  20 ++
+ apps/backend/src/types/scanner.ts             |   2 +
+ docs/user-manual.md                           |  46 ++-
+ 21 files changed, 1017 insertions(+), 38 deletions(-)
+ create mode 100644 apps/backend/data-ref/groups.json
+ create mode 100644 apps/backend/scripts/scanner-scorecard.ts
+ create mode 100644 apps/backend/src/scanner/scorecard.spec.ts
+ create mode 100644 apps/backend/src/scanner/scorecard.ts
+ create mode 100644 apps/backend/src/signal-engine/staticInputs.spec.ts
+
+diff --git a/apps/backend/data-ref/groups.json b/apps/backend/data-ref/groups.json
+new file mode 100644
+index 0000000..efbb653
+--- /dev/null
++++ b/apps/backend/data-ref/groups.json
+@@ -0,0 +1,8 @@
++{
++  "NSE:ADANIENSOL": "ADANI",
++  "NSE:ADANIENT": "ADANI",
++  "NSE:ADANIGREEN": "ADANI",
++  "NSE:ADANIPORTS": "ADANI",
++  "NSE:ADANIPOWER": "ADANI",
++  "NSE:AMBUJACEM": "ADANI"
++}
+diff --git a/apps/backend/data-ref/sectors.json b/apps/backend/data-ref/sectors.json
+index d10c6a3..8e962ef 100644
+--- a/apps/backend/data-ref/sectors.json
++++ b/apps/backend/data-ref/sectors.json
+@@ -1,14 +1,14 @@
+ {
+-  "NSE:RELIANCE": "ENERGY",
+-  "NSE:HDFCBANK": "BANK",
+-  "NSE:ICICIBANK": "BANK",
+-  "NSE:SBIN": "BANK",
+-  "NSE:AXISBANK": "BANK",
+-  "NSE:INFY": "IT",
+-  "NSE:TCS": "IT",
+-  "NSE:BHARTIARTL": "TELECOM",
+-  "NSE:LT": "INFRA",
+-  "NSE:M&M": "AUTO",
+-  "NSE:TATASTEEL": "METALS",
+-  "NSE:SUNPHARMA": "PHARMA"
++  "NSE:RELIANCE": "OIL GAS & CONSUMABLE FUELS",
++  "NSE:HDFCBANK": "FINANCIAL SERVICES",
++  "NSE:ICICIBANK": "FINANCIAL SERVICES",
++  "NSE:SBIN": "FINANCIAL SERVICES",
++  "NSE:AXISBANK": "FINANCIAL SERVICES",
++  "NSE:INFY": "INFORMATION TECHNOLOGY",
++  "NSE:TCS": "INFORMATION TECHNOLOGY",
++  "NSE:BHARTIARTL": "TELECOMMUNICATION",
++  "NSE:LT": "CONSTRUCTION",
++  "NSE:M&M": "AUTOMOBILE AND AUTO COMPONENTS",
++  "NSE:TATASTEEL": "METALS & MINING",
++  "NSE:SUNPHARMA": "HEALTHCARE"
+ }
+diff --git a/apps/backend/package.json b/apps/backend/package.json
+index 4033a35..acd4395 100644
+--- a/apps/backend/package.json
++++ b/apps/backend/package.json
+@@ -25,7 +25,8 @@
+     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
+     "test:e2e": "jest --config ./test/jest-e2e.json",
+     "sim": "ts-node scripts/sim-server.ts",
+-    "sim:compare": "ts-node scripts/sim-compare.ts"
++    "sim:compare": "ts-node scripts/sim-compare.ts",
++    "scanner:scorecard": "ts-node scripts/scanner-scorecard.ts"
+   },
+   "dependencies": {
+     "@modelcontextprotocol/sdk": "^1.32.2",
+diff --git a/apps/backend/scripts/scanner-scorecard.ts b/apps/backend/scripts/scanner-scorecard.ts
+new file mode 100644
+index 0000000..e5ea337
+--- /dev/null
++++ b/apps/backend/scripts/scanner-scorecard.ts
+@@ -0,0 +1,157 @@
++import 'dotenv/config';
++import { writeFileSync } from 'node:fs';
++import { Pool } from 'pg';
++import { instrumentConfig } from '../src/config/instruments';
++import { PgCandleRepository } from '../src/market-data/candleRepository';
++import {
++  buildScorecard,
++  formatScorecard,
++  formatSummary,
++  type DayScorecard,
++  type ScorecardCandidate,
++} from '../src/scanner/scorecard';
++import type { DailyCandle } from '../src/types/candle';
++
++// Scanner scorecard: how did the day's picks move compared with the whole
++// universe? Needs the day's daily candles, which the system stores the next
++// morning (pre-market), so run it for yesterday or earlier. Read-only.
++//
++//   npm run scanner:scorecard -- --date 2026-12-22
++//   npm run scanner:scorecard -- --from 2026-12-15 --to 2026-12-31 [--mode paper] [--out card.json]
++
++const USAGE =
++  'usage: npm run scanner:scorecard -- (--date YYYY-MM-DD | --from YYYY-MM-DD [--to YYYY-MM-DD]) ' +
++  '[--mode paper] [--out file.json]';
++
++interface WatchlistRow {
++  symbol: string;
++  selected: boolean;
++  rank: number | null;
++  score: string;
++  rel_volume: string | null;
++  avg_range_pct: string | null;
++  gap_pct: string | null;
++  news_score: string;
++  sector: string | null;
++  excluded_reason: string | null;
++  skipped_reason: string | null;
++}
++
++const isDate = (value: string | undefined): value is string =>
++  value !== undefined && /^\d{4}-\d{2}-\d{2}$/.test(value);
++
++const num = (value: string | null): number | undefined =>
++  value === null ? undefined : Number(value);
++
++function nextDay(date: string): string {
++  const d = new Date(`${date}T00:00:00Z`);
++  d.setUTCDate(d.getUTCDate() + 1);
++  return d.toISOString().slice(0, 10);
++}
++
++function parseArgs(argv: string[]): Map<string, string> {
++  const args = new Map<string, string>();
++  for (let i = 0; i < argv.length; i += 2) {
++    const key = argv[i];
++    const value = argv[i + 1];
++    if (!key?.startsWith('--') || value === undefined) {
++      throw new Error(`${USAGE}\nUnexpected argument: ${key ?? ''}`);
++    }
++    args.set(key.slice(2), value);
++  }
++  return args;
++}
++
++async function main(): Promise<void> {
++  const args = parseArgs(process.argv.slice(2));
++  const date = args.get('date');
++  const from = args.get('from') ?? date;
++  const to = args.get('to') ?? date ?? from;
++  if (!isDate(from) || !isDate(to)) throw new Error(USAGE);
++  const mode = args.get('mode') ?? process.env.TRADING_MODE ?? 'paper';
++
++  const connectionString = process.env.DATABASE_URL;
++  if (!connectionString) throw new Error('DATABASE_URL is not set');
++  const pool = new Pool({
++    connectionString,
++    max: 2,
++    // Every transaction is read-only: this tool cannot write to the DB.
++    options: '-c default_transaction_read_only=on',
++  });
++  const candles = new PgCandleRepository(pool);
++  const cards: DayScorecard[] = [];
++  try {
++    const days = await pool.query<{ d: string }>(
++      `SELECT DISTINCT trade_date::text AS d FROM watchlist
++       WHERE mode = $1 AND trade_date BETWEEN $2 AND $3 ORDER BY 1`,
++      [mode, from, to],
++    );
++    if (days.rows.length === 0) {
++      throw new Error(
++        `No scanner decisions (mode ${mode}) between ${from} and ${to}`,
++      );
++    }
++    for (const { d } of days.rows) {
++      const rows = await pool.query<WatchlistRow>(
++        `SELECT symbol, selected, rank, score, rel_volume, avg_range_pct, gap_pct,
++                news_score, sector, excluded_reason, skipped_reason
++         FROM watchlist WHERE trade_date = $1 AND mode = $2`,
++        [d, mode],
++      );
++      const candidates: ScorecardCandidate[] = rows.rows.map((r) => ({
++        symbol: r.symbol,
++        selected: r.selected,
++        ...(r.rank !== null ? { rank: r.rank } : {}),
++        score: Number(r.score),
++        ...(num(r.rel_volume) !== undefined
++          ? { relVolume: num(r.rel_volume) }
++          : {}),
++        ...(num(r.avg_range_pct) !== undefined
++          ? { avgRangePct: num(r.avg_range_pct) }
++          : {}),
++        ...(num(r.gap_pct) !== undefined ? { gapPct: num(r.gap_pct) } : {}),
++        newsScore: Number(r.news_score),
++        ...(r.sector ? { sector: r.sector } : {}),
++        ...(r.excluded_reason ? { excludedReason: r.excluded_reason } : {}),
++        ...(r.skipped_reason ? { skippedReason: r.skipped_reason } : {}),
++      }));
++      const daily = new Map<string, DailyCandle[]>();
++      for (const c of candidates) {
++        daily.set(c.symbol, await candles.readDaily(c.symbol, nextDay(d), 16));
++      }
++      const indexDaily = await candles.readDaily(
++        instrumentConfig.indexSymbol,
++        nextDay(d),
++        2,
++      );
++      try {
++        const card = buildScorecard({ date: d, candidates, daily, indexDaily });
++        cards.push(card);
++        process.stdout.write(`${formatScorecard(card)}\n\n`);
++      } catch (error) {
++        process.stdout.write(
++          `${d}: skipped (${
++            error instanceof Error ? error.message : String(error)
++          }; ` + 'daily candles are stored the next morning)\n\n',
++        );
++      }
++    }
++  } finally {
++    await pool.end();
++  }
++  if (cards.length > 1) process.stdout.write(`${formatSummary(cards)}\n`);
++  const out = args.get('out');
++  if (out) {
++    writeFileSync(out, JSON.stringify(cards, null, 2));
++    process.stdout.write(`Wrote ${out}\n`);
++  }
++}
++
++main().catch((error: unknown) => {
++  process.stderr.write(
++    `scanner:scorecard failed: ${
++      error instanceof Error ? error.message : String(error)
++    }\n`,
++  );
++  process.exit(2);
++});
+diff --git a/apps/backend/src/config/referenceData.spec.ts b/apps/backend/src/config/referenceData.spec.ts
+index c053c3f..8b2b8a9 100644
+--- a/apps/backend/src/config/referenceData.spec.ts
++++ b/apps/backend/src/config/referenceData.spec.ts
+@@ -1,7 +1,7 @@
+-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
++import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
+-import { loadReferenceData } from './referenceData';
++import { loadReferenceData, REFERENCE_DATA_DIR } from './referenceData';
+ import { ConfigRestrictedList } from '../risk-manager/quotes';
+ 
+ describe('reference data loader', () => {
+@@ -22,6 +22,36 @@ describe('reference data loader', () => {
+ 
+   afterEach(() => rmSync(directory, { recursive: true, force: true }));
+ 
++  it('groups.json is optional', () => {
++    expect(loadReferenceData(directory).groups).toEqual({});
++    writeFileSync(join(directory, 'groups.json'), '{"NSE:ADANIENT":"ADANI"}');
++    expect(loadReferenceData(directory).groups['NSE:ADANIENT']).toBe('ADANI');
++  });
++
++  it('rejects an invalid groups.json', () => {
++    writeFileSync(join(directory, 'groups.json'), '{"ADANIENT":"ADANI"}');
++    expect(() => loadReferenceData(directory)).toThrow(/groups\.json/);
++  });
++
++  it('the shipped reference files agree with the Nifty 100 sector names', () => {
++    const shipped = loadReferenceData();
++    const csv = readFileSync(
++      join(REFERENCE_DATA_DIR, 'ind_nifty100list.csv'),
++      'utf8',
++    );
++    const industries = new Set(
++      csv
++        .split('\n')
++        .slice(1)
++        .map((line) => line.split(',')[1]?.trim().toUpperCase())
++        .filter(Boolean),
++    );
++    for (const name of Object.values(shipped.sectors)) {
++      expect(industries.has(name)).toBe(true);
++    }
++    expect(Object.keys(shipped.groups).length).toBeGreaterThan(0);
++  });
++
+   it('loads and deeply freezes a valid snapshot', () => {
+     const data = loadReferenceData(directory);
+     expect(data.sectors['NSE:TCS']).toBe('IT');
+diff --git a/apps/backend/src/config/referenceData.ts b/apps/backend/src/config/referenceData.ts
+index 94f8a24..a3d1ce2 100644
+--- a/apps/backend/src/config/referenceData.ts
++++ b/apps/backend/src/config/referenceData.ts
+@@ -1,4 +1,4 @@
+-import { readFileSync } from 'node:fs';
++import { existsSync, readFileSync } from 'node:fs';
+ import { join } from 'node:path';
+ import { z } from 'zod';
+ import { deepFreeze, type DeepReadonly } from './deepFreeze';
+@@ -15,6 +15,8 @@ const eventTime = z
+   );
+ 
+ const sectorsSchema = z.record(symbol, z.string().trim().min(1));
++/** Business groups whose stocks move together on group news (e.g. Adani). */
++const groupsSchema = z.record(symbol, z.string().trim().min(1));
+ const eventsSchema = z.array(
+   z
+     .object({
+@@ -31,6 +33,7 @@ const asmGsmSchema = z
+ export type ScheduledEvent = DeepReadonly<z.infer<typeof eventsSchema>[number]>;
+ export type ReferenceData = DeepReadonly<{
+   sectors: z.infer<typeof sectorsSchema>;
++  groups: z.infer<typeof groupsSchema>;
+   events: z.infer<typeof eventsSchema>;
+   asmGsm: z.infer<typeof asmGsmSchema>;
+ }>;
+@@ -57,7 +60,11 @@ function readReferenceFile<T>(
+   const parsed = schema.safeParse(input);
+   if (!parsed.success) {
+     const fields = parsed.error.issues.map((issue) => {
+-      if (filename === 'sectors.json' && issue.path.length) return '<entry>';
++      if (
++        (filename === 'sectors.json' || filename === 'groups.json') &&
++        issue.path.length
++      )
++        return '<entry>';
+       return issue.path.length ? issue.path.join('.') : '<root>';
+     });
+     throw new Error(
+@@ -75,6 +82,10 @@ export function loadReferenceData(
+ ): ReferenceData {
+   return deepFreeze({
+     sectors: readReferenceFile(directory, 'sectors.json', sectorsSchema),
++    // Optional: without groups.json no group cap applies.
++    groups: existsSync(join(directory, 'groups.json'))
++      ? readReferenceFile(directory, 'groups.json', groupsSchema)
++      : {},
+     events: readReferenceFile(directory, 'events.json', eventsSchema),
+     asmGsm: readReferenceFile(directory, 'asm-gsm.json', asmGsmSchema),
+   });
+diff --git a/apps/backend/src/config/scanner.ts b/apps/backend/src/config/scanner.ts
+index 29aabd7..ef2d60d 100644
+--- a/apps/backend/src/config/scanner.ts
++++ b/apps/backend/src/config/scanner.ts
+@@ -2,8 +2,9 @@ import { deepFreeze } from './deepFreeze';
+ 
+ /**
+  * Pre-market stock selection (README.md section 6). The scanner searches a
+- * universe of stocks each morning and picks today's 5-6 to trade; only the
+- * picks (and the index) are streamed and traded.
++ * universe of stocks each morning and picks today's stocks to trade; only
++ * the picks (and the index) are streamed and traded. Risk limits (open
++ * positions, trades per day) do not depend on how many stocks are picked.
+  */
+ export const scannerConfig = deepFreeze({
+   /** false: trade the MARKET_DATA_WATCHLIST stocks every day (no scanning). */
+@@ -19,10 +20,19 @@ export const scannerConfig = deepFreeze({
+   nifty100File: 'ind_nifty100list.csv',
+   /** NSE reviews the index every March and September; warn when older. */
+   universeFileMaxAgeDays: 200,
+-  /** Stocks selected per day. */
+-  topN: 6,
+-  /** At most this many selected stocks per sector (data-ref/sectors.json). */
+-  maxPerSector: 2,
++  /** Stocks selected per day (streamed and evaluated every candle). */
++  topN: 20,
++  /**
++   * At most this many selected stocks per sector. Sectors are the Nifty 100
++   * file's industries; data-ref/sectors.json overrides them per stock and must
++   * use the same names, or the cap counts them as different sectors.
++   */
++  maxPerSector: 3,
++  /**
++   * At most this many selected stocks per business group (data-ref/groups.json,
++   * optional): group stocks move together on group news, across sectors.
++   */
++  maxPerGroup: 2,
+   /** Pre-open is read after price discovery (09:08) and before the open. */
+   preOpenAt: '09:12',
+   /** Daily candles used for average volume. */
+diff --git a/apps/backend/src/orchestrator/referenceDataChecks.spec.ts b/apps/backend/src/orchestrator/referenceDataChecks.spec.ts
+index 16b853e..4a72b9e 100644
+--- a/apps/backend/src/orchestrator/referenceDataChecks.spec.ts
++++ b/apps/backend/src/orchestrator/referenceDataChecks.spec.ts
+@@ -6,6 +6,7 @@ import { checkReferenceData } from './referenceDataChecks';
+ 
+ const current: ReferenceData = {
+   sectors: { 'NSE:TCS': 'IT' },
++  groups: {},
+   events: [{ name: 'Policy', at: '2026-12-18T10:00:00+05:30', scope: 'ALL' }],
+   asmGsm: { asOf: '2026-12-16', symbols: [] },
+ };
+@@ -38,6 +39,7 @@ describe('reference data startup checks', () => {
+   it('logs and emits each missing or stale condition', () => {
+     const result = run({
+       sectors: {},
++      groups: {},
+       events: [
+         { name: 'Results', at: '2026-12-18T10:00:00+05:30', scope: 'NSE:TCS' },
+       ],
+@@ -75,6 +77,7 @@ describe('reference data startup checks', () => {
+     checkReferenceData(
+       {
+         sectors: { 'NSE:TCS': 'IT' },
++        groups: {},
+         events: [{ name: 'Policy', at: '2026-12-22T10:00:00+05:30' }],
+         asmGsm: { asOf: '2026-12-18', symbols: [] },
+       },
+diff --git a/apps/backend/src/orchestrator/tradingSystem.spec.ts b/apps/backend/src/orchestrator/tradingSystem.spec.ts
+index 2f1b9e2..fffcef3 100644
+--- a/apps/backend/src/orchestrator/tradingSystem.spec.ts
++++ b/apps/backend/src/orchestrator/tradingSystem.spec.ts
+@@ -58,6 +58,7 @@ describe('createTradingSystem', () => {
+   it('emits reference warnings when the day starts', async () => {
+     const { system, logger } = setup('08:50:00', undefined, {
+       sectors: {},
++      groups: {},
+       events: [],
+       asmGsm: { asOf: '1970-01-01', symbols: [] },
+     });
+@@ -426,6 +427,40 @@ describe('startDay stock selection', () => {
+     }
+   });
+ 
++  it('gives the engine the universe sectors for every pick', async () => {
++    const withLt = (symbols = UNIVERSE) => ({
++      load: async () => ({
++        ...(await universe(symbols).load()),
++        // LT has no sector anywhere: the only pick the F6 filter cannot see.
++        sectors: {
++          'NSE:TCS': 'INFORMATION TECHNOLOGY',
++          'NSE:INFY': 'INFORMATION TECHNOLOGY',
++          'NSE:SBIN': 'FINANCIAL SERVICES',
++        },
++      }),
++    });
++    const { system, logger } = dayHarness('08:50:00', {
++      universe: withLt(),
++      // No sectors.json overrides: sectors come from the universe alone.
++      referenceData: {
++        sectors: {},
++        groups: {},
++        events: [],
++        asmGsm: { asOf: '2026-12-16', symbols: [] },
++      },
++    });
++
++    await system.startDay();
++
++    const warning = logger.lines.find(
++      (l) =>
++        l.message ===
++        'Picks without a sector: the same-sector filter skips them',
++    );
++    expect(system.picks).toContain('NSE:LT');
++    expect(warning?.fields?.symbols).toEqual(['NSE:LT']);
++  });
++
+   it('re-picks at 09:12 with the pre-open gap and switches the feed', async () => {
+     const held: { candles?: MemoryCandleRepository } = {};
+     const { clock, system, subscriptions, candles } = dayHarness(
+@@ -490,7 +525,8 @@ describe('startDay stock selection', () => {
+ 
+     await system.startDay();
+ 
+-    expect(load).not.toHaveBeenCalled();
++    // Loaded once for the day's sectors only; the saved picks are kept.
++    expect(load).toHaveBeenCalledTimes(1);
+     expect(system.picks).toEqual(['NSE:INFY']);
+     expect(subscriptions.at(-1)).toEqual(['NSE:INFY', 'NSE:NIFTY 50']);
+   });
+diff --git a/apps/backend/src/orchestrator/tradingSystem.ts b/apps/backend/src/orchestrator/tradingSystem.ts
+index 93f98f3..022d52b 100644
+--- a/apps/backend/src/orchestrator/tradingSystem.ts
++++ b/apps/backend/src/orchestrator/tradingSystem.ts
+@@ -49,7 +49,7 @@ import { RiskManager } from '../risk-manager/riskManager';
+ import { SignalEngine } from '../signal-engine/engine';
+ import {
+   ConfigEventCalendar,
+-  ConfigSectors,
++  DaySectors,
+   NeutralNews,
+ } from '../signal-engine/staticInputs';
+ import { NewsBook } from '../news/effectiveScore';
+@@ -223,13 +223,14 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+         logger,
+       })
+     : undefined;
++  const daySectors = new DaySectors(referenceData.sectors);
+   const signals = new SignalEngine({
+     clock,
+     bus: hub.forModule('signal-engine'),
+     history: indicators,
+     news: deps.news ? newsBook : new NeutralNews(),
+     tickSizes,
+-    sectors: new ConfigSectors(referenceData),
++    sectors: daySectors,
+     events: new ConfigEventCalendar(referenceData),
+     logger,
+     newId: deps.newId,
+@@ -263,6 +264,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+     daily: deps.candles,
+     news: deps.news ? newsBook : new NeutralNews(),
+     sectors: referenceData.sectors,
++    groups: referenceData.groups,
+     restricted: referenceData.asmGsm.symbols,
+     ...(deps.preOpen ? { preOpen: deps.preOpen } : {}),
+     logger,
+@@ -297,6 +299,14 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+           stage: saved.stage,
+           picks: saved.selected,
+         });
++        // Sectors still come from the universe, for the same-sector filter.
++        try {
++          daySectors.setUniverse((await deps.universe.load()).sectors);
++        } catch (error) {
++          logger.warn('Universe sectors unavailable after resume', {
++            reason: error instanceof Error ? error.message : String(error),
++          });
++        }
+         return saved.selected;
+       }
+     } catch (error) {
+@@ -314,6 +324,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+         })`,
+       );
+     }
++    daySectors.setUniverse(universe.sectors);
+     if (universe.warning) {
+       logger.warn(universe.warning);
+       alert.emit('system.alert', { level: 'warn', message: universe.warning });
+@@ -379,6 +390,12 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+       }
+     });
+     picks = eligible;
++    const noSector = eligible.filter((s) => !daySectors.sectorOf(s));
++    if (noSector.length > 0) {
++      logger.warn('Picks without a sector: the same-sector filter skips them', {
++        symbols: noSector,
++      });
++    }
+     // The engine must subscribe before levels.run emits `levels.ready`
+     // (the bus does not replay events); risk and the executor already are.
+     signals.start(eligible, indexSymbol);
+diff --git a/apps/backend/src/scanner/rank.spec.ts b/apps/backend/src/scanner/rank.spec.ts
+index 9bc40e5..e1ac44c 100644
+--- a/apps/backend/src/scanner/rank.spec.ts
++++ b/apps/backend/src/scanner/rank.spec.ts
+@@ -139,6 +139,74 @@ describe('selectWatchlist', () => {
+     );
+   });
+ 
++  it('caps selections per business group across sectors', () => {
++    const config = {
++      ...scannerConfig,
++      topN: 3,
++      maxPerSector: 3,
++      maxPerGroup: 2,
++    };
++    const { selected, candidates } = selectWatchlist(
++      [
++        candidate('NSE:ADANIENT', {
++          sector: 'METALS',
++          group: 'ADANI',
++          relVolume: 3,
++        }),
++        candidate('NSE:ADANIENSOL', {
++          sector: 'POWER',
++          group: 'ADANI',
++          relVolume: 2.9,
++        }),
++        candidate('NSE:AMBUJACEM', {
++          sector: 'CEMENT',
++          group: 'ADANI',
++          relVolume: 2.8,
++        }),
++        candidate('NSE:HAL', { sector: 'CAPITAL GOODS', relVolume: 1 }),
++      ],
++      config,
++    );
++    expect(selected).toEqual(['NSE:ADANIENT', 'NSE:ADANIENSOL', 'NSE:HAL']);
++    expect(
++      candidates.find((c) => c.symbol === 'NSE:AMBUJACEM')?.skippedReason,
++    ).toBe('group ADANI already has 2');
++  });
++
++  it('the sector cap is checked before the group cap', () => {
++    const config = {
++      ...scannerConfig,
++      topN: 2,
++      maxPerSector: 1,
++      maxPerGroup: 1,
++    };
++    const { selected } = selectWatchlist(
++      [
++        candidate('NSE:ADANIPOWER', {
++          sector: 'POWER',
++          group: 'ADANI',
++          relVolume: 3,
++        }),
++        candidate('NSE:ADANIGREEN', {
++          sector: 'POWER',
++          group: 'ADANI',
++          relVolume: 2.9,
++        }),
++        candidate('NSE:NTPC', { sector: 'POWER', relVolume: 2 }),
++        candidate('NSE:TCS', { sector: 'IT', relVolume: 1 }),
++      ],
++      config,
++    );
++    // ADANIGREEN fails the sector cap first; NTPC also POWER: TCS fills.
++    expect(selected).toEqual(['NSE:ADANIPOWER', 'NSE:TCS']);
++  });
++
++  it('defaults: 20 picks, at most 3 per sector and 2 per group', () => {
++    expect(scannerConfig.topN).toBe(20);
++    expect(scannerConfig.maxPerSector).toBe(3);
++    expect(scannerConfig.maxPerGroup).toBe(2);
++  });
++
+   it('adds news strength and discounts CAUTION fundamentals', () => {
+     const { candidates } = selectWatchlist([
+       candidate('NSE:A', { newsScore: -0.8 }),
+diff --git a/apps/backend/src/scanner/rank.ts b/apps/backend/src/scanner/rank.ts
+index f4bebb3..d661865 100644
+--- a/apps/backend/src/scanner/rank.ts
++++ b/apps/backend/src/scanner/rank.ts
+@@ -10,6 +10,7 @@ export interface CandidateInput {
+   preOpen?: PreOpenQuote;
+   newsScore: number;
+   sector?: string;
++  group?: string;
+   restricted: boolean;
+   fundamentalTier: FundamentalTier;
+ }
+@@ -48,6 +49,7 @@ export function buildCandidate(
+   const candidate: ScanCandidate = {
+     symbol: input.symbol,
+     ...(input.sector ? { sector: input.sector } : {}),
++    ...(input.group ? { group: input.group } : {}),
+     ...(finite(prevClose) ? { prevClose } : {}),
+     ...(finite(relVolume) ? { relVolume } : {}),
+     ...(finite(avgRangePct) ? { avgRangePct } : {}),
+@@ -93,7 +95,7 @@ function scaler(values: readonly number[]): (x: number | undefined) => number {
+ 
+ /**
+  * Scores eligible stocks, ranks them, and selects the top N subject to the
+- * per-sector cap. Ties break by symbol so replays are deterministic. Pure.
++ * per-sector and per-group caps. Ties break by symbol so replays are deterministic. Pure.
+  */
+ export function selectWatchlist(
+   candidates: readonly ScanCandidate[],
+@@ -120,6 +122,7 @@ export function selectWatchlist(
+   scored.sort((a, b) => b.score - a.score || a.symbol.localeCompare(b.symbol));
+ 
+   const perSector = new Map<string, number>();
++  const perGroup = new Map<string, number>();
+   const selected: string[] = [];
+   const ranked = scored.map((c, index) => {
+     const rank = index + 1;
+@@ -135,7 +138,16 @@ export function selectWatchlist(
+         skippedReason: `sector ${c.sector} already has ${config.maxPerSector}`,
+       };
+     }
++    const groupUsed = c.group ? perGroup.get(c.group) ?? 0 : 0;
++    if (c.group && groupUsed >= config.maxPerGroup) {
++      return {
++        ...c,
++        rank,
++        skippedReason: `group ${c.group} already has ${config.maxPerGroup}`,
++      };
++    }
+     perSector.set(sectorKey, used + 1);
++    if (c.group) perGroup.set(c.group, groupUsed + 1);
+     selected.push(c.symbol);
+     return { ...c, rank, selected: true };
+   });
+diff --git a/apps/backend/src/scanner/scanner.spec.ts b/apps/backend/src/scanner/scanner.spec.ts
+index 76f1cfc..90140d2 100644
+--- a/apps/backend/src/scanner/scanner.spec.ts
++++ b/apps/backend/src/scanner/scanner.spec.ts
+@@ -94,6 +94,43 @@ describe('Scanner', () => {
+     expect(selection?.selected).toEqual(['NSE:A', 'NSE:B']);
+   });
+ 
++  it('applies the group cap from data-ref groups', async () => {
++    const { scanner } = setup('09:20:00', {
++      groups: { 'NSE:A': 'ADANI', 'NSE:B': 'ADANI' },
++      config: { ...scannerConfig, topN: 3, maxPerGroup: 1 },
++    });
++    const selection = await scanner.run('PRE_OPEN', universe);
++    const skipped = selection?.candidates.filter((c) =>
++      c.skippedReason?.startsWith('group ADANI'),
++    );
++    expect(skipped).toHaveLength(1);
++    expect(selection?.selected).toHaveLength(2);
++  });
++
++  it('warns when sectors.json uses names the universe file does not', async () => {
++    const { scanner, alerts } = setup('09:20:00', {
++      sectors: { 'NSE:A': 'BANK' },
++    });
++    await scanner.run('PRE_OPEN', {
++      ...universe,
++      sectors: { 'NSE:B': 'FINANCIAL SERVICES', 'NSE:C': 'FINANCIAL SERVICES' },
++    });
++    expect(alerts.join('\n')).toContain(
++      'sectors.json uses sector names the universe file does not: BANK',
++    );
++  });
++
++  it('does not warn when the names match', async () => {
++    const { scanner, alerts } = setup('09:20:00', {
++      sectors: { 'NSE:A': 'FINANCIAL SERVICES' },
++    });
++    await scanner.run('PRE_OPEN', {
++      ...universe,
++      sectors: { 'NSE:B': 'FINANCIAL SERVICES' },
++    });
++    expect(alerts.join('\n')).not.toContain('sectors.json');
++  });
++
+   it('schedules the pre-open stage at 09:12 and can cancel it', () => {
+     const { clock, scanner } = setup('08:40:00');
+     const fired = jest.fn();
+diff --git a/apps/backend/src/scanner/scanner.ts b/apps/backend/src/scanner/scanner.ts
+index 073fa36..c47bd23 100644
+--- a/apps/backend/src/scanner/scanner.ts
++++ b/apps/backend/src/scanner/scanner.ts
+@@ -29,6 +29,8 @@ export interface ScannerDeps {
+   news: NewsScores;
+   /** Hand-maintained sectors (data-ref/sectors.json); they win over the universe's. */
+   sectors: Readonly<Record<string, string>>;
++  /** Business groups (data-ref/groups.json) for the per-group cap. */
++  groups?: Readonly<Record<string, string>>;
+   restricted: readonly string[];
+   preOpen?: PreOpenSource;
+   fundamentals?: FundamentalGate;
+@@ -122,10 +124,12 @@ export class Scanner {
+         this.config.rangeLookbackDays,
+       );
+ 
++      this.warnUnknownSectorNames(universe.sectors);
+       const candidates = [];
+       for (const symbol of universe.symbols) {
+         const daily = await this.daily(symbol, tradeDate, limit);
+         const sector = this.deps.sectors[symbol] ?? universe.sectors?.[symbol];
++        const group = this.deps.groups?.[symbol];
+         candidates.push(
+           buildCandidate(
+             {
+@@ -134,6 +138,7 @@ export class Scanner {
+               ...(quotes[symbol] ? { preOpen: quotes[symbol] } : {}),
+               newsScore: this.deps.news.effectiveScore(symbol, now),
+               ...(sector ? { sector } : {}),
++              ...(group ? { group } : {}),
+               restricted: this.deps.restricted.includes(symbol),
+               fundamentalTier: await this.tier(symbol),
+             },
+@@ -176,6 +181,30 @@ export class Scanner {
+     }
+   }
+ 
++  /**
++   * sectors.json overrides the universe's sectors per stock. A name the
++   * universe never uses (e.g. "BANK" next to "FINANCIAL SERVICES") splits one
++   * sector into two, so the per-sector cap lets in twice as many.
++   */
++  private warnUnknownSectorNames(
++    universeSectors: Readonly<Record<string, string>> | undefined,
++  ): void {
++    const known = new Set(Object.values(universeSectors ?? {}));
++    if (known.size === 0) return;
++    const unknown = [
++      ...new Set(
++        Object.values(this.deps.sectors).filter((name) => !known.has(name)),
++      ),
++    ].sort();
++    if (unknown.length === 0) return;
++    const message =
++      `sectors.json uses sector names the universe file does not: ${unknown.join(
++        ', ',
++      )}; ` + 'the per-sector cap counts them as separate sectors';
++    this.deps.logger.warn(message);
++    this.deps.alert('warn', message);
++  }
++
+   private async quotes(
+     symbols: readonly string[],
+   ): Promise<Record<string, PreOpenQuote>> {
+diff --git a/apps/backend/src/scanner/scorecard.spec.ts b/apps/backend/src/scanner/scorecard.spec.ts
+new file mode 100644
+index 0000000..064f0ef
+--- /dev/null
++++ b/apps/backend/src/scanner/scorecard.spec.ts
+@@ -0,0 +1,163 @@
++import type { DailyCandle } from '../types/candle';
++import {
++  atr,
++  buildScorecard,
++  dayOutcome,
++  formatScorecard,
++  formatSummary,
++  spearman,
++  type ScorecardCandidate,
++} from './scorecard';
++
++const DATE = '2026-12-22';
++
++/** 15 quiet days with a true range of 10, then the day itself. */
++function history(
++  symbol: string,
++  day: { open: number; close: number },
++): DailyCandle[] {
++  const quiet = Array.from({ length: 15 }, (_, i) => ({
++    symbol,
++    tradeDate: `2026-12-${String(i + 1).padStart(2, '0')}`,
++    open: 1000,
++    high: 1005,
++    low: 995,
++    close: 1000,
++    volume: 1,
++  }));
++  return [
++    ...quiet,
++    {
++      symbol,
++      tradeDate: DATE,
++      open: day.open,
++      high: Math.max(day.open, day.close) + 1,
++      low: Math.min(day.open, day.close) - 1,
++      close: day.close,
++      volume: 1,
++    },
++  ];
++}
++
++const candidate = (
++  symbol: string,
++  fields: Partial<ScorecardCandidate> = {},
++): ScorecardCandidate => ({
++  symbol,
++  selected: false,
++  score: 0,
++  newsScore: 0,
++  ...fields,
++});
++
++describe('scanner scorecard', () => {
++  it('ATR uses true range over the previous days', () => {
++    expect(
++      atr(history('NSE:A', { open: 1000, close: 1000 }).slice(0, -1)),
++    ).toBe(10);
++    expect(atr([])).toBeNaN();
++  });
++
++  it('measures a day as a move in ATRs and its direction against the index', () => {
++    const outcome = dayOutcome(
++      'NSE:A',
++      DATE,
++      history('NSE:A', { open: 1000, close: 970 }),
++      -1,
++    );
++    expect(outcome).toMatchObject({ trendAtr: 3, withIndex: true });
++    expect(outcome?.movePct).toBeCloseTo(-3, 6);
++    // No candle for the day yet: not scored.
++    expect(
++      dayOutcome(
++        'NSE:A',
++        '2026-12-23',
++        history('NSE:A', { open: 1, close: 1 }),
++        -1,
++      ),
++    ).toBeUndefined();
++  });
++
++  it('Spearman: 1 for the same order, -1 for the reverse, NaN without variance', () => {
++    expect(spearman([1, 2, 3, 4], [10, 20, 30, 40])).toBeCloseTo(1, 9);
++    expect(spearman([1, 2, 3, 4], [40, 30, 20, 10])).toBeCloseTo(-1, 9);
++    expect(spearman([1, 1, 1], [1, 2, 3])).toBeNaN();
++  });
++
++  it('scores picks against the day’s biggest movers and checks each factor', () => {
++    const moves: Record<string, number> = {
++      'NSE:A': -40, // 4 ATR, with a falling Nifty
++      'NSE:B': -30,
++      'NSE:C': 20, // against Nifty
++      'NSE:D': -5,
++      'NSE:E': -2,
++    };
++    const daily = new Map(
++      Object.entries(moves).map(([s, m]) => [
++        s,
++        history(s, { open: 1000, close: 1000 + m }),
++      ]),
++    );
++    const card = buildScorecard({
++      date: DATE,
++      // The scanner's relVolume ranks the movers perfectly; it picked A and D.
++      candidates: [
++        candidate('NSE:A', {
++          selected: true,
++          rank: 1,
++          relVolume: 5,
++          score: 0.9,
++        }),
++        candidate('NSE:B', {
++          rank: 3,
++          relVolume: 4,
++          score: 0.5,
++          skippedReason: 'sector X already has 3',
++        }),
++        candidate('NSE:C', { rank: 4, relVolume: 3, score: 0.4 }),
++        candidate('NSE:D', {
++          selected: true,
++          rank: 2,
++          relVolume: 2,
++          score: 0.8,
++        }),
++        candidate('NSE:E', { relVolume: 1, excludedReason: 'in ASM/GSM list' }),
++        candidate('NSE:NEW'),
++      ],
++      daily,
++      indexDaily: history('NSE:NIFTY 50', { open: 26000, close: 25740 }),
++    });
++
++    expect(card.universe).toBe(5);
++    expect(card.missingData).toEqual(['NSE:NEW']);
++    expect(card.picks.map((p) => [p.symbol, p.moverRank])).toEqual([
++      ['NSE:A', 1],
++      ['NSE:D', 4],
++    ]);
++    expect(card.topMovers.map((p) => p.symbol)).toEqual(['NSE:A', 'NSE:B']);
++    expect(card.overlap).toBe(1);
++    expect(card.overlapByChance).toBeCloseTo(0.8, 9);
++    expect(card.picksWithIndexPct).toBe(100);
++    // Factors are judged on eligible stocks only (E is excluded).
++    const relVolume = card.factors.find((x) => x.factor === 'relVolume');
++    expect(relVolume).toMatchObject({ correlation: 1, stocks: 4 });
++
++    const text = formatScorecard(card);
++    expect(text).toContain("Picks among the day's top 2 movers: 1");
++    expect(text).toContain('sector X already has 3');
++    expect(formatSummary([card, card])).toContain(
++      'Picks among top movers: 2 of 4',
++    );
++  });
++
++  it('refuses a day whose index candle is not stored yet', () => {
++    expect(() =>
++      buildScorecard({
++        date: '2026-12-23',
++        candidates: [],
++        daily: new Map(),
++        indexDaily: history('NSE:NIFTY 50', { open: 1, close: 1 }),
++      }),
++    ).toThrow(/No index daily candle/);
++  });
++});
+diff --git a/apps/backend/src/scanner/scorecard.ts b/apps/backend/src/scanner/scorecard.ts
+new file mode 100644
+index 0000000..12b40ca
+--- /dev/null
++++ b/apps/backend/src/scanner/scorecard.ts
+@@ -0,0 +1,323 @@
++import type { DailyCandle } from '../types/candle';
++
++/**
++ * Scanner scorecard: after a day, compares the scanner's picks with how the
++ * whole universe actually moved, to judge the selection with data.
++ *
++ * The system trades with the trend, so a good pick is a stock that made a big
++ * directional move for its size: |close - open| / ATR14 ("trend ATRs"), best
++ * when it moved the same way as Nifty. Pure functions; the CLI reads the DB.
++ */
++
++/** One scanner decision for a stock, as stored in the watchlist table. */
++export interface ScorecardCandidate {
++  symbol: string;
++  selected: boolean;
++  rank?: number;
++  score: number;
++  relVolume?: number;
++  avgRangePct?: number;
++  gapPct?: number;
++  newsScore: number;
++  sector?: string;
++  excludedReason?: string;
++  skippedReason?: string;
++}
++
++/** What a stock actually did on the day. */
++export interface DayOutcome {
++  symbol: string;
++  movePct: number;
++  rangePct: number;
++  /** |close - open| in units of the previous 14-day ATR. */
++  trendAtr: number;
++  /** Moved the same direction as the index (false when the index was flat). */
++  withIndex: boolean;
++}
++
++export interface ScoredStock extends ScorecardCandidate, DayOutcome {
++  /** 1 = biggest trend move of the day in the universe. */
++  moverRank: number;
++}
++
++export interface FactorCheck {
++  factor: 'score' | 'relVolume' | 'absGap' | 'avgRange' | 'absNews';
++  /** Spearman rank correlation with trendAtr over eligible stocks (-1..1). */
++  correlation: number;
++  stocks: number;
++}
++
++export interface DayScorecard {
++  date: string;
++  indexMovePct: number;
++  universe: number;
++  picks: ScoredStock[];
++  /** The top `picks.length` movers, picked or not. */
++  topMovers: ScoredStock[];
++  /** Picks that are also among the top movers. */
++  overlap: number;
++  /** Overlap a random pick of the same size would get on average. */
++  overlapByChance: number;
++  medianTrendAtrPicks: number;
++  medianTrendAtrOthers: number;
++  picksWithIndexPct: number;
++  factors: FactorCheck[];
++  /** Stocks without the day's candle or enough history; not scored. */
++  missingData: string[];
++}
++
++const ATR_DAYS = 14;
++
++const median = (xs: readonly number[]): number => {
++  if (xs.length === 0) return Number.NaN;
++  const sorted = [...xs].sort((a, b) => a - b);
++  const mid = Math.floor(sorted.length / 2);
++  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
++};
++
++/** Average true range of the last `days` candles (each needs the one before). */
++export function atr(candles: readonly DailyCandle[], days = ATR_DAYS): number {
++  if (candles.length < days + 1) return Number.NaN;
++  const recent = candles.slice(-(days + 1));
++  let sum = 0;
++  for (let i = 1; i < recent.length; i += 1) {
++    const { high, low } = recent[i];
++    const prevClose = recent[i - 1].close;
++    sum += Math.max(
++      high - low,
++      Math.abs(high - prevClose),
++      Math.abs(low - prevClose),
++    );
++  }
++  return sum / days;
++}
++
++/**
++ * The stock's move on `date`. `daily` is oldest first and must end with the
++ * candle of `date`; undefined when that candle or the ATR history is missing.
++ */
++export function dayOutcome(
++  symbol: string,
++  date: string,
++  daily: readonly DailyCandle[],
++  indexMovePct: number,
++): DayOutcome | undefined {
++  const day = daily[daily.length - 1];
++  if (!day || day.tradeDate !== date || day.open <= 0) return undefined;
++  const range = atr(daily.slice(0, -1));
++  if (!Number.isFinite(range) || range <= 0) return undefined;
++  const movePct = ((day.close - day.open) / day.open) * 100;
++  return {
++    symbol,
++    movePct,
++    rangePct: ((day.high - day.low) / day.open) * 100,
++    trendAtr: Math.abs(day.close - day.open) / range,
++    withIndex:
++      indexMovePct !== 0 && Math.sign(movePct) === Math.sign(indexMovePct),
++  };
++}
++
++/** Ranks with ties averaged (for Spearman). */
++function ranks(values: readonly number[]): number[] {
++  const order = values
++    .map((v, i) => [v, i] as const)
++    .sort((a, b) => a[0] - b[0]);
++  const out = new Array<number>(values.length);
++  for (let i = 0; i < order.length; ) {
++    let j = i;
++    while (j + 1 < order.length && order[j + 1][0] === order[i][0]) j += 1;
++    const rank = (i + j) / 2 + 1;
++    for (let k = i; k <= j; k += 1) out[order[k][1]] = rank;
++    i = j + 1;
++  }
++  return out;
++}
++
++/** Spearman rank correlation; NaN with fewer than 3 pairs or no variance. */
++export function spearman(xs: readonly number[], ys: readonly number[]): number {
++  if (xs.length !== ys.length || xs.length < 3) return Number.NaN;
++  const rx = ranks(xs);
++  const ry = ranks(ys);
++  const mx = rx.reduce((a, b) => a + b, 0) / rx.length;
++  const my = ry.reduce((a, b) => a + b, 0) / ry.length;
++  let num = 0;
++  let dx = 0;
++  let dy = 0;
++  for (let i = 0; i < rx.length; i += 1) {
++    num += (rx[i] - mx) * (ry[i] - my);
++    dx += (rx[i] - mx) ** 2;
++    dy += (ry[i] - my) ** 2;
++  }
++  return dx === 0 || dy === 0 ? Number.NaN : num / Math.sqrt(dx * dy);
++}
++
++const FACTORS: Array<
++  [FactorCheck['factor'], (c: ScorecardCandidate) => number | undefined]
++> = [
++  ['score', (c) => c.score],
++  ['relVolume', (c) => c.relVolume],
++  ['absGap', (c) => (c.gapPct === undefined ? undefined : Math.abs(c.gapPct))],
++  ['avgRange', (c) => c.avgRangePct],
++  ['absNews', (c) => Math.abs(c.newsScore)],
++];
++
++export function buildScorecard(input: {
++  date: string;
++  candidates: readonly ScorecardCandidate[];
++  daily: ReadonlyMap<string, readonly DailyCandle[]>;
++  indexDaily: readonly DailyCandle[];
++}): DayScorecard {
++  const indexDay = input.indexDaily[input.indexDaily.length - 1];
++  if (!indexDay || indexDay.tradeDate !== input.date) {
++    throw new Error(`No index daily candle for ${input.date} yet`);
++  }
++  const indexMovePct = ((indexDay.close - indexDay.open) / indexDay.open) * 100;
++
++  const missingData: string[] = [];
++  const scored: Array<ScorecardCandidate & DayOutcome> = [];
++  for (const c of input.candidates) {
++    const outcome = dayOutcome(
++      c.symbol,
++      input.date,
++      input.daily.get(c.symbol) ?? [],
++      indexMovePct,
++    );
++    if (outcome) scored.push({ ...c, ...outcome });
++    else missingData.push(c.symbol);
++  }
++  const byMove = [...scored].sort(
++    (a, b) => b.trendAtr - a.trendAtr || a.symbol.localeCompare(b.symbol),
++  );
++  const ranked: ScoredStock[] = byMove.map((s, i) => ({
++    ...s,
++    moverRank: i + 1,
++  }));
++  const picks = ranked.filter((s) => s.selected);
++  const others = ranked.filter((s) => !s.selected);
++  const topMovers = ranked.slice(0, picks.length);
++  const overlap = topMovers.filter((s) => s.selected).length;
++
++  // Factors are judged on stocks the scanner could pick (not excluded).
++  const eligible = ranked.filter((s) => !s.excludedReason);
++  const factors = FACTORS.map(([factor, read]) => {
++    const pairs = eligible
++      .map((s) => [read(s), s.trendAtr] as const)
++      .filter(
++        (p): p is readonly [number, number] =>
++          p[0] !== undefined && Number.isFinite(p[0]),
++      );
++    return {
++      factor,
++      correlation: spearman(
++        pairs.map((p) => p[0]),
++        pairs.map((p) => p[1]),
++      ),
++      stocks: pairs.length,
++    };
++  });
++
++  return {
++    date: input.date,
++    indexMovePct,
++    universe: ranked.length,
++    picks,
++    topMovers,
++    overlap,
++    overlapByChance:
++      ranked.length > 0 ? (picks.length * picks.length) / ranked.length : 0,
++    medianTrendAtrPicks: median(picks.map((s) => s.trendAtr)),
++    medianTrendAtrOthers: median(others.map((s) => s.trendAtr)),
++    picksWithIndexPct:
++      picks.length > 0
++        ? (picks.filter((s) => s.withIndex).length / picks.length) * 100
++        : 0,
++    factors,
++    missingData,
++  };
++}
++
++const f = (x: number, digits = 2): string =>
++  Number.isFinite(x) ? x.toFixed(digits) : 'n/a';
++
++function whyNot(s: ScoredStock): string {
++  if (s.selected) return 'PICKED';
++  return s.excludedReason ?? s.skippedReason ?? 'not picked';
++}
++
++export function formatScorecard(card: DayScorecard): string {
++  const line = (s: ScoredStock) =>
++    `  ${String(s.moverRank).padStart(3)}  ${s.symbol.padEnd(16)} ${f(
++      s.movePct,
++    ).padStart(6)}%  ` +
++    `${f(s.trendAtr).padStart(5)} ATR  ${(s.withIndex
++      ? 'with'
++      : 'against'
++    ).padEnd(7)} ` +
++    `scan rank ${s.rank ?? '-'}  ${whyNot(s)}`;
++  const out = [
++    `=== ${card.date}  Nifty ${f(card.indexMovePct)}%  (${
++      card.universe
++    } stocks scored) ===`,
++    `Picks among the day's top ${card.picks.length} movers: ${card.overlap} ` +
++      `(random picks would get ~${f(card.overlapByChance, 1)})`,
++    `Median move of picks: ${f(card.medianTrendAtrPicks)} ATR, of the rest: ${f(
++      card.medianTrendAtrOthers,
++    )} ATR`,
++    `Picks that moved with Nifty: ${f(card.picksWithIndexPct, 0)}%`,
++    '',
++    'Picks (mover rank, move, size in ATRs, direction vs Nifty):',
++    ...card.picks.map(line),
++    '',
++    `Top ${card.topMovers.length} movers and why each was or was not picked:`,
++    ...card.topMovers.map(line),
++    '',
++    'Does each scanner factor point to the big movers? (rank correlation with the move, -1..1)',
++    ...card.factors.map(
++      (x) =>
++        `  ${x.factor.padEnd(10)} ${f(x.correlation).padStart(6)}   (${
++          x.stocks
++        } stocks)`,
++    ),
++  ];
++  if (card.missingData.length > 0) {
++    out.push(
++      '',
++      `Not scored (no candle for the day or short history): ${card.missingData.join(
++        ', ',
++      )}`,
++    );
++  }
++  return out.join('\n');
++}
++
++/** Several days: totals of the headline numbers and the average factor correlation. */
++export function formatSummary(cards: readonly DayScorecard[]): string {
++  if (cards.length === 0) return 'No days scored.';
++  const overlap = cards.reduce((a, c) => a + c.overlap, 0);
++  const chance = cards.reduce((a, c) => a + c.overlapByChance, 0);
++  const picks = cards.reduce((a, c) => a + c.picks.length, 0);
++  const factorLines = FACTORS.map(([factor]) => {
++    const values = cards
++      .map(
++        (c) =>
++          c.factors.find((x) => x.factor === factor)?.correlation ?? Number.NaN,
++      )
++      .filter(Number.isFinite);
++    const avg = values.length
++      ? values.reduce((a, b) => a + b, 0) / values.length
++      : Number.NaN;
++    return `  ${factor.padEnd(10)} ${f(avg).padStart(6)}   (${
++      values.length
++    } days)`;
++  });
++  return [
++    `=== Summary over ${cards.length} day(s) ===`,
++    `Picks among top movers: ${overlap} of ${picks} (random would get ~${f(
++      chance,
++      1,
++    )})`,
++    'Average factor correlation with the move:',
++    ...factorLines,
++    'A factor near 0 or negative over many days is not helping the selection.',
++  ].join('\n');
++}
+diff --git a/apps/backend/src/signal-engine/layers/filtersStopTargets.spec.ts b/apps/backend/src/signal-engine/layers/filtersStopTargets.spec.ts
+index c7d1fd1..a4cca02 100644
+--- a/apps/backend/src/signal-engine/layers/filtersStopTargets.spec.ts
++++ b/apps/backend/src/signal-engine/layers/filtersStopTargets.spec.ts
+@@ -132,10 +132,10 @@ describe('Layer 4: filters F1-F8', () => {
+     ).toBe(expected);
+   });
+ 
+-  it('F6 blocks another BANK position using the loaded reference sectors', () => {
++  it('F6 blocks another financial-services position using the loaded reference sectors', () => {
+     const sectors = new ConfigSectors();
+     const openSector = sectors.sectorOf('NSE:HDFCBANK');
+-    expect(openSector).toBe('BANK');
++    expect(openSector).toBe('FINANCIAL SERVICES');
+     expect(
+       outcome(
+         filterInput({
+diff --git a/apps/backend/src/signal-engine/staticInputs.spec.ts b/apps/backend/src/signal-engine/staticInputs.spec.ts
+new file mode 100644
+index 0000000..4340190
+--- /dev/null
++++ b/apps/backend/src/signal-engine/staticInputs.spec.ts
+@@ -0,0 +1,24 @@
++import { DaySectors } from './staticInputs';
++
++describe('DaySectors', () => {
++  it('uses the universe sectors with sectors.json on top', () => {
++    const sectors = new DaySectors({ 'NSE:TCS': 'INFORMATION TECHNOLOGY' });
++    expect(sectors.sectorOf('NSE:HAL')).toBeUndefined();
++
++    sectors.setUniverse({
++      'NSE:HAL': 'CAPITAL GOODS',
++      'NSE:TCS': 'SOMETHING ELSE',
++    });
++
++    expect(sectors.sectorOf('NSE:HAL')).toBe('CAPITAL GOODS');
++    expect(sectors.sectorOf('NSE:TCS')).toBe('INFORMATION TECHNOLOGY');
++  });
++
++  it('a new day replaces the previous universe', () => {
++    const sectors = new DaySectors({});
++    sectors.setUniverse({ 'NSE:HAL': 'CAPITAL GOODS' });
++    sectors.setUniverse({ 'NSE:INFY': 'INFORMATION TECHNOLOGY' });
++    expect(sectors.sectorOf('NSE:HAL')).toBeUndefined();
++    expect(sectors.sectorOf('NSE:INFY')).toBe('INFORMATION TECHNOLOGY');
++  });
++});
+diff --git a/apps/backend/src/signal-engine/staticInputs.ts b/apps/backend/src/signal-engine/staticInputs.ts
+index 1073928..f619094 100644
+--- a/apps/backend/src/signal-engine/staticInputs.ts
++++ b/apps/backend/src/signal-engine/staticInputs.ts
+@@ -15,6 +15,26 @@ export class ConfigSectors implements SectorProvider {
+   }
+ }
+ 
++/**
++ * Sectors for the day: the universe file's industries (set each morning) with
++ * data-ref/sectors.json on top. The scanner's per-sector cap and the engine's
++ * same-sector filter (F6) then use the same names for every pick.
++ */
++export class DaySectors implements SectorProvider {
++  private day: Readonly<Record<string, string>> = {};
++
++  constructor(private readonly overrides: Readonly<Record<string, string>>) {}
++
++  /** Replaces the day's universe sectors (overrides still win). */
++  setUniverse(sectors: Readonly<Record<string, string>>): void {
++    this.day = { ...sectors };
++  }
++
++  sectorOf(symbol: string): string | undefined {
++    return this.overrides[symbol] ?? this.day[symbol];
++  }
++}
++
+ /** Scheduled events from the validated reference snapshot. */
+ export class ConfigEventCalendar implements EventCalendar {
+   constructor(
+diff --git a/apps/backend/src/types/scanner.ts b/apps/backend/src/types/scanner.ts
+index 4c8060d..2afeb4e 100644
+--- a/apps/backend/src/types/scanner.ts
++++ b/apps/backend/src/types/scanner.ts
+@@ -6,6 +6,8 @@ export type FundamentalTier = 'PASS' | 'CAUTION' | 'EXCLUDE' | 'UNSCORED';
+ export interface ScanCandidate {
+   symbol: string;
+   sector?: string;
++  /** Business group (data-ref/groups.json), for the per-group cap. */
++  group?: string;
+   prevClose?: number;
+   /** Previous day's volume / average volume over the lookback. */
+   relVolume?: number;
+diff --git a/docs/user-manual.md b/docs/user-manual.md
+index b99a311..490beb1 100644
+--- a/docs/user-manual.md
++++ b/docs/user-manual.md
+@@ -132,9 +132,17 @@ Maintain the versioned JSON files in `apps/backend/data-ref/` before starting
+ the trading pipeline. They are read once per process; restart after changes.
+ Invalid or missing files prevent the enabled pipeline from starting.
+ 
+-- `sectors.json` maps `NSE:SYMBOL` to a nonempty sector name. The 12 practice
+-  stocks are seeded; verify them and add every watchlist stock. Unknown sectors
+-  still pass F6, so a missing-sector warning requires attention.
++- `sectors.json` maps `NSE:SYMBOL` to a nonempty sector name. It overrides the
++  Nifty 100 file's industry for a stock, so it **must use the same names**
++  (e.g. `FINANCIAL SERVICES`, `INFORMATION TECHNOLOGY`); a different name such
++  as `BANK` counts as a separate sector and the scanner warns. Each day the
++  scanner's sector cap and the signal engine's same-sector filter (F6) use the
++  universe file's industries with these overrides on top. A pick with no
++  sector anywhere still passes F6, and the day start logs it.
++- `groups.json` (optional) maps `NSE:SYMBOL` to a business group, for example
++  `{"NSE:ADANIENT":"ADANI"}`. Stocks of one group move together on group news
++  even across sectors, so the scanner picks at most `maxPerGroup` of them. The
++  shipped file lists the Adani group's Nifty 100 stocks.
+ - `events.json` is an array such as
+   `[{"name":"RBI policy","at":"2026-12-17T10:00:00+05:30","scope":"ALL"}]`.
+   Enter RBI MPC and Union Budget dates from official calendars, and watchlist
+@@ -152,7 +160,7 @@ Invalid or missing files prevent the enabled pipeline from starting.
+   Nifty 100 → constituents / "Index Constituent" CSV) and save it unchanged in
+   `apps/backend/data-ref/`. NSE reviews the index every March and September;
+   replace the file after each review. Its `Industry` column also gives every
+-  stock a sector for the 2-per-sector cap (`sectors.json` entries win).
++  stock a sector for the per-sector cap and F6 (`sectors.json` entries win).
+   Without the file the scanner falls back to `MARKET_DATA_WATCHLIST`, and the
+   day start warns when the file is more than 200 days old.
+ 
+@@ -219,8 +227,9 @@ Settings are in `src/config/scanner.ts`:
+ | Setting        | Default                                           | Meaning                                                                                                                                              |
+ | -------------- | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+ | `universe`     | `NIFTY100`                                        | `NIFTY100` (from `data-ref/ind_nifty100list.csv`) or `FNO` (stocks with futures, from the Kite instrument list; trading is still cash intraday only) |
+-| `topN`         | 6                                                 | Stocks picked per day                                                                                                                                |
+-| `maxPerSector` | 2                                                 | At most this many picks per sector                                                                                                                   |
++| `topN`         | 20                                                | Stocks picked per day                                                                                                                                |
++| `maxPerSector` | 3                                                 | At most this many picks per sector                                                                                                                   |
++| `maxPerGroup`  | 2                                                 | At most this many picks per business group (`data-ref/groups.json`)                                                                                  |
+ | `preOpenAt`    | 09:12                                             | When pre-open prices are read                                                                                                                        |
+ | `filters`      | price ≥ ₹100, average range ≥ 1%, gap ≤ 5%        | Hard filters                                                                                                                                         |
+ | `weights`      | rel. volume 0.35, gap 0.25, range 0.20, news 0.20 | Ranking score                                                                                                                                        |
+@@ -232,9 +241,11 @@ Settings are in `src/config/scanner.ts`:
+    are dropped. The rest are ranked by previous-day relative volume, average
+    daily range and news.
+ 2. **Pre-open** (09:12): one Kite quote call adds the pre-open gap and order
+-   imbalance; gaps above 5% are dropped as event moves. The top 6 are picked,
+-   at most 2 per sector.
+-3. Only the picks can open new trades. Picks are stored in the `watchlist`
++   imbalance; gaps above 5% are dropped as event moves. The top 20 are picked,
++   at most 3 per sector and 2 per business group.
++3. Only the picks can open new trades. Picking more stocks gives the setups
++   more chances; it does not raise risk, because `maxOpenPositions` and
++   `maxTradesPerDay` in `config/risk.ts` still cap what is traded. Picks are stored in the `watchlist`
+    table with every stock's score and the reason any stock was excluded or
+    skipped.
+ 
+@@ -248,6 +259,22 @@ SELECT symbol, stage, rank, round(score, 3) AS score, selected,
+ FROM watchlist WHERE trade_date = current_date ORDER BY selected DESC, rank;
+ ```
+ 
++**Were they the right stocks?** The next morning, once the day's daily candles
++are stored, compare the picks with how every stock in the universe moved:
++
++```bash
++npm run scanner:scorecard -- --date 2026-12-22
++npm run scanner:scorecard -- --from 2026-12-15 --to 2026-12-31
++```
++
++It ranks the universe by the size of each stock's move (open to close, in
++14-day ATRs, and whether it moved with Nifty). It then shows how many picks were
++among the day's top movers against what random picks would get, why each big
++mover was or was not picked, and how well each scanner factor (score, relative
++volume, gap, range, news) lined up with the moves. Over many days, a factor with
++a correlation near 0 or below is not helping and its weight is worth
++reconsidering. It only reads the database.
++
+ ## 6. Checking that it is healthy
+ 
+ **`GET http://127.0.0.1:3000/health`**
+@@ -408,6 +435,7 @@ Run npm commands in `apps/backend`.
+ | `npm run replay -- ...`                   | Replay a recorded day (section 11)     |
+ | `npm run sim -- ...`                      | Simulate a recorded day (section 11)   |
+ | `npm run sim:compare -- ...`              | Compare rules over days (section 11)   |
++| `npm run scanner:scorecard -- ...`        | Check the scanner's picks (5.5)        |
+ | `npm run news:eval`                       | Measure news-scoring accuracy          |
+ 
+ | Endpoint                                                 | Purpose                                                |
+-- 
+2.43.0
+

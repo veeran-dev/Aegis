@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { deepFreeze, type DeepReadonly } from './deepFreeze';
@@ -15,6 +15,8 @@ const eventTime = z
   );
 
 const sectorsSchema = z.record(symbol, z.string().trim().min(1));
+/** Business groups whose stocks move together on group news (e.g. Adani). */
+const groupsSchema = z.record(symbol, z.string().trim().min(1));
 const eventsSchema = z.array(
   z
     .object({
@@ -31,6 +33,7 @@ const asmGsmSchema = z
 export type ScheduledEvent = DeepReadonly<z.infer<typeof eventsSchema>[number]>;
 export type ReferenceData = DeepReadonly<{
   sectors: z.infer<typeof sectorsSchema>;
+  groups: z.infer<typeof groupsSchema>;
   events: z.infer<typeof eventsSchema>;
   asmGsm: z.infer<typeof asmGsmSchema>;
 }>;
@@ -57,7 +60,11 @@ function readReferenceFile<T>(
   const parsed = schema.safeParse(input);
   if (!parsed.success) {
     const fields = parsed.error.issues.map((issue) => {
-      if (filename === 'sectors.json' && issue.path.length) return '<entry>';
+      if (
+        (filename === 'sectors.json' || filename === 'groups.json') &&
+        issue.path.length
+      )
+        return '<entry>';
       return issue.path.length ? issue.path.join('.') : '<root>';
     });
     throw new Error(
@@ -75,6 +82,10 @@ export function loadReferenceData(
 ): ReferenceData {
   return deepFreeze({
     sectors: readReferenceFile(directory, 'sectors.json', sectorsSchema),
+    // Optional: without groups.json no group cap applies.
+    groups: existsSync(join(directory, 'groups.json'))
+      ? readReferenceFile(directory, 'groups.json', groupsSchema)
+      : {},
     events: readReferenceFile(directory, 'events.json', eventsSchema),
     asmGsm: readReferenceFile(directory, 'asm-gsm.json', asmGsmSchema),
   });

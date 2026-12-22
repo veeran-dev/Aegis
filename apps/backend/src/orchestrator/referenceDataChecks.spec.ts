@@ -6,6 +6,7 @@ import { checkReferenceData } from './referenceDataChecks';
 
 const current: ReferenceData = {
   sectors: { 'NSE:TCS': 'IT' },
+  groups: {},
   events: [{ name: 'Policy', at: '2026-12-18T10:00:00+05:30', scope: 'ALL' }],
   asmGsm: { asOf: '2026-12-16', symbols: [] },
 };
@@ -38,6 +39,7 @@ describe('reference data startup checks', () => {
   it('logs and emits each missing or stale condition', () => {
     const result = run({
       sectors: {},
+      groups: {},
       events: [
         { name: 'Results', at: '2026-12-18T10:00:00+05:30', scope: 'NSE:TCS' },
       ],
@@ -75,6 +77,7 @@ describe('reference data startup checks', () => {
     checkReferenceData(
       {
         sectors: { 'NSE:TCS': 'IT' },
+        groups: {},
         events: [{ name: 'Policy', at: '2026-12-22T10:00:00+05:30' }],
         asmGsm: { asOf: '2026-12-18', symbols: [] },
       },

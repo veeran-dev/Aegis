@@ -2,8 +2,9 @@ import { deepFreeze } from './deepFreeze';
 
 /**
  * Pre-market stock selection (README.md section 6). The scanner searches a
- * universe of stocks each morning and picks today's 5-6 to trade; only the
- * picks (and the index) are streamed and traded.
+ * universe of stocks each morning and picks today's stocks to trade; only
+ * the picks (and the index) are streamed and traded. Risk limits (open
+ * positions, trades per day) do not depend on how many stocks are picked.
  */
 export const scannerConfig = deepFreeze({
   /** false: trade the MARKET_DATA_WATCHLIST stocks every day (no scanning). */
@@ -19,10 +20,19 @@ export const scannerConfig = deepFreeze({
   nifty100File: 'ind_nifty100list.csv',
   /** NSE reviews the index every March and September; warn when older. */
   universeFileMaxAgeDays: 200,
-  /** Stocks selected per day. */
-  topN: 6,
-  /** At most this many selected stocks per sector (data-ref/sectors.json). */
-  maxPerSector: 2,
+  /** Stocks selected per day (streamed and evaluated every candle). */
+  topN: 20,
+  /**
+   * At most this many selected stocks per sector. Sectors are the Nifty 100
+   * file's industries; data-ref/sectors.json overrides them per stock and must
+   * use the same names, or the cap counts them as different sectors.
+   */
+  maxPerSector: 3,
+  /**
+   * At most this many selected stocks per business group (data-ref/groups.json,
+   * optional): group stocks move together on group news, across sectors.
+   */
+  maxPerGroup: 2,
   /** Pre-open is read after price discovery (09:08) and before the open. */
   preOpenAt: '09:12',
   /** Daily candles used for average volume. */

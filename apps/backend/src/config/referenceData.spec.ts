@@ -1,7 +1,7 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadReferenceData } from './referenceData';
+import { loadReferenceData, REFERENCE_DATA_DIR } from './referenceData';
 import { ConfigRestrictedList } from '../risk-manager/quotes';
 
 describe('reference data loader', () => {
@@ -21,6 +21,36 @@ describe('reference data loader', () => {
   });
 
   afterEach(() => rmSync(directory, { recursive: true, force: true }));
+
+  it('groups.json is optional', () => {
+    expect(loadReferenceData(directory).groups).toEqual({});
+    writeFileSync(join(directory, 'groups.json'), '{"NSE:ADANIENT":"ADANI"}');
+    expect(loadReferenceData(directory).groups['NSE:ADANIENT']).toBe('ADANI');
+  });
+
+  it('rejects an invalid groups.json', () => {
+    writeFileSync(join(directory, 'groups.json'), '{"ADANIENT":"ADANI"}');
+    expect(() => loadReferenceData(directory)).toThrow(/groups\.json/);
+  });
+
+  it('the shipped reference files agree with the Nifty 100 sector names', () => {
+    const shipped = loadReferenceData();
+    const csv = readFileSync(
+      join(REFERENCE_DATA_DIR, 'ind_nifty100list.csv'),
+      'utf8',
+    );
+    const industries = new Set(
+      csv
+        .split('\n')
+        .slice(1)
+        .map((line) => line.split(',')[1]?.trim().toUpperCase())
+        .filter(Boolean),
+    );
+    for (const name of Object.values(shipped.sectors)) {
+      expect(industries.has(name)).toBe(true);
+    }
+    expect(Object.keys(shipped.groups).length).toBeGreaterThan(0);
+  });
 
   it('loads and deeply freezes a valid snapshot', () => {
     const data = loadReferenceData(directory);

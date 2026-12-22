@@ -29,6 +29,8 @@ export interface ScannerDeps {
   news: NewsScores;
   /** Hand-maintained sectors (data-ref/sectors.json); they win over the universe's. */
   sectors: Readonly<Record<string, string>>;
+  /** Business groups (data-ref/groups.json) for the per-group cap. */
+  groups?: Readonly<Record<string, string>>;
   restricted: readonly string[];
   preOpen?: PreOpenSource;
   fundamentals?: FundamentalGate;
@@ -122,10 +124,12 @@ export class Scanner {
         this.config.rangeLookbackDays,
       );
 
+      this.warnUnknownSectorNames(universe.sectors);
       const candidates = [];
       for (const symbol of universe.symbols) {
         const daily = await this.daily(symbol, tradeDate, limit);
         const sector = this.deps.sectors[symbol] ?? universe.sectors?.[symbol];
+        const group = this.deps.groups?.[symbol];
         candidates.push(
           buildCandidate(
             {
@@ -134,6 +138,7 @@ export class Scanner {
               ...(quotes[symbol] ? { preOpen: quotes[symbol] } : {}),
               newsScore: this.deps.news.effectiveScore(symbol, now),
               ...(sector ? { sector } : {}),
+              ...(group ? { group } : {}),
               restricted: this.deps.restricted.includes(symbol),
               fundamentalTier: await this.tier(symbol),
             },
@@ -174,6 +179,30 @@ export class Scanner {
       this.deps.alert('error', `Scanner ${stage} failed (${reason})`);
       return undefined;
     }
+  }
+
+  /**
+   * sectors.json overrides the universe's sectors per stock. A name the
+   * universe never uses (e.g. "BANK" next to "FINANCIAL SERVICES") splits one
+   * sector into two, so the per-sector cap lets in twice as many.
+   */
+  private warnUnknownSectorNames(
+    universeSectors: Readonly<Record<string, string>> | undefined,
+  ): void {
+    const known = new Set(Object.values(universeSectors ?? {}));
+    if (known.size === 0) return;
+    const unknown = [
+      ...new Set(
+        Object.values(this.deps.sectors).filter((name) => !known.has(name)),
+      ),
+    ].sort();
+    if (unknown.length === 0) return;
+    const message =
+      `sectors.json uses sector names the universe file does not: ${unknown.join(
+        ', ',
+      )}; ` + 'the per-sector cap counts them as separate sectors';
+    this.deps.logger.warn(message);
+    this.deps.alert('warn', message);
   }
 
   private async quotes(

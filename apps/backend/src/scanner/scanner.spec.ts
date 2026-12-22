@@ -94,6 +94,43 @@ describe('Scanner', () => {
     expect(selection?.selected).toEqual(['NSE:A', 'NSE:B']);
   });
 
+  it('applies the group cap from data-ref groups', async () => {
+    const { scanner } = setup('09:20:00', {
+      groups: { 'NSE:A': 'ADANI', 'NSE:B': 'ADANI' },
+      config: { ...scannerConfig, topN: 3, maxPerGroup: 1 },
+    });
+    const selection = await scanner.run('PRE_OPEN', universe);
+    const skipped = selection?.candidates.filter((c) =>
+      c.skippedReason?.startsWith('group ADANI'),
+    );
+    expect(skipped).toHaveLength(1);
+    expect(selection?.selected).toHaveLength(2);
+  });
+
+  it('warns when sectors.json uses names the universe file does not', async () => {
+    const { scanner, alerts } = setup('09:20:00', {
+      sectors: { 'NSE:A': 'BANK' },
+    });
+    await scanner.run('PRE_OPEN', {
+      ...universe,
+      sectors: { 'NSE:B': 'FINANCIAL SERVICES', 'NSE:C': 'FINANCIAL SERVICES' },
+    });
+    expect(alerts.join('\n')).toContain(
+      'sectors.json uses sector names the universe file does not: BANK',
+    );
+  });
+
+  it('does not warn when the names match', async () => {
+    const { scanner, alerts } = setup('09:20:00', {
+      sectors: { 'NSE:A': 'FINANCIAL SERVICES' },
+    });
+    await scanner.run('PRE_OPEN', {
+      ...universe,
+      sectors: { 'NSE:B': 'FINANCIAL SERVICES' },
+    });
+    expect(alerts.join('\n')).not.toContain('sectors.json');
+  });
+
   it('schedules the pre-open stage at 09:12 and can cancel it', () => {
     const { clock, scanner } = setup('08:40:00');
     const fired = jest.fn();

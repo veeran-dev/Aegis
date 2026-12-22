@@ -132,9 +132,17 @@ Maintain the versioned JSON files in `apps/backend/data-ref/` before starting
 the trading pipeline. They are read once per process; restart after changes.
 Invalid or missing files prevent the enabled pipeline from starting.
 
-- `sectors.json` maps `NSE:SYMBOL` to a nonempty sector name. The 12 practice
-  stocks are seeded; verify them and add every watchlist stock. Unknown sectors
-  still pass F6, so a missing-sector warning requires attention.
+- `sectors.json` maps `NSE:SYMBOL` to a nonempty sector name. It overrides the
+  Nifty 100 file's industry for a stock, so it **must use the same names**
+  (e.g. `FINANCIAL SERVICES`, `INFORMATION TECHNOLOGY`); a different name such
+  as `BANK` counts as a separate sector and the scanner warns. Each day the
+  scanner's sector cap and the signal engine's same-sector filter (F6) use the
+  universe file's industries with these overrides on top. A pick with no
+  sector anywhere still passes F6, and the day start logs it.
+- `groups.json` (optional) maps `NSE:SYMBOL` to a business group, for example
+  `{"NSE:ADANIENT":"ADANI"}`. Stocks of one group move together on group news
+  even across sectors, so the scanner picks at most `maxPerGroup` of them. The
+  shipped file lists the Adani group's Nifty 100 stocks.
 - `events.json` is an array such as
   `[{"name":"RBI policy","at":"2026-12-17T10:00:00+05:30","scope":"ALL"}]`.
   Enter RBI MPC and Union Budget dates from official calendars, and watchlist
@@ -152,7 +160,7 @@ Invalid or missing files prevent the enabled pipeline from starting.
   Nifty 100 → constituents / "Index Constituent" CSV) and save it unchanged in
   `apps/backend/data-ref/`. NSE reviews the index every March and September;
   replace the file after each review. Its `Industry` column also gives every
-  stock a sector for the 2-per-sector cap (`sectors.json` entries win).
+  stock a sector for the per-sector cap and F6 (`sectors.json` entries win).
   Without the file the scanner falls back to `MARKET_DATA_WATCHLIST`, and the
   day start warns when the file is more than 200 days old.
 
@@ -219,8 +227,9 @@ Settings are in `src/config/scanner.ts`:
 | Setting        | Default                                           | Meaning                                                                                                                                              |
 | -------------- | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `universe`     | `NIFTY100`                                        | `NIFTY100` (from `data-ref/ind_nifty100list.csv`) or `FNO` (stocks with futures, from the Kite instrument list; trading is still cash intraday only) |
-| `topN`         | 6                                                 | Stocks picked per day                                                                                                                                |
-| `maxPerSector` | 2                                                 | At most this many picks per sector                                                                                                                   |
+| `topN`         | 20                                                | Stocks picked per day                                                                                                                                |
+| `maxPerSector` | 3                                                 | At most this many picks per sector                                                                                                                   |
+| `maxPerGroup`  | 2                                                 | At most this many picks per business group (`data-ref/groups.json`)                                                                                  |
 | `preOpenAt`    | 09:12                                             | When pre-open prices are read                                                                                                                        |
 | `filters`      | price ≥ ₹100, average range ≥ 1%, gap ≤ 5%        | Hard filters                                                                                                                                         |
 | `weights`      | rel. volume 0.35, gap 0.25, range 0.20, news 0.20 | Ranking score                                                                                                                                        |
@@ -232,9 +241,11 @@ Settings are in `src/config/scanner.ts`:
    are dropped. The rest are ranked by previous-day relative volume, average
    daily range and news.
 2. **Pre-open** (09:12): one Kite quote call adds the pre-open gap and order
-   imbalance; gaps above 5% are dropped as event moves. The top 6 are picked,
-   at most 2 per sector.
-3. Only the picks can open new trades. Picks are stored in the `watchlist`
+   imbalance; gaps above 5% are dropped as event moves. The top 20 are picked,
+   at most 3 per sector and 2 per business group.
+3. Only the picks can open new trades. Picking more stocks gives the setups
+   more chances; it does not raise risk, because `maxOpenPositions` and
+   `maxTradesPerDay` in `config/risk.ts` still cap what is traded. Picks are stored in the `watchlist`
    table with every stock's score and the reason any stock was excluded or
    skipped.
 
@@ -247,6 +258,22 @@ SELECT symbol, stage, rank, round(score, 3) AS score, selected,
        excluded_reason, skipped_reason
 FROM watchlist WHERE trade_date = current_date ORDER BY selected DESC, rank;
 ```
+
+**Were they the right stocks?** The next morning, once the day's daily candles
+are stored, compare the picks with how every stock in the universe moved:
+
+```bash
+npm run scanner:scorecard -- --date 2026-12-22
+npm run scanner:scorecard -- --from 2026-12-15 --to 2026-12-31
+```
+
+It ranks the universe by the size of each stock's move (open to close, in
+14-day ATRs, and whether it moved with Nifty). It then shows how many picks were
+among the day's top movers against what random picks would get, why each big
+mover was or was not picked, and how well each scanner factor (score, relative
+volume, gap, range, news) lined up with the moves. Over many days, a factor with
+a correlation near 0 or below is not helping and its weight is worth
+reconsidering. It only reads the database.
 
 ## 6. Checking that it is healthy
 
@@ -408,6 +435,7 @@ Run npm commands in `apps/backend`.
 | `npm run replay -- ...`                   | Replay a recorded day (section 11)     |
 | `npm run sim -- ...`                      | Simulate a recorded day (section 11)   |
 | `npm run sim:compare -- ...`              | Compare rules over days (section 11)   |
+| `npm run scanner:scorecard -- ...`        | Check the scanner's picks (5.5)        |
 | `npm run news:eval`                       | Measure news-scoring accuracy          |
 
 | Endpoint                                                 | Purpose                                                |
