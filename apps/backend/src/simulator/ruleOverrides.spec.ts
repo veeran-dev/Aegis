@@ -1,0 +1,76 @@
+import { riskConfig } from '../config/risk';
+import { rules } from '../config/rules';
+import {
+  applyRuleOverrides,
+  overridableRules,
+  RuleOverrideError,
+} from './ruleOverrides';
+
+describe('applyRuleOverrides', () => {
+  it('applies an allowed numeric override to a copy', () => {
+    const { config, applied } = applyRuleOverrides({
+      'breakout.minVolRatio': 1.2,
+    });
+    expect(config.breakout.minVolRatio).toBe(1.2);
+    expect(applied).toEqual([
+      { key: 'breakout.minVolRatio', from: 1.8, to: 1.2 },
+    ]);
+    // Live rules are untouched and the copy is frozen.
+    expect(rules.breakout.minVolRatio).toBe(1.8);
+    expect(Object.isFrozen(config.breakout)).toBe(true);
+    expect(config.time).toEqual(rules.time);
+  });
+
+  it('accepts the single allowed regime key', () => {
+    const { config } = applyRuleOverrides({ 'regime.minNiftyMovePct': 0.1 });
+    expect(config.regime.minNiftyMovePct).toBe(0.1);
+    expect(config.regime.shockPct15m).toBe(rules.regime.shockPct15m);
+  });
+
+  it('boundary: 0 is allowed, an unchanged value is not listed', () => {
+    const { config, applied } = applyRuleOverrides({
+      'filters.cooldownCandles': 0,
+      'orb.maxGapPct': rules.orb.maxGapPct,
+    });
+    expect(config.filters.cooldownCandles).toBe(0);
+    expect(applied.map((a) => a.key)).toEqual(['filters.cooldownCandles']);
+  });
+
+  it.each([
+    ['time.cutoff', 1],
+    ['engine.batchWindowMs', 1],
+    ['regime.shockPct15m', 3],
+    ['breakout.mode', 1],
+    ['breakout.unknown', 1],
+    ['maxOpenPositions', 5],
+    ['risk.capital', 1],
+  ])('rejects %s (not overridable)', (key, value) => {
+    expect(() => applyRuleOverrides({ [key]: value })).toThrow(
+      RuleOverrideError,
+    );
+  });
+
+  it.each([-0.1, Number.NaN, Number.POSITIVE_INFINITY, '1.2', null])(
+    'rejects the value %p',
+    (value) => {
+      expect(() =>
+        applyRuleOverrides({ 'breakout.minVolRatio': value }),
+      ).toThrow(RuleOverrideError);
+    },
+  );
+
+  it('only reaches rules.ts sections and never risk limits', () => {
+    const before = JSON.stringify(riskConfig);
+    const keys = overridableRules().map((r) => r.key);
+    for (const key of keys) {
+      expect(key).toMatch(
+        /^(orb|breakout|pullback|filters|cpr|stop|targets)\.|^regime\.minNiftyMovePct$/,
+      );
+    }
+    expect(keys).toContain('pullback.triggerVolRatio');
+    expect(keys).not.toContain('breakout.mode');
+    const all = Object.fromEntries(keys.map((key) => [key, 0]));
+    applyRuleOverrides(all);
+    expect(JSON.stringify(riskConfig)).toBe(before);
+  });
+});

@@ -15,7 +15,12 @@ import {
 } from '../config/env';
 import { PgSnapshotStore } from '../indicators/snapshotStore';
 import { PgLevelsStore } from '../levels/levelsStore';
-import { createAppLogger, type AppLogger } from '../logger/appLogger';
+import {
+  createAppLogger,
+  dailyLogPath,
+  type AppLogger,
+} from '../logger/appLogger';
+import { attachFlowTracer } from '../logger/flowTracer';
 import { EventLogger } from '../logger/eventLogger';
 import { PgEventSink } from '../logger/eventSink';
 import { NdjsonSpillStore } from '../logger/ndjsonSpillStore';
@@ -95,7 +100,13 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
       );
     }
     const clock = new RealClock();
-    const logger = createAppLogger({ level: env.logLevel, mode: env.mode });
+    const logFile = dailyLogPath(env.logDir, 'trading', istDate(clock.now()));
+    const logger = createAppLogger({
+      level: env.logLevel,
+      mode: env.mode,
+      filePath: logFile,
+    });
+    this.nest.log(`Trading log file: ${logFile}`);
     this.logger = logger;
     const pool = new Pool({ connectionString: env.databaseUrl });
     this.pool = pool;
@@ -155,6 +166,7 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
     this.system = system;
 
     domainWriter.attach(system.hub);
+    attachFlowTracer(system.hub, logger);
     this.eventLogger = new EventLogger(
       clock,
       new PgEventSink(pool),

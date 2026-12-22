@@ -1,6 +1,6 @@
 import type { Bus } from '../bus/bus';
 import type { Cancel, Clock } from '../clock/clock';
-import { istMinutesOfDay, parseHhmm } from '../clock/ist';
+import { formatIst, istMinutesOfDay, parseHhmm } from '../clock/ist';
 import { marketConfig } from '../config/market';
 import { riskConfig } from '../config/risk';
 import { rules, type RulesConfig } from '../config/rules';
@@ -215,7 +215,17 @@ export class SignalEngine {
 
   private apply(symbol: string, event: MachineEvent): void {
     const runtime = this.runtimes.get(symbol);
-    if (runtime) runtime.machine = transition(runtime.machine, event);
+    if (!runtime) return;
+    const before = runtime.machine.state;
+    runtime.machine = transition(runtime.machine, event);
+    if (runtime.machine.state !== before) {
+      this.deps.logger.debug('Symbol state changed', {
+        symbol,
+        event: event.type,
+        from: before,
+        to: runtime.machine.state,
+      });
+    }
   }
 
   private onLevelsReady(list: readonly LevelsSnapshot[]): void {
@@ -233,8 +243,17 @@ export class SignalEngine {
           type: 'DISABLE',
           reason: 'missing levels',
         });
+        this.deps.logger.warn('Symbol disabled: no levels for today', {
+          symbol,
+        });
       }
     }
+    this.deps.logger.info('Levels received', {
+      enabled: this.stocks.filter(
+        (s) => this.runtimes.get(s)?.machine.state !== 'DISABLED',
+      ),
+      index: this.indexLevels ? 'ok' : 'missing',
+    });
   }
 
   private onLevelsUpdated(list: readonly LevelsSnapshot[]): void {
@@ -260,7 +279,7 @@ export class SignalEngine {
       snapshot.symbol,
       snapshot,
     );
-    if (this.isComplete(batch)) this.flush(at);
+    if (this.isComplete(batch)) this.flush(at, 'complete');
   }
 
   private batchFor(at: number): Batch {
@@ -269,7 +288,7 @@ export class SignalEngine {
       batch = { at, snap5: new Map(), snap15: new Map() };
       batch.cancelTimer = this.deps.clock.after(
         this.config.engine.batchWindowMs,
-        () => this.flush(at),
+        () => this.flush(at, 'timeout'),
       );
       this.batches.set(at, batch);
     }
@@ -294,29 +313,80 @@ export class SignalEngine {
     );
   }
 
-  private flush(at: number): void {
+  private flush(at: number, why: 'complete' | 'timeout'): void {
     const batch = this.batches.get(at);
     if (!batch) return;
     batch.cancelTimer?.();
     this.batches.delete(at);
     this.lastFlushedAt = Math.max(this.lastFlushedAt, at);
+    const { logger } = this.deps;
+    const candle = formatIst(new Date(at)).slice(11, 16);
+    const missing = [this.indexSymbol, ...this.stocks].filter(
+      (symbol) => !batch.snap5.has(symbol),
+    );
+    logger.debug('Candle batch flushed', {
+      candle,
+      why,
+      received5m: batch.snap5.size,
+      received15m: batch.snap15.size,
+      missing,
+    });
 
     this.updateRegime(batch);
     this.updateBiases(batch);
 
     const candidates: Array<{ signal: Signal; score: number }> = [];
+    const reasons: Record<string, number> = {};
+    const notSelected: string[] = [];
+    const noSnapshot: string[] = [];
     for (const symbol of this.stocks) {
       // Not picked by today's scanner: no new trades (no evaluation either).
-      if (!this.isSelected(symbol)) continue;
+      if (!this.isSelected(symbol)) {
+        notSelected.push(symbol);
+        continue;
+      }
       const snapshot = batch.snap5.get(symbol);
       const runtime = this.runtimes.get(symbol);
-      if (!snapshot || !runtime) continue;
+      if (!snapshot || !runtime) {
+        noSnapshot.push(symbol);
+        continue;
+      }
       const result = this.evaluate(symbol, runtime, snapshot);
-      this.deps.bus.emit('rule.evaluated', result.evaluation);
+      const { evaluation } = result;
+      this.deps.bus.emit('rule.evaluated', evaluation);
+      const reason =
+        evaluation.outcome === 'SIGNAL'
+          ? 'SIGNAL'
+          : `L${evaluation.layer} ${evaluation.reason ?? 'no reason'}`;
+      reasons[reason] = (reasons[reason] ?? 0) + 1;
+      logger.debug('Stock evaluated', {
+        candle,
+        symbol,
+        outcome: evaluation.outcome,
+        layer: evaluation.layer,
+        reason: evaluation.reason,
+        regime: evaluation.regime ?? 'UNKNOWN',
+        bias: evaluation.bias,
+        setupTried: evaluation.setupTried,
+        failed: evaluation.results
+          .filter((r) => r.required && !r.passed)
+          .map((r) => `${r.id}: ${r.detail}`),
+      });
       if (result.signal && result.score !== undefined) {
         candidates.push({ signal: result.signal, score: result.score });
       }
     }
+    logger.info('Candle evaluated', {
+      candle,
+      why,
+      regime: this.regime ?? 'UNKNOWN',
+      evaluated: Object.values(reasons).reduce((n, v) => n + v, 0),
+      outcomes: reasons,
+      signals: candidates.map((c) => `${c.signal.symbol} ${c.signal.side}`),
+      ...(notSelected.length > 0 ? { notSelected } : {}),
+      ...(noSnapshot.length > 0 ? { noSnapshot } : {}),
+      ...(this.killSwitch ? { killSwitch: true } : {}),
+    });
     this.emitRanked(candidates);
   }
 
@@ -389,6 +459,7 @@ export class SignalEngine {
     if (!base || previousClose === undefined) {
       this.deps.logger.warn(
         'Nifty regime unavailable: missing 5m data or levels',
+        { has5m: base !== undefined, hasLevels: previousClose !== undefined },
       );
       return;
     }
@@ -399,7 +470,18 @@ export class SignalEngine {
       ema20_15m: index15m.ema20,
       dayChangePct: ((base.close - previousClose) / previousClose) * 100,
     };
+    const previousRegime = this.regime;
     this.regime = niftyRegime(state, this.config);
+    this.deps.logger.info('Nifty regime', {
+      regime: this.regime,
+      previous: previousRegime ?? 'UNKNOWN',
+      close: state.close,
+      vwap: state.vwap,
+      ema9_15m: state.ema9_15m,
+      ema20_15m: state.ema20_15m,
+      dayChangePct: Math.round(state.dayChangePct * 1000) / 1000,
+      change15mPct: Math.round(change * 1000) / 1000,
+    });
     this.deps.bus.emit('regime.updated', {
       regime: this.regime,
       at: index15m.ts,
@@ -446,6 +528,7 @@ export class SignalEngine {
       const runtime = this.runtimes.get(symbol);
       if (!runtime?.levels || snapshot.dirty) continue;
       const { levels } = runtime;
+      const previousBias = runtime.bias;
       runtime.bias = stockBias({
         price: snapshot.close,
         dailyClose: levels.pdc,
@@ -456,6 +539,14 @@ export class SignalEngine {
         bc: levels.bc,
         m15: snapshot,
       });
+      if (runtime.bias !== previousBias) {
+        this.deps.logger.info('Stock bias changed', {
+          symbol,
+          from: previousBias,
+          to: runtime.bias,
+          price: snapshot.close,
+        });
+      }
     }
   }
 
@@ -463,12 +554,31 @@ export class SignalEngine {
   private emitRanked(
     candidates: Array<{ signal: Signal; score: number }>,
   ): void {
-    if (this.killSwitch) return;
+    if (this.killSwitch) {
+      if (candidates.length > 0) {
+        this.deps.logger.warn('Signals dropped: kill switch is on', {
+          symbols: candidates.map((c) => c.signal.symbol),
+        });
+      }
+      return;
+    }
     const ranked = [...candidates].sort(
       (a, b) =>
         b.score - a.score || a.signal.symbol.localeCompare(b.signal.symbol),
     );
-    for (const { signal } of ranked) {
+    for (const { signal, score } of ranked) {
+      this.deps.logger.info('Signal created', {
+        correlationId: signal.id,
+        symbol: signal.symbol,
+        side: signal.side,
+        setup: signal.setup,
+        entryType: signal.entryType,
+        entry: signal.entry,
+        stopLoss: signal.stopLoss,
+        t1: signal.t1,
+        t2: signal.t2,
+        score,
+      });
       this.apply(signal.symbol, { type: 'SIGNAL_CREATED' });
       this.liveSignals.set(signal.id, signal.symbol);
       this.deps.bus.emit('signal.created', signal, {

@@ -1,3 +1,4 @@
+import { describeError } from '../shared/describeError';
 import type { Clock } from '../clock/clock';
 import { istDate, istDayStart } from '../clock/ist';
 import { marketConfig, type MarketConfig } from '../config/market';
@@ -182,18 +183,7 @@ export class HistoryLoader {
 }
 
 function describeHistoryError(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (
-    typeof error === 'object' &&
-    error !== null &&
-    'message' in error &&
-    typeof error.message === 'string'
-  ) {
-    return 'error_type' in error && typeof error.error_type === 'string'
-      ? `${error.error_type}: ${error.message}`
-      : error.message;
-  }
-  return String(error);
+  return describeError(error);
 }
 
 function toCandle(

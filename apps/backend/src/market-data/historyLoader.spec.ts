@@ -138,7 +138,8 @@ describe('HistoryLoader', () => {
       'InputException: Historical data unavailable',
     ],
     [{ message: 'Historical data unavailable' }, 'Historical data unavailable'],
-    [{ message: 503 }, '[object Object]'],
+    [{ message: 503 }, '{"message":503}'],
+    [{}, 'unknown error object'],
     [new Error('kite down'), 'kite down'],
     ['connection closed', 'connection closed'],
   ])(

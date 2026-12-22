@@ -13,6 +13,7 @@ const TRADING_DIRS = [
   'orchestrator',
   'shared',
   'scanner',
+  'simulator',
 ];
 
 // Pipeline files inside the pre-existing market-data directory.

@@ -5,7 +5,7 @@ import { instrumentConfig } from '../config/instruments';
 import { marketConfig } from '../config/market';
 import { getReferenceData, type ReferenceData } from '../config/referenceData';
 import { riskConfig } from '../config/risk';
-import { rules } from '../config/rules';
+import { rules, type RulesConfig } from '../config/rules';
 import { IndicatorEngine } from '../indicators/engine';
 import type { SnapshotStore } from '../indicators/snapshotStore';
 import { LevelsService } from '../levels/service';
@@ -92,6 +92,11 @@ export interface TradingSystemDeps {
   feed?: FeedControl;
   /** Overrides config/scanner.ts (tests, replays). */
   scannerConfig?: ScannerConfig;
+  /**
+   * Overrides config/rules.ts for the signal engine. Simulator what-if runs
+   * only: the live runtime never passes it. Risk limits cannot be overridden.
+   */
+  rulesConfig?: RulesConfig;
   newId: () => string;
   /** Omit for the PaperBroker; a live broker is only accepted when mode is live. */
   broker?: Broker;
@@ -115,7 +120,9 @@ const PAPER_MARGIN_FACTOR = 0.2;
  */
 export function createTradingSystem(deps: TradingSystemDeps) {
   const { clock, logger, mode } = deps;
-  if (mode !== 'paper' && !deps.broker) {
+  /** Paper, replay and backtest all trade against the in-process PaperBroker. */
+  const simulated = mode !== 'live';
+  if (mode === 'live' && !deps.broker) {
     throw new Error('Live mode needs an explicit broker; none is configured.');
   }
   if (mode === 'live' && (!deps.tagStore || !deps.recovery)) {
@@ -144,7 +151,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
   );
 
   const paper =
-    mode === 'paper'
+    simulated && !deps.broker
       ? new PaperBroker({
           clock,
           logger,
@@ -226,6 +233,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     events: new ConfigEventCalendar(referenceData),
     logger,
     newId: deps.newId,
+    ...(deps.rulesConfig ? { config: deps.rulesConfig } : {}),
   });
   const risk = new RiskManager({
     clock,

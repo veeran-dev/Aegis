@@ -1,3 +1,4 @@
+import { describeError } from '../shared/describeError';
 import type { CandleRepaired } from '../types/candle';
 import type { Candle } from '../types/candle';
 import type { Cancel, Clock } from '../clock/clock';
@@ -292,7 +293,7 @@ export class CandleBackfiller {
         await this.repairOnce(symbol, range);
         return;
       } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
+        const reason = describeError(error);
         this.deps.logger.warn('Candle repair attempt failed', {
           symbol,
           attempt: attempt + 1,

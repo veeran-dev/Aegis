@@ -202,6 +202,26 @@ export class RiskManager {
     );
 
     if (decision.approved) this.reserve(signal);
+    const account = this.account.snapshot();
+    this.deps.logger.info(
+      decision.approved ? 'Risk approved' : 'Risk rejected',
+      {
+        correlationId: signal.id,
+        symbol: signal.symbol,
+        side: signal.side,
+        quantity: decision.quantity,
+        riskPerShare: signal.riskPerShare,
+        riskAmount: decision.quantity * signal.riskPerShare,
+        failed: decision.checks.filter((c) => !c.passed).map((c) => c.id),
+        checks: decision.checks.map(
+          (c) => `${c.id} ${c.passed ? 'PASS' : 'FAIL'}: ${c.detail}`,
+        ),
+        availableMargin: account.availableMargin,
+        openPositions: account.openPositions.length,
+        pending: account.pending.length,
+        tradesToday: account.tradesToday,
+      },
+    );
     this.deps.bus.emit(
       decision.approved ? 'risk.approved' : 'risk.rejected',
       { signal, decision },
@@ -223,6 +243,11 @@ export class RiskManager {
   }
 
   private releaseSlot(signalId: string): void {
+    if (this.pendingTimers.has(signalId)) {
+      this.deps.logger.debug('Pending risk slot released', {
+        correlationId: signalId,
+      });
+    }
     this.account.release(signalId);
     this.clearPendingTimer(signalId);
   }
@@ -235,6 +260,7 @@ export class RiskManager {
   private trip(reason: string): void {
     if (!this.killSwitch.trip(reason, this.deps.clock.now())) return;
     this.account.setKillSwitch(true);
+    this.deps.logger.error('Kill switch tripped', { reason });
     this.deps.bus.emit('system.alert', {
       level: 'critical',
       message: `Kill switch tripped: ${reason}`,

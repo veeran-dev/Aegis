@@ -344,6 +344,16 @@ export class Executor {
       validUntil: signal.validUntil,
     };
     this.positions.set(signal.id, managed);
+    this.deps.logger.info('Entry requested', {
+      correlationId: signal.id,
+      symbol: signal.symbol,
+      side: signal.side,
+      entryType: signal.entryType,
+      entry: signal.entry,
+      stopLoss: signal.stopLoss,
+      quantity: decision.quantity,
+      validUntil: signal.validUntil.toISOString(),
+    });
     this.enqueue(() => this.placeEntry(managed, signal));
   }
 
@@ -417,6 +427,18 @@ export class Executor {
     const before = managed.ctx;
     const { ctx, actions } = step(before, event);
     managed.ctx = ctx;
+    if (actions.length > 0 || before.state !== ctx.state) {
+      this.deps.logger.debug('Position machine step', {
+        correlationId: ctx.signalId,
+        symbol: ctx.symbol,
+        event: event.type,
+        from: before.state,
+        to: ctx.state,
+        stop: ctx.stop,
+        openQty: ctx.openQty,
+        actions: actions.map((a) => a.type),
+      });
+    }
     this.publishLifecycle(managed, before);
     if (actions.length > 0) this.enqueue(() => this.perform(managed, actions));
   }
@@ -426,12 +448,24 @@ export class Executor {
     const { bus, clock } = this.deps;
     const correlationId = after.signalId;
 
+    const log = (message: string) =>
+      this.deps.logger.info(message, {
+        correlationId,
+        symbol: after.symbol,
+        side: after.side,
+        state: after.state,
+        openQty: after.openQty,
+        stop: after.stop,
+        realizedPnl: after.realizedPnl,
+      });
     if (before.state === 'ENTRY_PENDING' && after.state === 'OPEN_FULL') {
+      log('Position opened');
       managed.openedAt = clock.now();
       bus.emit('position.opened', this.toPosition(managed), { correlationId });
       return;
     }
     if (before.state === 'ENTRY_PENDING' && after.state === 'CANCELLED') {
+      log('Entry ended without a fill');
       managed.expiry?.();
       bus.emit('signal.expired', {
         signalId: after.signalId,
@@ -441,6 +475,7 @@ export class Executor {
       return;
     }
     if (before.state !== 'CLOSED' && after.state === 'CLOSED') {
+      log('Position closed');
       managed.closedAt = clock.now();
       managed.expiry?.();
       this.closedRealized += after.realizedPnl;
@@ -455,6 +490,13 @@ export class Executor {
         before.openQty !== after.openQty ||
         before.state !== after.state)
     ) {
+      log(
+        before.stop !== after.stop
+          ? 'Position stop moved'
+          : before.openQty !== after.openQty
+          ? 'Position partially exited'
+          : 'Position state changed',
+      );
       bus.emit('position.updated', this.toPosition(managed), { correlationId });
     }
   }
@@ -922,6 +964,20 @@ export class Executor {
       ...(broker.avgPrice !== undefined ? { avgPrice: broker.avgPrice } : {}),
     };
     managed.orders.set(broker.tag, order);
+    this.deps.logger.info('Order updated', {
+      correlationId: managed.ctx.signalId,
+      symbol: order.symbol,
+      kind,
+      side: order.side,
+      orderType: order.orderType,
+      quantity: order.quantity,
+      status: order.status,
+      price: order.price,
+      triggerPrice: order.triggerPrice,
+      filledQty: order.filledQty,
+      avgPrice: order.avgPrice,
+      reason: order.reason,
+    });
     this.deps.bus.emit('order.updated', order, {
       correlationId: managed.ctx.signalId,
     });

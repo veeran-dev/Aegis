@@ -14,6 +14,7 @@ const envSchema = z
     TRADING_ENABLED: z.enum(['true', 'false']).default('false'),
     MARKET_DATA_WATCHLIST: z.string().default('NSE:TCS'),
     EVENT_SPILL_DIR: z.string().min(1).default('data/event-spill'),
+    LOG_DIR: z.string().min(1).default('logs'),
   })
   .superRefine((env, ctx) => {
     if (env.TRADING_MODE === 'live' && env.CONFIRM_LIVE !== 'yes') {
@@ -30,6 +31,8 @@ export interface TradingEnv {
   readonly logLevel: (typeof LOG_LEVELS)[number];
   readonly databaseUrl: string;
   readonly eventSpillDir: string;
+  /** Directory for the daily log file (console output is kept as well). */
+  readonly logDir: string;
   /** The trading pipeline only runs when explicitly enabled. */
   readonly tradingEnabled: boolean;
   /** News scoring runs only when a key is set; otherwise news stays neutral. */
@@ -61,6 +64,7 @@ export function loadTradingEnv(
     logLevel: env.LOG_LEVEL,
     databaseUrl: env.DATABASE_URL,
     eventSpillDir: env.EVENT_SPILL_DIR,
+    logDir: env.LOG_DIR,
     tradingEnabled: env.TRADING_ENABLED === 'true',
     ...(env.ANTHROPIC_API_KEY
       ? { anthropicApiKey: env.ANTHROPIC_API_KEY }
