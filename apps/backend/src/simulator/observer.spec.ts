@@ -102,6 +102,7 @@ describe('SimObserver', () => {
             r('B_WINDOW', true),
             r('B1', true),
             r('B5', false),
+            r('B7', true),
             // Pullback misses by two: a blocker, not a near miss.
             r('C_WINDOW', true),
             r('C3', false),
@@ -131,11 +132,42 @@ describe('SimObserver', () => {
     });
   });
 
+  it('is not a near miss when the setup stopped before its last rule', () => {
+    const o = new SimObserver(new Set(['NSE:TCS']), 10);
+    o.observe(
+      envelope(
+        'rule.evaluated',
+        evaluation({
+          results: [
+            // ORB stopped at the day-type gate: A1-A6 never ran.
+            r('A_WINDOW', true),
+            r('A_DAYTYPE', false),
+            r('A_GAP', true),
+            // Pullback stopped at C3: C4-C7 never ran.
+            r('C_WINDOW', true),
+            r('C1', true),
+            r('C3', false),
+          ],
+        }),
+      ),
+    );
+    const report = o.report();
+    expect(report.nearMisses).toEqual([]);
+    // Still counted as what blocked the setup.
+    expect(report.blockers).toEqual({
+      ORB: { A_DAYTYPE: 1 },
+      VWAP_PULLBACK: { C3: 1 },
+    });
+  });
+
   it('caps the near-miss list', () => {
     const o = new SimObserver(new Set(['NSE:TCS']), 1);
     for (let i = 0; i < 3; i += 1) {
       o.observe(
-        envelope('rule.evaluated', evaluation({ results: [r('C6', false)] })),
+        envelope(
+          'rule.evaluated',
+          evaluation({ results: [r('C6', false), r('C7', true)] }),
+        ),
       );
     }
     expect(o.report().nearMisses).toHaveLength(1);

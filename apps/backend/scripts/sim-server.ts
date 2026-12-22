@@ -13,8 +13,9 @@ import { createAppLogger, type LogFields } from '../src/logger/appLogger';
 import { listSimDays, loadSimDay } from '../src/simulator/dbDayLoader';
 import { funnelBreak } from '../src/simulator/observer';
 import {
-  applyRuleOverrides,
+  buildRunRules,
   overridableRules,
+  RULE_EXPERIMENTS,
   RuleOverrideError,
 } from '../src/simulator/ruleOverrides';
 import { SimRunner, type SimState } from '../src/simulator/simRunner';
@@ -24,7 +25,7 @@ import { SimRunner, type SimState } from '../src/simulator/simRunner';
 // live log stream for apps/simulator.
 //
 //   npm run sim                                   # server on 127.0.0.1:3100
-//   npm run sim -- --date 2026-12-22 --symbol NSE:HAL [--set breakout.minVolRatio=1.2]
+//   npm run sim -- --date 2026-12-22 --symbol NSE:HAL [--set breakout.minVolRatio=1.2] [--experiment orbTrendGate]
 //                                                 # headless: run once, print the report
 
 const SPEEDS = Object.keys(simulatorConfig.speeds) as SimSpeed[];
@@ -175,6 +176,8 @@ interface StartRequest {
   symbols: string[];
   speed?: SimSpeed;
   overrides?: Record<string, unknown>;
+  /** Named experiments (RULE_EXPERIMENTS), applied before the overrides. */
+  experiments?: unknown[];
 }
 
 async function startRun(
@@ -189,7 +192,16 @@ async function startRun(
   if (request.speed !== undefined && !SPEEDS.includes(request.speed)) {
     throw new RuleOverrideError(`Unknown speed ${String(request.speed)}`);
   }
-  const { config, applied } = applyRuleOverrides(request.overrides ?? {});
+  if (
+    request.experiments !== undefined &&
+    !Array.isArray(request.experiments)
+  ) {
+    throw new RuleOverrideError('experiments must be a list of names');
+  }
+  const { config, applied } = buildRunRules(
+    request.experiments ?? [],
+    request.overrides ?? {},
+  );
   const data = await loadSimDay(pool, request.date, request.symbols);
   if (data.ticks.length === 0) {
     throw new RuleOverrideError(`No recorded ticks on ${request.date}`);
@@ -259,6 +271,10 @@ async function serve(): Promise<void> {
             days: await listSimDays(pool),
             speeds: SPEEDS,
             rules: overridableRules(),
+            experiments: Object.entries(RULE_EXPERIMENTS).map(([name, e]) => ({
+              name,
+              description: e.description,
+            })),
           });
         }
         if (req.method === 'GET' && path === '/sim/state') {
@@ -359,6 +375,7 @@ async function headless(args: Map<string, string[]>): Promise<void> {
         symbols: args.get('symbol') ?? [],
         speed: 'max',
         overrides,
+        experiments: args.get('experiment') ?? [],
       },
       { consoleLevel: args.get('log-level')?.[0] ?? 'info' },
     );

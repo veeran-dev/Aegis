@@ -66,6 +66,17 @@ const SETUP_OF: Array<[RegExp, string]> = [
 /** Preconditions that only say "not this setup's time": not a near miss. */
 const WINDOW_RULES = new Set(['A_WINDOW', 'B_WINDOW', 'B_LUNCH', 'C_WINDOW']);
 
+/**
+ * The last rule of each setup. Setups stop at the first failing group (A_DAYTYPE,
+ * C3, B2...), so a setup whose last rule is missing was never fully checked:
+ * one failure there is not "missed by one rule".
+ */
+const LAST_RULE: Record<string, string> = {
+  ORB: 'A6',
+  LEVEL_BREAKOUT: 'B7',
+  VWAP_PULLBACK: 'C7',
+};
+
 const setupOf = (id: string): string | undefined =>
   SETUP_OF.find(([pattern]) => pattern.test(id))?.[1];
 
@@ -184,11 +195,18 @@ export class SimObserver {
       }
       if (!r.passed) bySetup.set(setup, [...(bySetup.get(setup) ?? []), r]);
     }
+    const evaluated = new Set(e.results.map((r) => r.id));
     for (const [setup, failed] of bySetup) {
       if (windowClosed.has(setup)) continue;
       const counts = (this.blockers[setup] ??= {});
       for (const r of failed) counts[r.id] = (counts[r.id] ?? 0) + 1;
-      if (failed.length === 1 && this.nearMisses.length < this.maxNearMisses) {
+      const last = LAST_RULE[setup];
+      const fullyChecked = last === undefined || evaluated.has(last);
+      if (
+        fullyChecked &&
+        failed.length === 1 &&
+        this.nearMisses.length < this.maxNearMisses
+      ) {
         this.nearMisses.push({
           time,
           symbol: e.symbol,

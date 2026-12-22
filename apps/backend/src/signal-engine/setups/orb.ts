@@ -30,8 +30,12 @@ export function evaluateOrb(
     ),
     rule(
       'A_DAYTYPE',
-      levels.dayType !== 'RANGE_LIKELY',
-      `day type ${levels.dayType}`,
+      levels.dayType !== 'RANGE_LIKELY' ||
+        (config.orb.dayTypeGate === 'CPR_OR_TREND' &&
+          ctx.regime === (side === 'BUY' ? 'TREND_UP' : 'TREND_DOWN')),
+      config.orb.dayTypeGate === 'CPR_OR_TREND'
+        ? `day type ${levels.dayType}, regime ${ctx.regime}`
+        : `day type ${levels.dayType}`,
     ),
     rule(
       'A_GAP',

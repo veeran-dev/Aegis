@@ -5,6 +5,8 @@ import { kiteTickEvent } from '../../test/factories/tick';
 import { RecordingLogger } from '../../test/mocks/memoryEventStore';
 import type { DailyCandle } from '../types/candle';
 import type { SimDayData } from './dayData';
+import { rules } from '../config/rules';
+import { applyRuleExperiments } from './ruleOverrides';
 import { SimRunner, type SimRunnerDeps, type SimState } from './simRunner';
 
 const DATE = '2026-12-17';
@@ -213,6 +215,43 @@ describe('SimRunner', () => {
     expect(holder.sim.state().status).toBe('stopped');
     expect(holder.sim.state().ticksFed).toBeLessThan(dayData().ticks.length);
     expect(report.funnel.candles5m).toBeLessThan(5);
+  });
+
+  it('the run rules reach the signal engine (not the live rules)', async () => {
+    const windowDetails = async (deps: Partial<SimRunnerDeps>) => {
+      const details = new Set<string>();
+      const holder = runner({
+        ...deps,
+        onEvent: (e) => {
+          if (e.type !== 'rule.evaluated') return;
+          const payload = e.payload as {
+            results: Array<{ id: string; detail: string }>;
+          };
+          for (const r of payload.results) {
+            if (r.id === 'C_WINDOW') details.add(r.detail);
+          }
+        },
+      });
+      await holder.sim.run();
+      return [...details];
+    };
+    const runRules = {
+      ...rules,
+      time: { ...rules.time, setupEnd: '14:00' },
+    };
+
+    expect(await windowDetails({})).toEqual([
+      `pullback window ${rules.time.entryStart}-${rules.time.setupEnd}`,
+    ]);
+    expect(await windowDetails({ rulesConfig: runRules })).toEqual([
+      `pullback window ${rules.time.entryStart}-14:00`,
+    ]);
+  });
+
+  it('orbTrendGate leaves the live rules untouched', () => {
+    const { config } = applyRuleExperiments(['orbTrendGate']);
+    expect(config.orb.dayTypeGate).toBe('CPR_OR_TREND');
+    expect(rules.orb.dayTypeGate).toBe('CPR');
   });
 
   it('uses what-if rules and lists them in the state', async () => {

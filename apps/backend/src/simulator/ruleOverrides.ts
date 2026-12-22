@@ -18,8 +18,8 @@ const ALLOWED_KEYS = new Set(['regime.minNiftyMovePct']);
 
 export interface RuleOverride {
   key: string;
-  from: number;
-  to: number;
+  from: number | string;
+  to: number | string;
 }
 
 export class RuleOverrideError extends Error {}
@@ -78,5 +78,73 @@ export function applyRuleOverrides(
   return {
     config: deepFreeze(copy) as unknown as RulesConfig,
     applied,
+  };
+}
+
+/**
+ * Named rule experiments: switches that are not plain numbers. Each one is
+ * off in config/rules.ts; a simulator run turns it on for that run only.
+ * Add new experiments here, one idea each, so results can be compared.
+ */
+export const RULE_EXPERIMENTS = {
+  orbTrendGate: {
+    description:
+      'ORB may run on a CPR range-likely day when Nifty trends in the trade direction',
+    key: 'orb.dayTypeGate',
+    value: 'CPR_OR_TREND',
+  },
+} as const satisfies Record<
+  string,
+  { description: string; key: string; value: string }
+>;
+
+export type RuleExperiment = keyof typeof RULE_EXPERIMENTS;
+
+export function isRuleExperiment(name: string): name is RuleExperiment {
+  return Object.prototype.hasOwnProperty.call(RULE_EXPERIMENTS, name);
+}
+
+/**
+ * Returns a frozen copy of `base` with the named experiments switched on.
+ * Unknown names are rejected; `base` is never modified.
+ */
+export function applyRuleExperiments(
+  names: readonly unknown[],
+  base: RulesConfig = rules,
+): { config: RulesConfig; applied: RuleOverride[] } {
+  const copy = JSON.parse(JSON.stringify(base)) as Record<
+    string,
+    Record<string, unknown>
+  >;
+  const applied: RuleOverride[] = [];
+  for (const name of new Set(names)) {
+    if (typeof name !== 'string' || !isRuleExperiment(name)) {
+      throw new RuleOverrideError(
+        `Unknown experiment ${String(name)}; known: ${Object.keys(
+          RULE_EXPERIMENTS,
+        ).join(', ')}`,
+      );
+    }
+    const { key, value } = RULE_EXPERIMENTS[name];
+    const [section, field] = key.split('.');
+    const from = copy[section][field];
+    if (from === value) continue;
+    copy[section][field] = value;
+    applied.push({ key, from: String(from), to: value });
+  }
+  return { config: deepFreeze(copy) as unknown as RulesConfig, applied };
+}
+
+/** Experiments first, then numeric overrides on top: the config of one run. */
+export function buildRunRules(
+  experiments: readonly unknown[],
+  overrides: Readonly<Record<string, unknown>>,
+  base: RulesConfig = rules,
+): { config: RulesConfig; applied: RuleOverride[] } {
+  const withExperiments = applyRuleExperiments(experiments, base);
+  const withOverrides = applyRuleOverrides(overrides, withExperiments.config);
+  return {
+    config: withOverrides.config,
+    applied: [...withExperiments.applied, ...withOverrides.applied],
   };
 }

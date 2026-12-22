@@ -31,6 +31,14 @@ export const rules = deepFreeze({
   },
   cpr: { narrowPct: 0.25, widePct: 0.75 },
   orb: {
+    /**
+     * When the CPR day-type gate (A_DAYTYPE) lets ORB run:
+     * - CPR: only on days not marked RANGE_LIKELY by CPR width.
+     * - CPR_OR_TREND: also when Nifty's regime is a trend in the trade's
+     *   direction (experiment: CPR called 2026-12-22 a range day while Nifty
+     *   trended down all session).
+     */
+    dayTypeGate: 'CPR' as 'CPR' | 'CPR_OR_TREND',
     maxGapPct: 2,
     minOrAtrFrac: 0.125,
     maxOrAtrFrac: 0.3,

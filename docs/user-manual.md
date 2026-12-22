@@ -363,6 +363,37 @@ npm run replay -- --instrument NSE:TCS --date 2026-12-17 --twice
 
 `--twice` runs it twice and requires identical output (determinism check). Other options: `--out file.json`, `--reference-url http://127.0.0.1:3000` (compare with Kite's candles for today), `--volume-tolerance 1`.
 
+### Simulator: what would the system have traded?
+
+The simulator replays a recorded day through the whole system (candles, indicators, signals, risk, paper fills, exits) in memory. It opens the database read-only and never contacts Kite.
+
+```bash
+npm run sim                                                   # API on 127.0.0.1:3100
+npm run sim -- --date 2026-12-22 --symbol NSE:HAL             # one run, prints the report
+npm run sim -- --date 2026-12-22 --symbol NSE:HAL --experiment orbTrendGate
+```
+
+The report shows the funnel (where trades stop), the rules that block most, and near misses: evaluations where a fully checked setup failed exactly one rule. A setup that stopped early (for example at `A_DAYTYPE` or `C3`) is counted as a blocker, never as a near miss, because its later rules were not checked.
+
+`--set key=number` changes a numeric threshold for that run only. `--experiment name` switches on a named experiment:
+
+| Experiment     | What it changes                                                                                                                      |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `orbTrendGate` | ORB may run on a CPR "range-likely" day when Nifty's regime is a trend in the trade's direction (`orb.dayTypeGate: 'CPR_OR_TREND'`). |
+
+Experiments are off in `config/rules.ts`. A SIDEWAYS regime still allows only the pullback setup.
+
+### Comparing an experiment over many days
+
+```bash
+npm run sim:compare -- --experiment orbTrendGate
+npm run sim:compare -- --experiment orbTrendGate --from 2026-12-17 --to 2026-12-31 --out compare.json
+```
+
+Runs every recorded day (or `--date`, `--from`/`--to`, `--symbol`) once with the live rules and once per experiment, then prints signals, trades, win rate, gross and net P&L after charges, net R and the worst drawdown. All stocks with recorded ticks that day are simulated, so results can differ from the day's real picks. Days without Nifty ticks are skipped.
+
+Turn an experiment on in `config/rules.ts` only if it beats the baseline on net R over many days, including range days. Then run it in paper mode for a few weeks before anything else.
+
 ## 12. Command and endpoint reference
 
 Run npm commands in `apps/backend`.
@@ -375,6 +406,8 @@ Run npm commands in `apps/backend`.
 | `npm run check`                           | Typecheck + lint + tests + e2e + build |
 | `npm test`                                | Unit tests only                        |
 | `npm run replay -- ...`                   | Replay a recorded day (section 11)     |
+| `npm run sim -- ...`                      | Simulate a recorded day (section 11)   |
+| `npm run sim:compare -- ...`              | Compare rules over days (section 11)   |
 | `npm run news:eval`                       | Measure news-scoring accuracy          |
 
 | Endpoint                                                 | Purpose                                                |

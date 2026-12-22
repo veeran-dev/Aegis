@@ -4,6 +4,8 @@ import {
   applyRuleOverrides,
   overridableRules,
   RuleOverrideError,
+  applyRuleExperiments,
+  buildRunRules,
 } from './ruleOverrides';
 
 describe('applyRuleOverrides', () => {
@@ -72,5 +74,46 @@ describe('applyRuleOverrides', () => {
     const all = Object.fromEntries(keys.map((key) => [key, 0]));
     applyRuleOverrides(all);
     expect(JSON.stringify(riskConfig)).toBe(before);
+  });
+});
+
+describe('rule experiments', () => {
+  it('orbTrendGate switches the ORB day-type gate for that run only', () => {
+    const { config, applied } = applyRuleExperiments(['orbTrendGate']);
+
+    expect(config.orb.dayTypeGate).toBe('CPR_OR_TREND');
+    expect(rules.orb.dayTypeGate).toBe('CPR');
+    expect(applied).toEqual([
+      { key: 'orb.dayTypeGate', from: 'CPR', to: 'CPR_OR_TREND' },
+    ]);
+    expect(Object.isFrozen(config.orb)).toBe(true);
+  });
+
+  it('rejects unknown experiments and non-string names', () => {
+    expect(() => applyRuleExperiments(['nope'])).toThrow(RuleOverrideError);
+    expect(() => applyRuleExperiments([42])).toThrow(/Unknown experiment/);
+  });
+
+  it('is off in the live rules', () => {
+    expect(rules.orb.dayTypeGate).toBe('CPR');
+  });
+
+  it('combines experiments with numeric overrides', () => {
+    const { config, applied } = buildRunRules(['orbTrendGate'], {
+      'orb.minVolRatio': 1.2,
+    });
+
+    expect(config.orb.dayTypeGate).toBe('CPR_OR_TREND');
+    expect(config.orb.minVolRatio).toBe(1.2);
+    expect(applied.map((a) => a.key)).toEqual([
+      'orb.dayTypeGate',
+      'orb.minVolRatio',
+    ]);
+  });
+
+  it('a string switch cannot be set through numeric overrides', () => {
+    expect(() =>
+      buildRunRules([], { 'orb.dayTypeGate': 'CPR_OR_TREND' }),
+    ).toThrow(RuleOverrideError);
   });
 });

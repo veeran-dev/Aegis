@@ -147,6 +147,47 @@ describe('Setup A: ORB (A1-A6)', () => {
     expect(passed(evaluation, id)).toBe(false);
   });
 
+  describe('dayTypeGate CPR_OR_TREND (experiment)', () => {
+    const trendGate = {
+      ...rules,
+      orb: { ...rules.orb, dayTypeGate: 'CPR_OR_TREND' as const },
+    };
+    const rangeDay = (regime: 'TREND_UP' | 'TREND_DOWN' | 'SIDEWAYS') => {
+      const base = orbInput();
+      return {
+        ...base,
+        regime,
+        levels: { ...requireLevels(base), dayType: 'RANGE_LIKELY' as const },
+      };
+    };
+
+    it('lets ORB run on a CPR range day when Nifty trends in the trade direction', () => {
+      const evaluation = evaluateOrb(
+        contextFrom(rangeDay('TREND_UP')),
+        'BUY',
+        trendGate,
+      );
+      expect(passed(evaluation, 'A_DAYTYPE')).toBe(true);
+      expect(evaluation.candidate?.setup).toBe('ORB');
+    });
+
+    it('still blocks a range day against or without a trend', () => {
+      for (const regime of ['TREND_DOWN', 'SIDEWAYS'] as const) {
+        const evaluation = evaluateOrb(
+          contextFrom(rangeDay(regime)),
+          'BUY',
+          trendGate,
+        );
+        expect(passed(evaluation, 'A_DAYTYPE')).toBe(false);
+      }
+    });
+
+    it('is off by default (CPR only)', () => {
+      const evaluation = evaluateOrb(contextFrom(rangeDay('TREND_UP')), 'BUY');
+      expect(passed(evaluation, 'A_DAYTYPE')).toBe(false);
+    });
+  });
+
   it('a gap of exactly 2% is still allowed', () => {
     const base = orbInput();
 

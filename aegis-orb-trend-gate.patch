@@ -1,0 +1,1111 @@
+
+From 6a41f31c9af606dfc2185ba185f9769dfb995983 Mon Sep 17 00:00:00 2001
+From: aegis <aegis@local>
+Date: Wed, 23 Dec 2026 00:21:44 +0530
+Subject: [PATCH] signal-engine: ORB trend gate experiment (off); simulator
+ experiments, sim:compare, near-miss fix
+
+---
+ apps/backend/package.json                     |   3 +-
+ apps/backend/scripts/sim-compare.ts           | 251 ++++++++++++++++++
+ apps/backend/scripts/sim-server.ts            |  23 +-
+ apps/backend/src/config/rules.ts              |   8 +
+ apps/backend/src/signal-engine/setups/orb.ts  |   8 +-
+ .../src/signal-engine/setups/setups.spec.ts   |  41 +++
+ apps/backend/src/simulator/compare.spec.ts    | 127 +++++++++
+ apps/backend/src/simulator/compare.ts         | 160 +++++++++++
+ apps/backend/src/simulator/observer.spec.ts   |  34 ++-
+ apps/backend/src/simulator/observer.ts        |  20 +-
+ .../src/simulator/ruleOverrides.spec.ts       |  43 +++
+ apps/backend/src/simulator/ruleOverrides.ts   |  72 ++++-
+ apps/backend/src/simulator/simRunner.spec.ts  |  39 +++
+ docs/user-manual.md                           |  33 +++
+ 14 files changed, 852 insertions(+), 10 deletions(-)
+ create mode 100644 apps/backend/scripts/sim-compare.ts
+ create mode 100644 apps/backend/src/simulator/compare.spec.ts
+ create mode 100644 apps/backend/src/simulator/compare.ts
+
+diff --git a/apps/backend/package.json b/apps/backend/package.json
+index ab4434b..4033a35 100644
+--- a/apps/backend/package.json
++++ b/apps/backend/package.json
+@@ -24,7 +24,8 @@
+     "test:cov": "jest --coverage",
+     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
+     "test:e2e": "jest --config ./test/jest-e2e.json",
+-    "sim": "ts-node scripts/sim-server.ts"
++    "sim": "ts-node scripts/sim-server.ts",
++    "sim:compare": "ts-node scripts/sim-compare.ts"
+   },
+   "dependencies": {
+     "@modelcontextprotocol/sdk": "^1.32.2",
+diff --git a/apps/backend/scripts/sim-compare.ts b/apps/backend/scripts/sim-compare.ts
+new file mode 100644
+index 0000000..e0e0b93
+--- /dev/null
++++ b/apps/backend/scripts/sim-compare.ts
+@@ -0,0 +1,251 @@
++import 'dotenv/config';
++import { writeFileSync } from 'node:fs';
++import { Pool } from 'pg';
++import { instrumentConfig } from '../src/config/instruments';
++import type { RulesConfig } from '../src/config/rules';
++import { createAppLogger } from '../src/logger/appLogger';
++import {
++  dayResult,
++  formatTotals,
++  totals,
++  type DayResult,
++} from '../src/simulator/compare';
++import { listSimDays, loadSimDay } from '../src/simulator/dbDayLoader';
++import { funnelBreak } from '../src/simulator/observer';
++import {
++  buildRunRules,
++  RULE_EXPERIMENTS,
++  type RuleOverride,
++} from '../src/simulator/ruleOverrides';
++import { SimRunner } from '../src/simulator/simRunner';
++
++// Compares the live rules (baseline) with rule experiments over recorded days.
++// Each day runs once per rule set through the full simulated pipeline, all in
++// memory; the database is opened read-only and nothing is written.
++//
++//   npm run sim:compare -- --experiment orbTrendGate
++//   npm run sim:compare -- --experiment orbTrendGate --from 2026-12-17 --to 2026-12-22
++//   npm run sim:compare -- --experiment orbTrendGate --symbol NSE:HAL --symbol NSE:TMCV
++//   ... [--date 2026-12-22] [--set orb.minVolRatio=1.2] [--out compare.json]
++
++const USAGE =
++  'usage: npm run sim:compare -- --experiment NAME [--experiment NAME] ' +
++  '[--from YYYY-MM-DD] [--to YYYY-MM-DD] [--date YYYY-MM-DD] [--symbol NSE:X] ' +
++  '[--set key=number] [--out file.json]';
++
++interface RuleSet {
++  label: string;
++  config?: RulesConfig;
++  applied: RuleOverride[];
++}
++
++function parseArgs(argv: string[]): Map<string, string[]> {
++  const args = new Map<string, string[]>();
++  for (let i = 0; i < argv.length; i += 1) {
++    const key = argv[i];
++    const value = argv[i + 1];
++    if (
++      !key.startsWith('--') ||
++      value === undefined ||
++      value.startsWith('--')
++    ) {
++      throw new Error(`${USAGE}\nUnexpected argument: ${key}`);
++    }
++    args.set(key.slice(2), [...(args.get(key.slice(2)) ?? []), value]);
++    i += 1;
++  }
++  return args;
++}
++
++const isDate = (value: string): boolean => /^\d{4}-\d{2}-\d{2}$/.test(value);
++
++function ruleSets(args: Map<string, string[]>): RuleSet[] {
++  const experiments = args.get('experiment') ?? [];
++  if (experiments.length === 0) {
++    throw new Error(
++      `${USAGE}\nKnown experiments: ${Object.keys(RULE_EXPERIMENTS).join(
++        ', ',
++      )}`,
++    );
++  }
++  const overrides: Record<string, number> = {};
++  for (const pair of args.get('set') ?? []) {
++    const [key, value] = pair.split('=');
++    overrides[key] = Number(value);
++  }
++  const sets: RuleSet[] = [{ label: 'baseline (live rules)', applied: [] }];
++  const add = (label: string, names: string[]) => {
++    const { config, applied } = buildRunRules(names, overrides);
++    sets.push({ label, config, applied });
++  };
++  for (const name of experiments) add(name, [name]);
++  if (experiments.length > 1) add(experiments.join('+'), experiments);
++  return sets;
++}
++
++/** Warnings and errors of a run are counted, not printed, to keep output readable. */
++function quietLogger(problems: string[]) {
++  return createAppLogger({
++    level: 'warn',
++    mode: 'replay',
++    destination: {
++      write: (chunk: string) => {
++        for (const line of chunk.split('\n')) {
++          if (!line.trim()) continue;
++          try {
++            const { msg } = JSON.parse(line) as { msg?: string };
++            problems.push(String(msg ?? line));
++          } catch {
++            problems.push(line);
++          }
++        }
++      },
++    },
++  });
++}
++
++async function main(): Promise<void> {
++  const args = parseArgs(process.argv.slice(2));
++  const sets = ruleSets(args);
++  const from = args.get('from')?.[0];
++  const to = args.get('to')?.[0];
++  const only = args.get('date') ?? [];
++  for (const value of [from, to, ...only]) {
++    if (value !== undefined && !isDate(value)) {
++      throw new Error(`${USAGE}\nInvalid date ${value}`);
++    }
++  }
++  const wanted = new Set(args.get('symbol') ?? []);
++
++  const connectionString = process.env.DATABASE_URL;
++  if (!connectionString) throw new Error('DATABASE_URL is not set');
++  const pool = new Pool({
++    connectionString,
++    max: 2,
++    // Every transaction is read-only: this tool cannot write to the DB.
++    options: '-c default_transaction_read_only=on',
++  });
++
++  const results = new Map<string, DayResult[]>(sets.map((s) => [s.label, []]));
++  const problems: string[] = [];
++  try {
++    const days = (await listSimDays(pool))
++      .filter((d) => (from ? d.date >= from : true))
++      .filter((d) => (to ? d.date <= to : true))
++      .filter((d) => (only.length > 0 ? only.includes(d.date) : true))
++      .sort((a, b) => a.date.localeCompare(b.date));
++    if (days.length === 0) throw new Error('No recorded days match.');
++
++    for (const day of days) {
++      const stocks = day.instruments
++        .map((i) => i.symbol)
++        .filter((s) => s !== instrumentConfig.indexSymbol)
++        .filter((s) => wanted.size === 0 || wanted.has(s));
++      if (stocks.length === 0) continue;
++      if (
++        !day.instruments.some((i) => i.symbol === instrumentConfig.indexSymbol)
++      ) {
++        process.stdout.write(
++          `${day.date}: skipped, no ${instrumentConfig.indexSymbol} ticks (regime needs them)\n`,
++        );
++        continue;
++      }
++      const data = await loadSimDay(pool, day.date, stocks);
++      process.stdout.write(
++        `${day.date}: ${stocks.length} stocks, ${data.ticks.length} ticks\n`,
++      );
++      for (const set of sets) {
++        const runner = new SimRunner({
++          data,
++          speed: 'max',
++          ...(set.config
++            ? { rulesConfig: set.config, whatIf: set.applied }
++            : {}),
++          createLogger: () => quietLogger(problems),
++          wait: async () => undefined,
++          yieldToHost: () => new Promise((done) => setImmediate(done)),
++        });
++        const report = await runner.run();
++        const result = dayResult(
++          day.date,
++          stocks.length,
++          report,
++          funnelBreak(report.funnel),
++        );
++        results.get(set.label)?.push(result);
++        process.stdout.write(
++          `  ${set.label.padEnd(26)} signals ${result.signals}, trades ${
++            result.trades.length
++          }, ` +
++            `net ₹${result.trades
++              .reduce((sum, t) => sum + t.netPnl, 0)
++              .toFixed(2)}\n`,
++        );
++      }
++    }
++  } finally {
++    await pool.end();
++  }
++
++  const rows = sets.map((s) => ({
++    label: s.label,
++    totals: totals(results.get(s.label) ?? []),
++  }));
++  process.stdout.write(`\n=== Totals ===\n${formatTotals(rows)}\n`);
++  for (const set of sets) {
++    const trades = (results.get(set.label) ?? []).flatMap((d) => d.trades);
++    if (trades.length === 0) continue;
++    process.stdout.write(`\n${set.label} trades:\n`);
++    for (const t of trades) {
++      process.stdout.write(
++        `  ${t.date} ${t.symbol.padEnd(16)} ${t.side.padEnd(
++          4,
++        )} ${t.setup.padEnd(15)} ` +
++          `qty ${t.quantity} entry ${t.entry} exit ${t.exit ?? '-'} (${
++            t.exitReason ?? '-'
++          }) ` +
++          `net ₹${t.netPnl.toFixed(2)} ${t.r.toFixed(2)}R\n`,
++      );
++    }
++  }
++  if (problems.length > 0) {
++    const counts = new Map<string, number>();
++    for (const p of problems) counts.set(p, (counts.get(p) ?? 0) + 1);
++    process.stdout.write(`\nWarnings during the runs (${problems.length}):\n`);
++    for (const [msg, n] of [...counts]
++      .sort((a, b) => b[1] - a[1])
++      .slice(0, 10)) {
++      process.stdout.write(`  ${n} x ${msg}\n`);
++    }
++  }
++  process.stdout.write(
++    '\nJudge by net R over many days, including range days. One day decides nothing.\n',
++  );
++
++  const out = args.get('out')?.[0];
++  if (out) {
++    writeFileSync(
++      out,
++      JSON.stringify(
++        sets.map((s) => ({
++          label: s.label,
++          rules: s.applied,
++          totals: rows.find((r) => r.label === s.label)?.totals,
++          days: results.get(s.label),
++        })),
++        null,
++        2,
++      ),
++    );
++    process.stdout.write(`Wrote ${out}\n`);
++  }
++}
++
++main().catch((error: unknown) => {
++  process.stderr.write(
++    `sim:compare failed: ${
++      error instanceof Error ? error.message : String(error)
++    }\n`,
++  );
++  process.exit(2);
++});
+diff --git a/apps/backend/scripts/sim-server.ts b/apps/backend/scripts/sim-server.ts
+index 96d70f3..e565b90 100644
+--- a/apps/backend/scripts/sim-server.ts
++++ b/apps/backend/scripts/sim-server.ts
+@@ -13,8 +13,9 @@ import { createAppLogger, type LogFields } from '../src/logger/appLogger';
+ import { listSimDays, loadSimDay } from '../src/simulator/dbDayLoader';
+ import { funnelBreak } from '../src/simulator/observer';
+ import {
+-  applyRuleOverrides,
++  buildRunRules,
+   overridableRules,
++  RULE_EXPERIMENTS,
+   RuleOverrideError,
+ } from '../src/simulator/ruleOverrides';
+ import { SimRunner, type SimState } from '../src/simulator/simRunner';
+@@ -24,7 +25,7 @@ import { SimRunner, type SimState } from '../src/simulator/simRunner';
+ // live log stream for apps/simulator.
+ //
+ //   npm run sim                                   # server on 127.0.0.1:3100
+-//   npm run sim -- --date 2026-12-22 --symbol NSE:HAL [--set breakout.minVolRatio=1.2]
++//   npm run sim -- --date 2026-12-22 --symbol NSE:HAL [--set breakout.minVolRatio=1.2] [--experiment orbTrendGate]
+ //                                                 # headless: run once, print the report
+ 
+ const SPEEDS = Object.keys(simulatorConfig.speeds) as SimSpeed[];
+@@ -175,6 +176,8 @@ interface StartRequest {
+   symbols: string[];
+   speed?: SimSpeed;
+   overrides?: Record<string, unknown>;
++  /** Named experiments (RULE_EXPERIMENTS), applied before the overrides. */
++  experiments?: unknown[];
+ }
+ 
+ async function startRun(
+@@ -189,7 +192,16 @@ async function startRun(
+   if (request.speed !== undefined && !SPEEDS.includes(request.speed)) {
+     throw new RuleOverrideError(`Unknown speed ${String(request.speed)}`);
+   }
+-  const { config, applied } = applyRuleOverrides(request.overrides ?? {});
++  if (
++    request.experiments !== undefined &&
++    !Array.isArray(request.experiments)
++  ) {
++    throw new RuleOverrideError('experiments must be a list of names');
++  }
++  const { config, applied } = buildRunRules(
++    request.experiments ?? [],
++    request.overrides ?? {},
++  );
+   const data = await loadSimDay(pool, request.date, request.symbols);
+   if (data.ticks.length === 0) {
+     throw new RuleOverrideError(`No recorded ticks on ${request.date}`);
+@@ -259,6 +271,10 @@ async function serve(): Promise<void> {
+             days: await listSimDays(pool),
+             speeds: SPEEDS,
+             rules: overridableRules(),
++            experiments: Object.entries(RULE_EXPERIMENTS).map(([name, e]) => ({
++              name,
++              description: e.description,
++            })),
+           });
+         }
+         if (req.method === 'GET' && path === '/sim/state') {
+@@ -359,6 +375,7 @@ async function headless(args: Map<string, string[]>): Promise<void> {
+         symbols: args.get('symbol') ?? [],
+         speed: 'max',
+         overrides,
++        experiments: args.get('experiment') ?? [],
+       },
+       { consoleLevel: args.get('log-level')?.[0] ?? 'info' },
+     );
+diff --git a/apps/backend/src/config/rules.ts b/apps/backend/src/config/rules.ts
+index a52a64f..27b4369 100644
+--- a/apps/backend/src/config/rules.ts
++++ b/apps/backend/src/config/rules.ts
+@@ -31,6 +31,14 @@ export const rules = deepFreeze({
+   },
+   cpr: { narrowPct: 0.25, widePct: 0.75 },
+   orb: {
++    /**
++     * When the CPR day-type gate (A_DAYTYPE) lets ORB run:
++     * - CPR: only on days not marked RANGE_LIKELY by CPR width.
++     * - CPR_OR_TREND: also when Nifty's regime is a trend in the trade's
++     *   direction (experiment: CPR called 2026-12-22 a range day while Nifty
++     *   trended down all session).
++     */
++    dayTypeGate: 'CPR' as 'CPR' | 'CPR_OR_TREND',
+     maxGapPct: 2,
+     minOrAtrFrac: 0.125,
+     maxOrAtrFrac: 0.3,
+diff --git a/apps/backend/src/signal-engine/setups/orb.ts b/apps/backend/src/signal-engine/setups/orb.ts
+index 044f0d9..23eb297 100644
+--- a/apps/backend/src/signal-engine/setups/orb.ts
++++ b/apps/backend/src/signal-engine/setups/orb.ts
+@@ -30,8 +30,12 @@ export function evaluateOrb(
+     ),
+     rule(
+       'A_DAYTYPE',
+-      levels.dayType !== 'RANGE_LIKELY',
+-      `day type ${levels.dayType}`,
++      levels.dayType !== 'RANGE_LIKELY' ||
++        (config.orb.dayTypeGate === 'CPR_OR_TREND' &&
++          ctx.regime === (side === 'BUY' ? 'TREND_UP' : 'TREND_DOWN')),
++      config.orb.dayTypeGate === 'CPR_OR_TREND'
++        ? `day type ${levels.dayType}, regime ${ctx.regime}`
++        : `day type ${levels.dayType}`,
+     ),
+     rule(
+       'A_GAP',
+diff --git a/apps/backend/src/signal-engine/setups/setups.spec.ts b/apps/backend/src/signal-engine/setups/setups.spec.ts
+index a820eb5..f59acf2 100644
+--- a/apps/backend/src/signal-engine/setups/setups.spec.ts
++++ b/apps/backend/src/signal-engine/setups/setups.spec.ts
+@@ -147,6 +147,47 @@ describe('Setup A: ORB (A1-A6)', () => {
+     expect(passed(evaluation, id)).toBe(false);
+   });
+ 
++  describe('dayTypeGate CPR_OR_TREND (experiment)', () => {
++    const trendGate = {
++      ...rules,
++      orb: { ...rules.orb, dayTypeGate: 'CPR_OR_TREND' as const },
++    };
++    const rangeDay = (regime: 'TREND_UP' | 'TREND_DOWN' | 'SIDEWAYS') => {
++      const base = orbInput();
++      return {
++        ...base,
++        regime,
++        levels: { ...requireLevels(base), dayType: 'RANGE_LIKELY' as const },
++      };
++    };
++
++    it('lets ORB run on a CPR range day when Nifty trends in the trade direction', () => {
++      const evaluation = evaluateOrb(
++        contextFrom(rangeDay('TREND_UP')),
++        'BUY',
++        trendGate,
++      );
++      expect(passed(evaluation, 'A_DAYTYPE')).toBe(true);
++      expect(evaluation.candidate?.setup).toBe('ORB');
++    });
++
++    it('still blocks a range day against or without a trend', () => {
++      for (const regime of ['TREND_DOWN', 'SIDEWAYS'] as const) {
++        const evaluation = evaluateOrb(
++          contextFrom(rangeDay(regime)),
++          'BUY',
++          trendGate,
++        );
++        expect(passed(evaluation, 'A_DAYTYPE')).toBe(false);
++      }
++    });
++
++    it('is off by default (CPR only)', () => {
++      const evaluation = evaluateOrb(contextFrom(rangeDay('TREND_UP')), 'BUY');
++      expect(passed(evaluation, 'A_DAYTYPE')).toBe(false);
++    });
++  });
++
+   it('a gap of exactly 2% is still allowed', () => {
+     const base = orbInput();
+ 
+diff --git a/apps/backend/src/simulator/compare.spec.ts b/apps/backend/src/simulator/compare.spec.ts
+new file mode 100644
+index 0000000..869cc09
+--- /dev/null
++++ b/apps/backend/src/simulator/compare.spec.ts
+@@ -0,0 +1,127 @@
++import { computeCharges, ratesFor } from '../shared/charges';
++import { riskSignal } from '../../test/factories/risk';
++import type { Position } from '../types/order';
++import { dayResult, formatTotals, totals, tradeResults } from './compare';
++import type { SimReport } from './observer';
++
++const DATE = '2026-12-22';
++
++function position(overrides: Partial<Position>): Position {
++  return {
++    id: 'p1',
++    signalId: 'sig-1',
++    symbol: 'NSE:TMCV',
++    side: 'SELL',
++    state: 'CLOSED',
++    quantity: 100,
++    entryPrice: 400,
++    stopLoss: 404,
++    t1: 396,
++    t2: 392,
++    exitPrice: 392,
++    exitReason: 'TARGET',
++    realizedPnl: 600,
++    openedAt: new Date(`${DATE}T09:40:00+05:30`),
++    closedAt: new Date(`${DATE}T11:00:00+05:30`),
++    ...overrides,
++  };
++}
++
++function report(positions: Position[]): SimReport {
++  return {
++    signals: [
++      riskSignal({
++        id: 'sig-1',
++        symbol: 'NSE:TMCV',
++        side: 'SELL',
++        setup: 'ORB',
++        entry: 400,
++        stopLoss: 404,
++        riskPerShare: 4,
++      }),
++    ],
++    riskDecisions: [{ approved: true }, { approved: false }],
++    positions,
++  } as unknown as SimReport;
++}
++
++describe('compare', () => {
++  it('charges a short trade on the sell-first round trip and measures R on the initial risk', () => {
++    const [trade] = tradeResults(DATE, report([position({})]));
++    // Sold 100 at 400, bought back for 40,000 - 600 = 39,400.
++    const charges = computeCharges(39_400, 40_000, ratesFor(DATE)).total;
++
++    expect(trade).toMatchObject({
++      symbol: 'NSE:TMCV',
++      side: 'SELL',
++      setup: 'ORB',
++      grossPnl: 600,
++      charges,
++    });
++    expect(trade.netPnl).toBeCloseTo(600 - charges, 2);
++    // Risk = 4 per share x 100 = 400, even if the stop was trailed later.
++    expect(trade.r).toBeCloseTo((600 - charges) / 400, 2);
++  });
++
++  it('charges a long trade on the buy-first round trip', () => {
++    const [trade] = tradeResults(
++      DATE,
++      report([position({ side: 'BUY', realizedPnl: -400, stopLoss: 396 })]),
++    );
++    const charges = computeCharges(40_000, 39_600, ratesFor(DATE)).total;
++    expect(trade.charges).toBe(charges);
++    expect(trade.netPnl).toBeLessThan(-400);
++  });
++
++  it('counts only closed positions as trades, and cancelled entries as unfilled', () => {
++    const day = dayResult(
++      DATE,
++      6,
++      report([
++        position({}),
++        position({ id: 'p2', state: 'CANCELLED', realizedPnl: 0 }),
++        position({ id: 'p3', state: 'OPEN_FULL', realizedPnl: 0 }),
++      ]),
++      undefined,
++    );
++    expect(day.trades).toHaveLength(1);
++    expect(day.unfilled).toBe(1);
++    expect(day.approved).toBe(1);
++    expect(day.signals).toBe(1);
++  });
++
++  it('totals across days with wins and the worst drawdown', () => {
++    const win = dayResult(DATE, 6, report([position({})]), undefined);
++    const loss = dayResult(
++      '2026-12-23',
++      6,
++      report([position({ realizedPnl: -800 })]),
++      undefined,
++    );
++    const t = totals([win, loss]);
++
++    expect(t.trades).toBe(2);
++    expect(t.wins).toBe(1);
++    expect(t.netPnl).toBeCloseTo(
++      win.trades[0].netPnl + loss.trades[0].netPnl,
++      2,
++    );
++    expect(t.maxDrawdown).toBeCloseTo(loss.trades[0].netPnl, 2);
++    expect(formatTotals([{ label: 'baseline', totals: t }])).toContain(
++      'baseline',
++    );
++  });
++
++  it('no trades means zero totals, not NaN', () => {
++    const t = totals([dayResult(DATE, 6, report([]), 'signals')]);
++    expect(t).toMatchObject({
++      trades: 0,
++      netPnl: 0,
++      totalR: 0,
++      maxDrawdown: 0,
++    });
++    expect(formatTotals([{ label: 'baseline', totals: t }])).not.toContain(
++      'NaN',
++    );
++  });
++});
+diff --git a/apps/backend/src/simulator/compare.ts b/apps/backend/src/simulator/compare.ts
+new file mode 100644
+index 0000000..3df7bf7
+--- /dev/null
++++ b/apps/backend/src/simulator/compare.ts
+@@ -0,0 +1,160 @@
++import { computeCharges, ratesFor } from '../shared/charges';
++import type { SimReport } from './observer';
++
++/** One closed simulated trade, after charges. */
++export interface TradeResult {
++  date: string;
++  symbol: string;
++  side: 'BUY' | 'SELL';
++  setup: string;
++  quantity: number;
++  entry: number;
++  exit?: number;
++  exitReason?: string;
++  grossPnl: number;
++  charges: number;
++  netPnl: number;
++  /** Net P&L in units of the initial risk (|entry - stop| x quantity). */
++  r: number;
++}
++
++/** One day of one run (baseline or experiment). */
++export interface DayResult {
++  date: string;
++  symbols: number;
++  signals: number;
++  approved: number;
++  /** Entries that never filled (cancelled or expired). */
++  unfilled: number;
++  trades: TradeResult[];
++  /** Where the funnel stopped, e.g. "signals" when no signal was created. */
++  breaksAt?: string;
++}
++
++export interface RunTotals {
++  days: number;
++  signals: number;
++  approved: number;
++  trades: number;
++  wins: number;
++  grossPnl: number;
++  charges: number;
++  netPnl: number;
++  totalR: number;
++  /** Worst running drop in net P&L across the days, in rupees (<= 0). */
++  maxDrawdown: number;
++}
++
++const round2 = (value: number): number => Math.round(value * 100) / 100;
++
++/**
++ * Closed trades of one simulated day with charges. Exit value is derived from
++ * the realized P&L, so partial exits (T1) are covered; brokerage is counted
++ * for one exit order, so a split exit may be up to one order's brokerage low.
++ */
++export function tradeResults(date: string, report: SimReport): TradeResult[] {
++  const rate = ratesFor(date);
++  const signals = new Map(report.signals.map((s) => [s.id, s]));
++  return report.positions
++    .filter((p) => p.state === 'CLOSED')
++    .map((p) => {
++      const entryValue = p.entryPrice * p.quantity;
++      const buyValue =
++        p.side === 'BUY' ? entryValue : entryValue - p.realizedPnl;
++      const sellValue =
++        p.side === 'BUY' ? entryValue + p.realizedPnl : entryValue;
++      const charges = computeCharges(buyValue, sellValue, rate).total;
++      const signal = signals.get(p.signalId);
++      const riskPerShare =
++        signal?.riskPerShare ?? Math.abs(p.entryPrice - p.stopLoss);
++      const risk = riskPerShare * p.quantity;
++      const netPnl = round2(p.realizedPnl - charges);
++      return {
++        date,
++        symbol: p.symbol,
++        side: p.side,
++        setup: signal?.setup ?? 'UNKNOWN',
++        quantity: p.quantity,
++        entry: p.entryPrice,
++        ...(p.exitPrice !== undefined ? { exit: p.exitPrice } : {}),
++        ...(p.exitReason !== undefined ? { exitReason: p.exitReason } : {}),
++        grossPnl: round2(p.realizedPnl),
++        charges,
++        netPnl,
++        r: risk > 0 ? round2(netPnl / risk) : 0,
++      };
++    });
++}
++
++export function dayResult(
++  date: string,
++  symbols: number,
++  report: SimReport,
++  breaksAt: string | undefined,
++): DayResult {
++  return {
++    date,
++    symbols,
++    signals: report.signals.length,
++    approved: report.riskDecisions.filter((d) => d.approved).length,
++    unfilled: report.positions.filter((p) => p.state === 'CANCELLED').length,
++    trades: tradeResults(date, report),
++    ...(breaksAt ? { breaksAt } : {}),
++  };
++}
++
++export function totals(days: readonly DayResult[]): RunTotals {
++  const trades = days.flatMap((d) => d.trades);
++  let equity = 0;
++  let peak = 0;
++  let maxDrawdown = 0;
++  for (const day of days) {
++    equity += day.trades.reduce((sum, t) => sum + t.netPnl, 0);
++    peak = Math.max(peak, equity);
++    maxDrawdown = Math.min(maxDrawdown, equity - peak);
++  }
++  return {
++    days: days.length,
++    signals: days.reduce((sum, d) => sum + d.signals, 0),
++    approved: days.reduce((sum, d) => sum + d.approved, 0),
++    trades: trades.length,
++    wins: trades.filter((t) => t.netPnl > 0).length,
++    grossPnl: round2(trades.reduce((sum, t) => sum + t.grossPnl, 0)),
++    charges: round2(trades.reduce((sum, t) => sum + t.charges, 0)),
++    netPnl: round2(trades.reduce((sum, t) => sum + t.netPnl, 0)),
++    totalR: round2(trades.reduce((sum, t) => sum + t.r, 0)),
++    maxDrawdown: round2(maxDrawdown),
++  };
++}
++
++const pad = (value: string | number, width: number): string =>
++  String(value).padStart(width);
++
++/** Fixed-width table: one row per run, the baseline first. */
++export function formatTotals(
++  rows: ReadonlyArray<{ label: string; totals: RunTotals }>,
++): string {
++  const header =
++    `${'run'.padEnd(28)}${pad('days', 5)}${pad('signals', 9)}${pad(
++      'approved',
++      10,
++    )}` +
++    `${pad('trades', 8)}${pad('win%', 6)}${pad('gross ₹', 11)}${pad(
++      'charges ₹',
++      11,
++    )}` +
++    `${pad('net ₹', 11)}${pad('net R', 8)}${pad('max DD ₹', 11)}`;
++  const lines = rows.map(({ label, totals: t }) => {
++    const winPct = t.trades > 0 ? Math.round((t.wins / t.trades) * 100) : 0;
++    return (
++      `${label.padEnd(28)}${pad(t.days, 5)}${pad(t.signals, 9)}${pad(
++        t.approved,
++        10,
++      )}` +
++      `${pad(t.trades, 8)}${pad(winPct, 6)}${pad(t.grossPnl.toFixed(2), 11)}` +
++      `${pad(t.charges.toFixed(2), 11)}${pad(t.netPnl.toFixed(2), 11)}` +
++      `${pad(t.totalR.toFixed(2), 8)}${pad(t.maxDrawdown.toFixed(2), 11)}`
++    );
++  });
++  return [header, ...lines].join('\n');
++}
+diff --git a/apps/backend/src/simulator/observer.spec.ts b/apps/backend/src/simulator/observer.spec.ts
+index 9b0beef..e5d3609 100644
+--- a/apps/backend/src/simulator/observer.spec.ts
++++ b/apps/backend/src/simulator/observer.spec.ts
+@@ -102,6 +102,7 @@ describe('SimObserver', () => {
+             r('B_WINDOW', true),
+             r('B1', true),
+             r('B5', false),
++            r('B7', true),
+             // Pullback misses by two: a blocker, not a near miss.
+             r('C_WINDOW', true),
+             r('C3', false),
+@@ -131,11 +132,42 @@ describe('SimObserver', () => {
+     });
+   });
+ 
++  it('is not a near miss when the setup stopped before its last rule', () => {
++    const o = new SimObserver(new Set(['NSE:TCS']), 10);
++    o.observe(
++      envelope(
++        'rule.evaluated',
++        evaluation({
++          results: [
++            // ORB stopped at the day-type gate: A1-A6 never ran.
++            r('A_WINDOW', true),
++            r('A_DAYTYPE', false),
++            r('A_GAP', true),
++            // Pullback stopped at C3: C4-C7 never ran.
++            r('C_WINDOW', true),
++            r('C1', true),
++            r('C3', false),
++          ],
++        }),
++      ),
++    );
++    const report = o.report();
++    expect(report.nearMisses).toEqual([]);
++    // Still counted as what blocked the setup.
++    expect(report.blockers).toEqual({
++      ORB: { A_DAYTYPE: 1 },
++      VWAP_PULLBACK: { C3: 1 },
++    });
++  });
++
+   it('caps the near-miss list', () => {
+     const o = new SimObserver(new Set(['NSE:TCS']), 1);
+     for (let i = 0; i < 3; i += 1) {
+       o.observe(
+-        envelope('rule.evaluated', evaluation({ results: [r('C6', false)] })),
++        envelope(
++          'rule.evaluated',
++          evaluation({ results: [r('C6', false), r('C7', true)] }),
++        ),
+       );
+     }
+     expect(o.report().nearMisses).toHaveLength(1);
+diff --git a/apps/backend/src/simulator/observer.ts b/apps/backend/src/simulator/observer.ts
+index 957c6ce..bb5153d 100644
+--- a/apps/backend/src/simulator/observer.ts
++++ b/apps/backend/src/simulator/observer.ts
+@@ -66,6 +66,17 @@ const SETUP_OF: Array<[RegExp, string]> = [
+ /** Preconditions that only say "not this setup's time": not a near miss. */
+ const WINDOW_RULES = new Set(['A_WINDOW', 'B_WINDOW', 'B_LUNCH', 'C_WINDOW']);
+ 
++/**
++ * The last rule of each setup. Setups stop at the first failing group (A_DAYTYPE,
++ * C3, B2...), so a setup whose last rule is missing was never fully checked:
++ * one failure there is not "missed by one rule".
++ */
++const LAST_RULE: Record<string, string> = {
++  ORB: 'A6',
++  LEVEL_BREAKOUT: 'B7',
++  VWAP_PULLBACK: 'C7',
++};
++
+ const setupOf = (id: string): string | undefined =>
+   SETUP_OF.find(([pattern]) => pattern.test(id))?.[1];
+ 
+@@ -184,11 +195,18 @@ export class SimObserver {
+       }
+       if (!r.passed) bySetup.set(setup, [...(bySetup.get(setup) ?? []), r]);
+     }
++    const evaluated = new Set(e.results.map((r) => r.id));
+     for (const [setup, failed] of bySetup) {
+       if (windowClosed.has(setup)) continue;
+       const counts = (this.blockers[setup] ??= {});
+       for (const r of failed) counts[r.id] = (counts[r.id] ?? 0) + 1;
+-      if (failed.length === 1 && this.nearMisses.length < this.maxNearMisses) {
++      const last = LAST_RULE[setup];
++      const fullyChecked = last === undefined || evaluated.has(last);
++      if (
++        fullyChecked &&
++        failed.length === 1 &&
++        this.nearMisses.length < this.maxNearMisses
++      ) {
+         this.nearMisses.push({
+           time,
+           symbol: e.symbol,
+diff --git a/apps/backend/src/simulator/ruleOverrides.spec.ts b/apps/backend/src/simulator/ruleOverrides.spec.ts
+index fc053de..07d1530 100644
+--- a/apps/backend/src/simulator/ruleOverrides.spec.ts
++++ b/apps/backend/src/simulator/ruleOverrides.spec.ts
+@@ -4,6 +4,8 @@ import {
+   applyRuleOverrides,
+   overridableRules,
+   RuleOverrideError,
++  applyRuleExperiments,
++  buildRunRules,
+ } from './ruleOverrides';
+ 
+ describe('applyRuleOverrides', () => {
+@@ -74,3 +76,44 @@ describe('applyRuleOverrides', () => {
+     expect(JSON.stringify(riskConfig)).toBe(before);
+   });
+ });
++
++describe('rule experiments', () => {
++  it('orbTrendGate switches the ORB day-type gate for that run only', () => {
++    const { config, applied } = applyRuleExperiments(['orbTrendGate']);
++
++    expect(config.orb.dayTypeGate).toBe('CPR_OR_TREND');
++    expect(rules.orb.dayTypeGate).toBe('CPR');
++    expect(applied).toEqual([
++      { key: 'orb.dayTypeGate', from: 'CPR', to: 'CPR_OR_TREND' },
++    ]);
++    expect(Object.isFrozen(config.orb)).toBe(true);
++  });
++
++  it('rejects unknown experiments and non-string names', () => {
++    expect(() => applyRuleExperiments(['nope'])).toThrow(RuleOverrideError);
++    expect(() => applyRuleExperiments([42])).toThrow(/Unknown experiment/);
++  });
++
++  it('is off in the live rules', () => {
++    expect(rules.orb.dayTypeGate).toBe('CPR');
++  });
++
++  it('combines experiments with numeric overrides', () => {
++    const { config, applied } = buildRunRules(['orbTrendGate'], {
++      'orb.minVolRatio': 1.2,
++    });
++
++    expect(config.orb.dayTypeGate).toBe('CPR_OR_TREND');
++    expect(config.orb.minVolRatio).toBe(1.2);
++    expect(applied.map((a) => a.key)).toEqual([
++      'orb.dayTypeGate',
++      'orb.minVolRatio',
++    ]);
++  });
++
++  it('a string switch cannot be set through numeric overrides', () => {
++    expect(() =>
++      buildRunRules([], { 'orb.dayTypeGate': 'CPR_OR_TREND' }),
++    ).toThrow(RuleOverrideError);
++  });
++});
+diff --git a/apps/backend/src/simulator/ruleOverrides.ts b/apps/backend/src/simulator/ruleOverrides.ts
+index 05ce7f7..c00c76b 100644
+--- a/apps/backend/src/simulator/ruleOverrides.ts
++++ b/apps/backend/src/simulator/ruleOverrides.ts
+@@ -18,8 +18,8 @@ const ALLOWED_KEYS = new Set(['regime.minNiftyMovePct']);
+ 
+ export interface RuleOverride {
+   key: string;
+-  from: number;
+-  to: number;
++  from: number | string;
++  to: number | string;
+ }
+ 
+ export class RuleOverrideError extends Error {}
+@@ -80,3 +80,71 @@ export function applyRuleOverrides(
+     applied,
+   };
+ }
++
++/**
++ * Named rule experiments: switches that are not plain numbers. Each one is
++ * off in config/rules.ts; a simulator run turns it on for that run only.
++ * Add new experiments here, one idea each, so results can be compared.
++ */
++export const RULE_EXPERIMENTS = {
++  orbTrendGate: {
++    description:
++      'ORB may run on a CPR range-likely day when Nifty trends in the trade direction',
++    key: 'orb.dayTypeGate',
++    value: 'CPR_OR_TREND',
++  },
++} as const satisfies Record<
++  string,
++  { description: string; key: string; value: string }
++>;
++
++export type RuleExperiment = keyof typeof RULE_EXPERIMENTS;
++
++export function isRuleExperiment(name: string): name is RuleExperiment {
++  return Object.prototype.hasOwnProperty.call(RULE_EXPERIMENTS, name);
++}
++
++/**
++ * Returns a frozen copy of `base` with the named experiments switched on.
++ * Unknown names are rejected; `base` is never modified.
++ */
++export function applyRuleExperiments(
++  names: readonly unknown[],
++  base: RulesConfig = rules,
++): { config: RulesConfig; applied: RuleOverride[] } {
++  const copy = JSON.parse(JSON.stringify(base)) as Record<
++    string,
++    Record<string, unknown>
++  >;
++  const applied: RuleOverride[] = [];
++  for (const name of new Set(names)) {
++    if (typeof name !== 'string' || !isRuleExperiment(name)) {
++      throw new RuleOverrideError(
++        `Unknown experiment ${String(name)}; known: ${Object.keys(
++          RULE_EXPERIMENTS,
++        ).join(', ')}`,
++      );
++    }
++    const { key, value } = RULE_EXPERIMENTS[name];
++    const [section, field] = key.split('.');
++    const from = copy[section][field];
++    if (from === value) continue;
++    copy[section][field] = value;
++    applied.push({ key, from: String(from), to: value });
++  }
++  return { config: deepFreeze(copy) as unknown as RulesConfig, applied };
++}
++
++/** Experiments first, then numeric overrides on top: the config of one run. */
++export function buildRunRules(
++  experiments: readonly unknown[],
++  overrides: Readonly<Record<string, unknown>>,
++  base: RulesConfig = rules,
++): { config: RulesConfig; applied: RuleOverride[] } {
++  const withExperiments = applyRuleExperiments(experiments, base);
++  const withOverrides = applyRuleOverrides(overrides, withExperiments.config);
++  return {
++    config: withOverrides.config,
++    applied: [...withExperiments.applied, ...withOverrides.applied],
++  };
++}
+diff --git a/apps/backend/src/simulator/simRunner.spec.ts b/apps/backend/src/simulator/simRunner.spec.ts
+index 72aa0f6..a6b1e84 100644
+--- a/apps/backend/src/simulator/simRunner.spec.ts
++++ b/apps/backend/src/simulator/simRunner.spec.ts
+@@ -5,6 +5,8 @@ import { kiteTickEvent } from '../../test/factories/tick';
+ import { RecordingLogger } from '../../test/mocks/memoryEventStore';
+ import type { DailyCandle } from '../types/candle';
+ import type { SimDayData } from './dayData';
++import { rules } from '../config/rules';
++import { applyRuleExperiments } from './ruleOverrides';
+ import { SimRunner, type SimRunnerDeps, type SimState } from './simRunner';
+ 
+ const DATE = '2026-12-17';
+@@ -215,6 +217,43 @@ describe('SimRunner', () => {
+     expect(report.funnel.candles5m).toBeLessThan(5);
+   });
+ 
++  it('the run rules reach the signal engine (not the live rules)', async () => {
++    const windowDetails = async (deps: Partial<SimRunnerDeps>) => {
++      const details = new Set<string>();
++      const holder = runner({
++        ...deps,
++        onEvent: (e) => {
++          if (e.type !== 'rule.evaluated') return;
++          const payload = e.payload as {
++            results: Array<{ id: string; detail: string }>;
++          };
++          for (const r of payload.results) {
++            if (r.id === 'C_WINDOW') details.add(r.detail);
++          }
++        },
++      });
++      await holder.sim.run();
++      return [...details];
++    };
++    const runRules = {
++      ...rules,
++      time: { ...rules.time, setupEnd: '14:00' },
++    };
++
++    expect(await windowDetails({})).toEqual([
++      `pullback window ${rules.time.entryStart}-${rules.time.setupEnd}`,
++    ]);
++    expect(await windowDetails({ rulesConfig: runRules })).toEqual([
++      `pullback window ${rules.time.entryStart}-14:00`,
++    ]);
++  });
++
++  it('orbTrendGate leaves the live rules untouched', () => {
++    const { config } = applyRuleExperiments(['orbTrendGate']);
++    expect(config.orb.dayTypeGate).toBe('CPR_OR_TREND');
++    expect(rules.orb.dayTypeGate).toBe('CPR');
++  });
++
+   it('uses what-if rules and lists them in the state', async () => {
+     const holder = runner({
+       whatIf: [{ key: 'breakout.minVolRatio', from: 1.8, to: 1 }],
+diff --git a/docs/user-manual.md b/docs/user-manual.md
+index a1b365b..b99a311 100644
+--- a/docs/user-manual.md
++++ b/docs/user-manual.md
+@@ -363,6 +363,37 @@ npm run replay -- --instrument NSE:TCS --date 2026-12-17 --twice
+ 
+ `--twice` runs it twice and requires identical output (determinism check). Other options: `--out file.json`, `--reference-url http://127.0.0.1:3000` (compare with Kite's candles for today), `--volume-tolerance 1`.
+ 
++### Simulator: what would the system have traded?
++
++The simulator replays a recorded day through the whole system (candles, indicators, signals, risk, paper fills, exits) in memory. It opens the database read-only and never contacts Kite.
++
++```bash
++npm run sim                                                   # API on 127.0.0.1:3100
++npm run sim -- --date 2026-12-22 --symbol NSE:HAL             # one run, prints the report
++npm run sim -- --date 2026-12-22 --symbol NSE:HAL --experiment orbTrendGate
++```
++
++The report shows the funnel (where trades stop), the rules that block most, and near misses: evaluations where a fully checked setup failed exactly one rule. A setup that stopped early (for example at `A_DAYTYPE` or `C3`) is counted as a blocker, never as a near miss, because its later rules were not checked.
++
++`--set key=number` changes a numeric threshold for that run only. `--experiment name` switches on a named experiment:
++
++| Experiment     | What it changes                                                                                                                      |
++| -------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
++| `orbTrendGate` | ORB may run on a CPR "range-likely" day when Nifty's regime is a trend in the trade's direction (`orb.dayTypeGate: 'CPR_OR_TREND'`). |
++
++Experiments are off in `config/rules.ts`. A SIDEWAYS regime still allows only the pullback setup.
++
++### Comparing an experiment over many days
++
++```bash
++npm run sim:compare -- --experiment orbTrendGate
++npm run sim:compare -- --experiment orbTrendGate --from 2026-12-17 --to 2026-12-31 --out compare.json
++```
++
++Runs every recorded day (or `--date`, `--from`/`--to`, `--symbol`) once with the live rules and once per experiment, then prints signals, trades, win rate, gross and net P&L after charges, net R and the worst drawdown. All stocks with recorded ticks that day are simulated, so results can differ from the day's real picks. Days without Nifty ticks are skipped.
++
++Turn an experiment on in `config/rules.ts` only if it beats the baseline on net R over many days, including range days. Then run it in paper mode for a few weeks before anything else.
++
+ ## 12. Command and endpoint reference
+ 
+ Run npm commands in `apps/backend`.
+@@ -375,6 +406,8 @@ Run npm commands in `apps/backend`.
+ | `npm run check`                           | Typecheck + lint + tests + e2e + build |
+ | `npm test`                                | Unit tests only                        |
+ | `npm run replay -- ...`                   | Replay a recorded day (section 11)     |
++| `npm run sim -- ...`                      | Simulate a recorded day (section 11)   |
++| `npm run sim:compare -- ...`              | Compare rules over days (section 11)   |
+ | `npm run news:eval`                       | Measure news-scoring accuracy          |
+ 
+ | Endpoint                                                 | Purpose                                                |
+-- 
+2.43.0
+
