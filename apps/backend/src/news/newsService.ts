@@ -22,6 +22,11 @@ export interface NewsServiceDeps {
   logger: AppLogger;
   /** Optional company facts for the prompt (market cap, revenue). */
   context?: (symbol: string) => CompanyContext;
+  /**
+   * Raised when the feed has failed `outageAfterFailures` polls in a row and
+   * when it recovers: while it is down, news-based checks see no news.
+   */
+  alert?: (level: 'warn' | 'error', message: string) => void;
   config?: NewsConfig;
 }
 
@@ -33,6 +38,8 @@ export interface NewsServiceDeps {
 export class NewsService {
   private readonly config: NewsConfig;
   private readonly seen = new Set<string>();
+  private failures = 0;
+  private downSince: Date | undefined;
   private chain: Promise<void> = Promise.resolve();
   private cancel: Cancel | undefined;
 
@@ -83,11 +90,10 @@ export class NewsService {
     try {
       announcements = await this.deps.source.fetch();
     } catch (error) {
-      this.deps.logger.warn('Announcement fetch failed', {
-        reason: describe(error),
-      });
+      this.onFetchFailed(describe(error));
       return;
     }
+    this.onFetchSucceeded();
     const oldestFirst = [...announcements].sort(
       (a, b) => a.publishedAt.getTime() - b.publishedAt.getTime(),
     );
@@ -96,10 +102,47 @@ export class NewsService {
     }
   }
 
+  /** Down since this time (consecutive failed polls), or undefined. */
+  get outageSince(): Date | undefined {
+    return this.downSince;
+  }
+
+  private onFetchFailed(reason: string): void {
+    this.failures += 1;
+    this.deps.logger.warn('Announcement fetch failed', {
+      reason,
+      consecutiveFailures: this.failures,
+    });
+    if (this.failures === this.config.outageAfterFailures) {
+      this.downSince = this.deps.clock.now();
+      const message =
+        `News feed down: ${this.failures} polls failed in a row (${reason}). ` +
+        'Until it recovers no news is scored, so the news filter (F) and the ' +
+        'high-impact-news risk check cannot block anything.';
+      this.deps.logger.error(message);
+      this.deps.alert?.('error', message);
+    }
+  }
+
+  private onFetchSucceeded(): void {
+    if (this.downSince) {
+      const message = `News feed recovered after ${this.failures} failed polls`;
+      this.deps.logger.info(message, {
+        downSince: this.downSince.toISOString(),
+      });
+      this.deps.alert?.('warn', message);
+    }
+    this.failures = 0;
+    this.downSince = undefined;
+  }
+
   private async handle(announcement: Announcement): Promise<void> {
     if (this.seen.has(announcement.id)) return;
     this.seen.add(announcement.id);
-    const symbol = this.deps.mapper.map(announcement.symbol);
+    const symbol = this.deps.mapper.map(
+      announcement.symbol,
+      announcement.companyName,
+    );
     if (!symbol || isRoutine(announcement, this.config)) return;
     try {
       const { score, rawResponse } = await this.deps.scorer.score(

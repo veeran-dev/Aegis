@@ -5,8 +5,10 @@ import type { Side } from '../../types/core';
 import type { RuleResult } from '../../types/signal';
 import type { SetupEvaluation, StockContext } from '../context';
 import { failedRequired, fmt, rule } from '../rule';
+import { isVeryLowVolume, scoringOn, soften } from '../scoring';
 import { roundToTick } from '../tick';
 import { directionOf, mirrorRsi, type Direction } from '../../shared/direction';
+import { volumeRatio } from '../volumeRatio';
 
 /**
  * Index of the latest swing extreme among `candles` (the highest high for
@@ -95,10 +97,16 @@ export function evaluatePullback(
     results.push(
       rule('C3', false, `pullback has ${pullback.length} candles, need 2`),
     );
-    return { setup: 'VWAP_PULLBACK', eligible: true, results };
+    return {
+      setup: 'VWAP_PULLBACK',
+      eligible: true,
+      results: soften(results, config),
+    };
   }
 
   const pullbackExtreme = dir.worst(...pullback.map((x) => dir.adverse(x)));
+  const pullbackReadings = pullback.map((x) => volumeRatio(x, config));
+  const pullbackVol = average(pullbackReadings.map((r) => r.value));
   const zoneNear = dir.shift(dir.best(c.vwap, c.ema9), 0.2 * atr5);
   const zoneFar = dir.back(c.ema20, 0.2 * atr5);
   results.push(
@@ -112,10 +120,12 @@ export function evaluatePullback(
     ),
     rule(
       'C4',
-      average(pullback.map((x) => x.volRatio)) < p.maxPbVolRatio,
-      `pullback volume ratio ${fmt(
-        average(pullback.map((x) => x.volRatio)),
-      )} < ${p.maxPbVolRatio}`,
+      pullbackVol < p.maxPbVolRatio,
+      `pullback volume ratio ${fmt(pullbackVol)} < ${p.maxPbVolRatio} [${
+        pullbackReadings[pullbackReadings.length - 1].basis === 'TIME_OF_DAY'
+          ? 'usual for each slot'
+          : 'last 20 candles'
+      }, ${pullback.length} candles]`,
     ),
     rule(
       'C5',
@@ -127,19 +137,31 @@ export function evaluatePullback(
     ),
   );
 
-  const triggered =
-    prev !== undefined &&
-    dir.beyond(c.close, c.open) &&
-    dir.beyond(c.close, dir.favourable(prev)) &&
-    c.volRatio >= p.triggerVolRatio;
+  // The trigger needs all three; the detail says which part failed.
+  const trigVol = volumeRatio(c, config);
+  const candleWay = dir.beyond(c.close, c.open);
+  const pastPrev =
+    prev !== undefined && dir.beyond(c.close, dir.favourable(prev));
+  const volOk = trigVol.value >= p.triggerVolRatio;
+  const mark = (ok: boolean) => (ok ? 'ok' : 'FAIL');
+  const prevWord = dir.side === 'BUY' ? 'high' : 'low';
+  // With scoring on, the trigger is the candle itself; its volume is scored.
+  const volScored = scoringOn(config);
+  const triggered = candleWay && pastPrev && (volOk || volScored);
   const rsi = mirrorRsi(c.rsi14, dir);
   results.push(
     rule(
       'C6',
       triggered,
-      `trigger candle close ${fmt(c.close)}, volume ratio ${fmt(
-        c.volRatio,
-      )} >= ${p.triggerVolRatio}`,
+      `candle ${dir.side === 'BUY' ? 'green' : 'red'}: ${mark(
+        candleWay,
+      )}; close ${fmt(c.close)} ${
+        dir.side === 'BUY' ? 'above' : 'below'
+      } previous ${prevWord} ${
+        prev ? fmt(dir.favourable(prev)) : 'n/a'
+      }: ${mark(pastPrev)}; volume ratio ${fmt(trigVol.value)} >= ${
+        p.triggerVolRatio
+      }: ${mark(volOk)} [${trigVol.detail}]`,
     ),
     rule(
       'C7',
@@ -148,15 +170,31 @@ export function evaluatePullback(
         p.rsiMax
       }]`,
     ),
+    ...(volScored
+      ? [
+          rule(
+            'C6_VOL',
+            volOk,
+            `trigger volume ratio ${fmt(trigVol.value)} >= ${
+              p.triggerVolRatio
+            }`,
+          ),
+        ]
+      : []),
   );
-  if (failedRequired(results).length > 0) {
-    return { setup: 'VWAP_PULLBACK', eligible: true, results };
+  const scored = soften(
+    results,
+    config,
+    isVeryLowVolume(trigVol.value, p.triggerVolRatio, config) ? ['C6_VOL'] : [],
+  );
+  if (failedRequired(scored).length > 0) {
+    return { setup: 'VWAP_PULLBACK', eligible: true, results: scored };
   }
 
   return {
     setup: 'VWAP_PULLBACK',
     eligible: true,
-    results,
+    results: scored,
     candidate: {
       setup: 'VWAP_PULLBACK',
       side: dir.side,

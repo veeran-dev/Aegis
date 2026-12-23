@@ -51,3 +51,42 @@ export const getStatus = (signal?: AbortSignal) => get('/market-data/status', st
 export const getHealth = (signal?: AbortSignal) => get('/health', healthSchema, signal);
 export const getCandles = (instrument: string, timeframe: string, signal?: AbortSignal) =>
   get(`/market-data/candles?${new URLSearchParams({ instrument, timeframe })}`, candlesSchema, signal);
+
+const markerKinds = ['bias', 'near_miss', 'signal', 'signal_rejected', 'entry', 'exit', 'stop', 'news'] as const;
+export type MarkerKind = (typeof markerKinds)[number];
+
+const timelineEventSchema = z.object({
+  id: z.string(),
+  kind: z.string(),
+  at: z.string(),
+  until: z.string().optional(),
+  count: z.number().optional(),
+  candle: z.string(),
+  title: z.string(),
+  details: z.array(z.string()),
+  tone: z.enum(['neutral', 'info', 'warn', 'bad', 'good']),
+  marker: z.enum(markerKinds).optional(),
+  side: z.enum(['BUY', 'SELL']).optional(),
+  price: z.number().optional(),
+});
+export type TimelineEvent = z.infer<typeof timelineEventSchema>;
+
+const timelineSchema = z.object({
+  symbol: z.string(),
+  date: z.string(),
+  funnel: z.record(z.number()),
+  stoppedAt: z.string().optional(),
+  events: z.array(timelineEventSchema),
+  overlays: z.object({
+    openingRange: z.object({ high: z.number(), low: z.number(), from: z.string(), to: z.string() }).optional(),
+    positions: z.array(z.object({
+      side: z.enum(['BUY', 'SELL']), entry: z.number(), stop: z.number(), t1: z.number(), t2: z.number(),
+      from: z.string(), to: z.string().optional(),
+    })),
+  }),
+});
+export type StockTimeline = z.infer<typeof timelineSchema>;
+
+/** One stock's decision timeline for a day (read-only). */
+export const getTimeline = (symbol: string, date: string, signal?: AbortSignal) =>
+  get(`/api/analytics/timeline?${new URLSearchParams({ symbol, date })}`, timelineSchema, signal);

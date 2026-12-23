@@ -6,6 +6,7 @@ import { Adx } from './adx';
 import { Atr } from './atr';
 import { Ema } from './ema';
 import { Rsi } from './rsi';
+import { VolumeProfile } from './volumeProfile';
 import { VolumeSma } from './volume';
 import { SessionVwap } from './vwap';
 
@@ -28,6 +29,8 @@ export class IndicatorSet {
     private readonly symbol: string,
     private readonly timeframe: IntradayTimeframe,
     config: RulesConfig = rules,
+    /** Usual volume per slot from previous sessions (time-of-day ratio). */
+    private readonly profile: VolumeProfile = VolumeProfile.EMPTY,
   ) {
     this.ema9 = new Ema(config.ema.fast);
     this.ema20 = new Ema(config.ema.slow);
@@ -47,6 +50,7 @@ export class IndicatorSet {
     this.volume.update(candle.volume);
 
     const volSma20 = this.volume.value();
+    const usual = this.profile.forSlot(candle.start);
     const range = candle.high - candle.low;
     return {
       symbol: this.symbol,
@@ -65,6 +69,9 @@ export class IndicatorSet {
       adx14: this.adx.value(),
       volSma20,
       volRatio: volSma20 > 0 ? candle.volume / volSma20 : Number.NaN,
+      volRatioTod:
+        usual && usual.median > 0 ? candle.volume / usual.median : Number.NaN,
+      volTodSessions: usual?.sessions ?? 0,
       candleBodyPct:
         range > 0 ? Math.abs(candle.close - candle.open) / range : 0,
       ready:

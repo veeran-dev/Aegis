@@ -12,7 +12,8 @@ import { RateLimiter } from './rateLimiter';
 const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
 /** Calendar days scanned for the previous trading days (covers long weekends). */
-const INTRADAY_LOOKBACK_DAYS = 10;
+/** Calendar days requested for 5m/15m history: enough for the kept sessions. */
+const INTRADAY_LOOKBACK_DAYS = 21;
 /** Calendar days of daily candles requested to obtain 60 trading days. */
 const DAILY_LOOKBACK_DAYS = 120;
 
@@ -170,7 +171,13 @@ export class HistoryLoader {
       ),
     ]
       .sort()
-      .slice(-this.config.indicators.seedDays);
+      // Indicator seed days plus the time-of-day volume baseline.
+      .slice(
+        -Math.max(
+          this.config.indicators.seedDays,
+          this.config.indicators.volumeProfileSessions,
+        ),
+      );
     const wanted = new Set(previousDays);
     const candles = bars
       .filter((bar) => wanted.has(istDate(bar.start)))

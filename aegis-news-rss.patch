@@ -1,0 +1,886 @@
+From af4a42f890c70f2820c7ec292a03b3c81facb972 Mon Sep 17 00:00:00 2001
+From: aegis <aegis@local>
+Date: Wed, 23 Dec 2026 08:53:24 +0530
+Subject: [PATCH] news: NSE announcements RSS source, name matching for the
+ universe, outage alerts
+
+---
+ apps/backend/src/config/news.ts               |   8 ++
+ apps/backend/src/news/newsService.spec.ts     |  55 +++++++-
+ apps/backend/src/news/newsService.ts          |  51 +++++++-
+ apps/backend/src/news/nseRssSource.spec.ts    |  94 ++++++++++++++
+ apps/backend/src/news/nseRssSource.ts         | 120 ++++++++++++++++++
+ apps/backend/src/news/symbolMapper.spec.ts    |  33 +++++
+ apps/backend/src/news/symbolMapper.ts         |  57 ++++++++-
+ .../src/orchestrator/trading.runtime.ts       |   6 +-
+ .../src/orchestrator/tradingSystem.spec.ts    |  40 ++++++
+ .../backend/src/orchestrator/tradingSystem.ts |  16 ++-
+ apps/backend/src/scanner/universe.spec.ts     |  27 ++++
+ apps/backend/src/scanner/universe.ts          |  12 +-
+ .../test/fixtures/nse-announcements-rss.xml   |   1 +
+ docs/user-manual.md                           |  47 +++----
+ 14 files changed, 528 insertions(+), 39 deletions(-)
+ create mode 100644 apps/backend/src/news/nseRssSource.spec.ts
+ create mode 100644 apps/backend/src/news/nseRssSource.ts
+ create mode 100644 apps/backend/src/news/symbolMapper.spec.ts
+ create mode 100644 apps/backend/test/fixtures/nse-announcements-rss.xml
+
+diff --git a/apps/backend/src/config/news.ts b/apps/backend/src/config/news.ts
+index 7551c74..8d05417 100644
+--- a/apps/backend/src/config/news.ts
++++ b/apps/backend/src/config/news.ts
+@@ -3,6 +3,14 @@ import { deepFreeze } from './deepFreeze';
+ export const newsConfig = deepFreeze({
+   pollIntervalMs: 150_000,
+   fetchTimeoutMs: 15_000,
++  /**
++   * Where announcements come from. 'NSE_RSS' (archive host, no cookies) is the
++   * default: www.nseindia.com's API answers many connections with 403 or
++   * times out. 'NSE_API' is kept for connections it does serve.
++   */
++  source: 'NSE_RSS' as 'NSE_RSS' | 'NSE_API',
++  /** Consecutive failed polls before the feed is reported down (about 7.5 min). */
++  outageAfterFailures: 3,
+   llm: {
+     /** Overridable with ANTHROPIC_MODEL. */
+     model: 'claude-haiku-4-5',
+diff --git a/apps/backend/src/news/newsService.spec.ts b/apps/backend/src/news/newsService.spec.ts
+index 3701a9c..2f076db 100644
+--- a/apps/backend/src/news/newsService.spec.ts
++++ b/apps/backend/src/news/newsService.spec.ts
+@@ -31,6 +31,8 @@ function setup(at = '10:00:00') {
+     },
+   };
+   const scored: string[] = [];
++  const alerts: string[] = [];
++  const mapper = new SymbolMapper(['NSE:TCS']);
+   hub.forModule('risk-manager').on('news.scored', (e) => {
+     scored.push(e.payload.announcementId);
+   });
+@@ -45,11 +47,12 @@ function setup(at = '10:00:00') {
+     },
+     scorer: new NewsScorer(client, clock, logger),
+     store,
+-    mapper: new SymbolMapper(['NSE:TCS']),
++    mapper,
+     book,
+     logger,
++    alert: (level, message) => alerts.push(`${level}: ${message}`),
+   });
+-  return { clock, service, store, book, state, scored };
++  return { clock, service, store, book, state, scored, alerts, mapper, logger };
+ }
+ 
+ describe('NewsService', () => {
+@@ -108,6 +111,54 @@ describe('NewsService', () => {
+     expect(t.scored).toEqual(['ann-1']);
+   });
+ 
++  it('reports the feed down after 3 failed polls in a row, once, and its recovery', async () => {
++    const t = setup();
++    t.state.failFetch = true;
++    await t.service.poll();
++    await t.service.poll();
++    expect(t.alerts).toEqual([]);
++    expect(t.service.outageSince).toBeUndefined();
++
++    await t.service.poll();
++    await t.service.poll();
++    expect(t.alerts).toHaveLength(1);
++    expect(t.alerts[0]).toMatch(
++      /^error: News feed down: 3 polls failed in a row \(nse down\)/,
++    );
++    expect(t.alerts[0]).toContain('cannot block anything');
++    expect(t.service.outageSince).toEqual(t.clock.now());
++
++    t.state.failFetch = false;
++    await t.service.poll();
++    expect(t.alerts[1]).toBe('warn: News feed recovered after 4 failed polls');
++    expect(t.service.outageSince).toBeUndefined();
++  });
++
++  it('a single failure between successes raises no alert', async () => {
++    const t = setup();
++    for (const fail of [true, false, true, true, false]) {
++      t.state.failFetch = fail;
++      await t.service.poll();
++    }
++    expect(t.alerts).toEqual([]);
++  });
++
++  it('maps an announcement without a symbol by company name (NSE RSS)', async () => {
++    const t = setup();
++    t.mapper.add(['NSE:HAL'], { 'NSE:HAL': 'Hindustan Aeronautics Limited' });
++    t.state.feed = [
++      {
++        ...announcement(),
++        id: 'rss-1',
++        symbol: '',
++        companyName: 'Hindustan Aeronautics Ltd.',
++      },
++    ];
++    await t.service.poll();
++    expect(t.scored).toEqual(['rss-1']);
++    expect(t.book.effectiveScore('NSE:HAL', t.clock.now())).not.toBe(0);
++  });
++
+   it('does not poll outside 08:30-15:30', async () => {
+     const t = setup('07:00:00');
+     t.state.feed = [announcement()];
+diff --git a/apps/backend/src/news/newsService.ts b/apps/backend/src/news/newsService.ts
+index 2c5790b..1ececc0 100644
+--- a/apps/backend/src/news/newsService.ts
++++ b/apps/backend/src/news/newsService.ts
+@@ -22,6 +22,11 @@ export interface NewsServiceDeps {
+   logger: AppLogger;
+   /** Optional company facts for the prompt (market cap, revenue). */
+   context?: (symbol: string) => CompanyContext;
++  /**
++   * Raised when the feed has failed `outageAfterFailures` polls in a row and
++   * when it recovers: while it is down, news-based checks see no news.
++   */
++  alert?: (level: 'warn' | 'error', message: string) => void;
+   config?: NewsConfig;
+ }
+ 
+@@ -33,6 +38,8 @@ export interface NewsServiceDeps {
+ export class NewsService {
+   private readonly config: NewsConfig;
+   private readonly seen = new Set<string>();
++  private failures = 0;
++  private downSince: Date | undefined;
+   private chain: Promise<void> = Promise.resolve();
+   private cancel: Cancel | undefined;
+ 
+@@ -83,11 +90,10 @@ export class NewsService {
+     try {
+       announcements = await this.deps.source.fetch();
+     } catch (error) {
+-      this.deps.logger.warn('Announcement fetch failed', {
+-        reason: describe(error),
+-      });
++      this.onFetchFailed(describe(error));
+       return;
+     }
++    this.onFetchSucceeded();
+     const oldestFirst = [...announcements].sort(
+       (a, b) => a.publishedAt.getTime() - b.publishedAt.getTime(),
+     );
+@@ -96,10 +102,47 @@ export class NewsService {
+     }
+   }
+ 
++  /** Down since this time (consecutive failed polls), or undefined. */
++  get outageSince(): Date | undefined {
++    return this.downSince;
++  }
++
++  private onFetchFailed(reason: string): void {
++    this.failures += 1;
++    this.deps.logger.warn('Announcement fetch failed', {
++      reason,
++      consecutiveFailures: this.failures,
++    });
++    if (this.failures === this.config.outageAfterFailures) {
++      this.downSince = this.deps.clock.now();
++      const message =
++        `News feed down: ${this.failures} polls failed in a row (${reason}). ` +
++        'Until it recovers no news is scored, so the news filter (F) and the ' +
++        'high-impact-news risk check cannot block anything.';
++      this.deps.logger.error(message);
++      this.deps.alert?.('error', message);
++    }
++  }
++
++  private onFetchSucceeded(): void {
++    if (this.downSince) {
++      const message = `News feed recovered after ${this.failures} failed polls`;
++      this.deps.logger.info(message, {
++        downSince: this.downSince.toISOString(),
++      });
++      this.deps.alert?.('warn', message);
++    }
++    this.failures = 0;
++    this.downSince = undefined;
++  }
++
+   private async handle(announcement: Announcement): Promise<void> {
+     if (this.seen.has(announcement.id)) return;
+     this.seen.add(announcement.id);
+-    const symbol = this.deps.mapper.map(announcement.symbol);
++    const symbol = this.deps.mapper.map(
++      announcement.symbol,
++      announcement.companyName,
++    );
+     if (!symbol || isRoutine(announcement, this.config)) return;
+     try {
+       const { score, rawResponse } = await this.deps.scorer.score(
+diff --git a/apps/backend/src/news/nseRssSource.spec.ts b/apps/backend/src/news/nseRssSource.spec.ts
+new file mode 100644
+index 0000000..f575bb0
+--- /dev/null
++++ b/apps/backend/src/news/nseRssSource.spec.ts
+@@ -0,0 +1,94 @@
++import { readFileSync } from 'node:fs';
++import { join } from 'node:path';
++import { NseRssAnnouncementSource, parseNseRss } from './nseRssSource';
++
++const SAMPLE = readFileSync(
++  join(__dirname, '../../test/fixtures/nse-announcements-rss.xml'),
++  'utf8',
++);
++
++describe('parseNseRss (NSE announcements RSS)', () => {
++  it('reads company, subject, text and IST time from each item', () => {
++    const [hfcl] = parseNseRss(SAMPLE);
++    expect(hfcl).toMatchObject({
++      exchange: 'NSE',
++      symbol: '',
++      companyName: 'HFCL Limited',
++      subject: 'Updates',
++      publishedAt: new Date('2026-12-23T02:57:04.000Z'),
++    });
++    expect(hfcl.body).toMatch(
++      /^HFCL Limited has informed the Exchange regarding/,
++    );
++    expect(hfcl.body).not.toContain('|SUBJECT');
++    expect(hfcl.id).toMatch(/^[0-9a-f]{32}$/);
++  });
++
++  it('takes a symbol from a "SYMBOL  :" prefix and strips it from the text', () => {
++    const etf = parseNseRss(SAMPLE)[1];
++    expect(etf.symbol).toBe('SBIPVTBNK');
++    expect(etf.subject).toBe('Declaration of NAV');
++    expect(etf.body).toMatch(/^SBI Funds Management Limited/);
++  });
++
++  it('decodes XML entities', () => {
++    const mm = parseNseRss(SAMPLE)[2];
++    expect(mm.companyName).toBe('Mahindra & Mahindra Limited');
++    expect(mm.body).toContain("'Press Release'");
++  });
++
++  it('skips items without a valid date and gives stable ids', () => {
++    const first = parseNseRss(SAMPLE);
++    expect(first.map((a) => a.companyName)).not.toContain(
++      'Broken Item Limited',
++    );
++    expect(parseNseRss(SAMPLE).map((a) => a.id)).toEqual(
++      first.map((a) => a.id),
++    );
++    expect(new Set(first.map((a) => a.id)).size).toBe(first.length);
++    expect(parseNseRss('<html>blocked</html>')).toEqual([]);
++  });
++});
++
++describe('NseRssAnnouncementSource', () => {
++  const realFetch = global.fetch;
++  afterEach(() => {
++    global.fetch = realFetch;
++  });
++
++  const respond = (status: number, body: string) => {
++    global.fetch = jest.fn(async () => new Response(body, { status }));
++  };
++
++  it('fetches and parses the feed', async () => {
++    respond(200, SAMPLE);
++    const items = await new NseRssAnnouncementSource(
++      'https://feed.test',
++    ).fetch();
++    expect(items).toHaveLength(3);
++    expect(global.fetch).toHaveBeenCalledWith(
++      'https://feed.test',
++      expect.objectContaining({ signal: expect.any(AbortSignal) }),
++    );
++  });
++
++  it('reports HTTP errors and non-RSS answers', async () => {
++    respond(403, 'Access Denied');
++    await expect(new NseRssAnnouncementSource().fetch()).rejects.toThrow(
++      'NSE announcements RSS returned HTTP 403',
++    );
++    respond(200, '<html>maintenance</html>');
++    await expect(new NseRssAnnouncementSource().fetch()).rejects.toThrow(
++      'something other than RSS',
++    );
++  });
++
++  it('names a timeout plainly', async () => {
++    global.fetch = jest.fn(async () => {
++      throw Object.assign(new Error('aborted'), { name: 'TimeoutError' });
++    });
++    await expect(new NseRssAnnouncementSource().fetch()).rejects.toThrow(
++      /NSE announcements RSS timed out after \d+ms/,
++    );
++  });
++});
+diff --git a/apps/backend/src/news/nseRssSource.ts b/apps/backend/src/news/nseRssSource.ts
+new file mode 100644
+index 0000000..35d92c1
+--- /dev/null
++++ b/apps/backend/src/news/nseRssSource.ts
+@@ -0,0 +1,120 @@
++import { createHash } from 'node:crypto';
++import { newsConfig } from '../config/news';
++import type { Announcement } from '../types/news';
++import { parseNseTime } from './nseSource';
++import type { AnnouncementSource } from './ports';
++
++/**
++ * NSE's announcements RSS on its archive host. Unlike the www.nseindia.com
++ * API it needs no session cookies and is not behind the bot check that
++ * answers some connections with 403 or lets them time out.
++ */
++export const NSE_ANNOUNCEMENTS_RSS =
++  'https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml';
++
++const HEADERS = {
++  'user-agent':
++    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
++    '(KHTML, like Gecko) Chrome/131.0 Safari/537.36',
++  accept: 'application/rss+xml, application/xml;q=0.9, */*;q=0.8',
++};
++
++/** "SBIPVTBNK  : SBI Funds ..." — some descriptions start with the symbol. */
++const SYMBOL_PREFIX = /^([A-Z0-9&._-]{2,20})\s+:\s+/;
++
++function decodeXml(text: string): string {
++  return text
++    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
++    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) =>
++      String.fromCodePoint(parseInt(hex, 16)),
++    )
++    .replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(Number(dec)))
++    .replace(/&quot;/g, '"')
++    .replace(/&apos;/g, "'")
++    .replace(/&lt;/g, '<')
++    .replace(/&gt;/g, '>')
++    .replace(/&amp;/g, '&')
++    .trim();
++}
++
++function tag(item: string, name: string): string {
++  const match = new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(item);
++  return match ? decodeXml(match[1]) : '';
++}
++
++/**
++ * Parses the RSS. Each item: title = company name, description = text then
++ * "|SUBJECT: <subject>", pubDate = "23-Dec-2026 08:27:04" (IST). Items that
++ * do not parse are skipped; the id is a hash so polls and restarts dedupe.
++ */
++export function parseNseRss(xml: string): Announcement[] {
++  const announcements: Announcement[] = [];
++  for (const match of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
++    const item = match[1];
++    const companyName = tag(item, 'title');
++    const description = tag(item, 'description');
++    const pubDate = tag(item, 'pubDate');
++    const publishedAt = parseNseTime(pubDate);
++    if (!companyName || !publishedAt) continue;
++
++    const split = description.lastIndexOf('|SUBJECT:');
++    const text = (
++      split >= 0 ? description.slice(0, split) : description
++    ).trim();
++    const subject =
++      split >= 0 ? description.slice(split + '|SUBJECT:'.length).trim() : '';
++    const prefix = SYMBOL_PREFIX.exec(text);
++    const body = (prefix ? text.slice(prefix[0].length) : text).trim();
++
++    announcements.push({
++      id: createHash('sha256')
++        .update(`NSE|${companyName}|${pubDate}|${description}`)
++        .digest('hex')
++        .slice(0, 32),
++      exchange: 'NSE',
++      // Often unknown here: the mapper then matches the company name.
++      symbol: prefix?.[1] ?? '',
++      companyName,
++      subject: subject || body.slice(0, 200),
++      ...(body ? { body } : {}),
++      publishedAt,
++    });
++  }
++  return announcements;
++}
++
++export class NseRssAnnouncementSource implements AnnouncementSource {
++  constructor(private readonly url: string = NSE_ANNOUNCEMENTS_RSS) {}
++
++  async fetch(): Promise<Announcement[]> {
++    let response: Response;
++    try {
++      response = await fetch(this.url, {
++        headers: HEADERS,
++        signal: AbortSignal.timeout(newsConfig.fetchTimeoutMs),
++      });
++    } catch (error) {
++      const reason =
++        typeof error === 'object' &&
++        error !== null &&
++        'name' in error &&
++        error.name === 'TimeoutError'
++          ? `timed out after ${newsConfig.fetchTimeoutMs}ms`
++          : `failed: ${error instanceof Error ? error.message : String(error)}`;
++      const failure = new Error(`NSE announcements RSS ${reason}`);
++      Object.defineProperty(failure, 'cause', { value: error });
++      throw failure;
++    }
++    if (!response.ok) {
++      await response.body?.cancel();
++      throw new Error(`NSE announcements RSS returned HTTP ${response.status}`);
++    }
++    const xml = await response.text();
++    if (!xml.includes('<rss')) {
++      throw new Error(
++        'NSE announcements RSS returned something other than RSS',
++      );
++    }
++    return parseNseRss(xml);
++  }
++}
+diff --git a/apps/backend/src/news/symbolMapper.spec.ts b/apps/backend/src/news/symbolMapper.spec.ts
+new file mode 100644
+index 0000000..99ccb79
+--- /dev/null
++++ b/apps/backend/src/news/symbolMapper.spec.ts
+@@ -0,0 +1,33 @@
++import { normaliseCompanyName, SymbolMapper } from './symbolMapper';
++
++describe('SymbolMapper', () => {
++  it('normalises company names across sources', () => {
++    expect(normaliseCompanyName('Mahindra & Mahindra Ltd.')).toBe(
++      normaliseCompanyName('MAHINDRA AND MAHINDRA LIMITED'),
++    );
++    expect(normaliseCompanyName('The Indian Hotels Company Limited')).toBe(
++      'indian hotels company',
++    );
++  });
++
++  it('maps by exchange symbol first, then by company name', () => {
++    const mapper = new SymbolMapper(['NSE:TCS']);
++    mapper.add(['NSE:HAL', 'NSE:M&M'], {
++      'NSE:HAL': 'Hindustan Aeronautics Limited',
++      'NSE:M&M': 'Mahindra & Mahindra Limited',
++    });
++
++    expect(mapper.map('tcs')).toBe('NSE:TCS');
++    expect(mapper.map('', 'Hindustan Aeronautics Ltd')).toBe('NSE:HAL');
++    expect(mapper.map('', 'Mahindra and Mahindra Limited')).toBe('NSE:M&M');
++    // An unknown symbol still falls back to the name.
++    expect(mapper.map('XYZ', 'Hindustan Aeronautics Limited')).toBe('NSE:HAL');
++  });
++
++  it('ignores companies it was not given', () => {
++    const mapper = new SymbolMapper(['NSE:TCS']);
++    expect(mapper.map('', 'HFCL Limited')).toBeUndefined();
++    expect(mapper.map('SBIPVTBNK')).toBeUndefined();
++    expect(mapper.size).toBe(1);
++  });
++});
+diff --git a/apps/backend/src/news/symbolMapper.ts b/apps/backend/src/news/symbolMapper.ts
+index 61fbc32..ca61098 100644
+--- a/apps/backend/src/news/symbolMapper.ts
++++ b/apps/backend/src/news/symbolMapper.ts
+@@ -1,15 +1,60 @@
+-/** Maps an exchange symbol to the trading symbol; only watched stocks map. */
++/**
++ * Company names differ in small ways between sources ("Ltd." / "Limited",
++ * "&" / "and", case, punctuation); compare a normalised form.
++ */
++export function normaliseCompanyName(name: string): string {
++  return name
++    .toLowerCase()
++    .replace(/&/g, ' and ')
++    .replace(/[^a-z0-9 ]+/g, ' ')
++    .replace(/\b(limited|ltd|the)\b/g, ' ')
++    .replace(/\s+/g, ' ')
++    .trim();
++}
++
++/**
++ * Maps an announcement to a trading symbol ("NSE:TCS"), by its exchange
++ * symbol or, when the source gives none (the NSE RSS), by company name.
++ * Only stocks added here map, so news for other companies is ignored.
++ */
+ export class SymbolMapper {
+   private readonly bySymbol = new Map<string, string>();
++  private readonly byName = new Map<string, string>();
++
++  constructor(watchlist: readonly string[] = []) {
++    this.add(watchlist);
++  }
+ 
+-  constructor(watchlist: readonly string[]) {
+-    for (const tradingSymbol of watchlist) {
++  /**
++   * Adds stocks to map (the day's universe, picks, open positions).
++   * `names` is "NSE:TCS" -> "Tata Consultancy Services Limited".
++   */
++  add(
++    tradingSymbols: readonly string[],
++    names: Readonly<Record<string, string>> = {},
++  ): void {
++    for (const tradingSymbol of tradingSymbols) {
+       const [, symbol] = tradingSymbol.split(':');
+-      if (symbol) this.bySymbol.set(symbol.toUpperCase(), tradingSymbol);
++      if (!symbol) continue;
++      this.bySymbol.set(symbol.toUpperCase(), tradingSymbol);
++      const name = names[tradingSymbol];
++      if (name) this.byName.set(normaliseCompanyName(name), tradingSymbol);
++    }
++  }
++
++  map(exchangeSymbol: string, companyName?: string): string | undefined {
++    const symbol = exchangeSymbol.trim().toUpperCase();
++    if (symbol) {
++      const bySymbol = this.bySymbol.get(symbol);
++      if (bySymbol) return bySymbol;
+     }
++    return companyName
++      ? this.byName.get(normaliseCompanyName(companyName))
++      : undefined;
+   }
+ 
+-  map(exchangeSymbol: string): string | undefined {
+-    return this.bySymbol.get(exchangeSymbol.trim().toUpperCase());
++  /** How many stocks can be mapped (for the start-up log). */
++  get size(): number {
++    return this.bySymbol.size;
+   }
+ }
+diff --git a/apps/backend/src/orchestrator/trading.runtime.ts b/apps/backend/src/orchestrator/trading.runtime.ts
+index c9d319b..59084ab 100644
+--- a/apps/backend/src/orchestrator/trading.runtime.ts
++++ b/apps/backend/src/orchestrator/trading.runtime.ts
+@@ -31,6 +31,7 @@ import { MarketDataCollector } from '../market-data/market-data-collector.servic
+ import { MarketDataService } from '../market-data/market-data.service';
+ import { AnthropicClient } from '../news/anthropicClient';
+ import { NseAnnouncementSource } from '../news/nseSource';
++import { NseRssAnnouncementSource } from '../news/nseRssSource';
+ import { PgScoreStore } from '../news/pgScoreStore';
+ import { newsConfig } from '../config/news';
+ import { DomainWriter } from '../logger/domainWriter';
+@@ -151,7 +152,10 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
+       newId: uuidv7,
+       news: env.anthropicApiKey
+         ? {
+-            source: new NseAnnouncementSource(),
++            source:
++              newsConfig.source === 'NSE_API'
++                ? new NseAnnouncementSource()
++                : new NseRssAnnouncementSource(),
+             llm: new AnthropicClient(
+               env.anthropicApiKey,
+               env.anthropicModel ?? newsConfig.llm.model,
+diff --git a/apps/backend/src/orchestrator/tradingSystem.spec.ts b/apps/backend/src/orchestrator/tradingSystem.spec.ts
+index fffcef3..4b28b42 100644
+--- a/apps/backend/src/orchestrator/tradingSystem.spec.ts
++++ b/apps/backend/src/orchestrator/tradingSystem.spec.ts
+@@ -3,6 +3,8 @@ import { SimClock } from '../clock/simClock';
+ import { istTime } from '../../test/factories/risk';
+ import { kiteTickEvent } from '../../test/factories/tick';
+ import { MemoryDailyStateStore } from '../../test/mocks/memoryDailyStateStore';
++import { announcement, llmJson } from '../../test/factories/news';
++import { MemoryScoreStore } from '../../test/mocks/memoryScoreStore';
+ import { RecordingLogger } from '../../test/mocks/memoryEventStore';
+ import { MemoryLevelsStore } from '../../test/mocks/memoryLevelsStore';
+ import { MemorySnapshotStore } from '../../test/mocks/memorySnapshotStore';
+@@ -427,6 +429,44 @@ describe('startDay stock selection', () => {
+     }
+   });
+ 
++  it('scores RSS news for a scanner pick that is not in the configured watchlist', async () => {
++    const store = new MemoryScoreStore();
++    const named = {
++      load: async () => ({
++        ...(await universe().load()),
++        names: { 'NSE:LT': 'Larsen & Toubro Ltd.' },
++      }),
++    };
++    const { system } = dayHarness('08:50:00', {
++      universe: named,
++      news: {
++        // The RSS gives the company name, not the symbol.
++        source: {
++          fetch: async () => [
++            {
++              ...announcement(),
++              id: 'rss-lt',
++              symbol: '',
++              companyName: 'Larsen & Toubro Limited',
++              publishedAt: istTime('08:45:00'),
++            },
++          ],
++        },
++        llm: { complete: async () => llmJson() },
++        store,
++      },
++    });
++
++    await system.startDay();
++    await new Promise((done) => setImmediate(done));
++    await system.settle();
++
++    expect(system.picks).toContain('NSE:LT');
++    expect(store.saved.map((i) => [i.announcement.id, i.score.symbol])).toEqual(
++      [['rss-lt', 'NSE:LT']],
++    );
++  });
++
+   it('gives the engine the universe sectors for every pick', async () => {
+     const withLt = (symbols = UNIVERSE) => ({
+       load: async () => ({
+diff --git a/apps/backend/src/orchestrator/tradingSystem.ts b/apps/backend/src/orchestrator/tradingSystem.ts
+index 022d52b..f99b6d1 100644
+--- a/apps/backend/src/orchestrator/tradingSystem.ts
++++ b/apps/backend/src/orchestrator/tradingSystem.ts
+@@ -211,6 +211,9 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+     logger,
+   });
+   const newsBook = new NewsBook();
++  // Starts with the configured watchlist; each day adds the universe (with
++  // company names, which the NSE RSS gives instead of symbols) and the picks.
++  const newsMapper = new SymbolMapper(deps.watchlist);
+   const news = deps.news
+     ? new NewsService({
+         clock,
+@@ -218,9 +221,13 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+         source: deps.news.source,
+         scorer: new NewsScorer(deps.news.llm, clock, logger),
+         store: deps.news.store,
+-        mapper: new SymbolMapper(deps.watchlist),
++        mapper: newsMapper,
+         book: newsBook,
+         logger,
++        alert: (level, message) =>
++          hub
++            .forModule('orchestrator')
++            .emit('system.alert', { level, message }),
+       })
+     : undefined;
+   const daySectors = new DaySectors(referenceData.sectors);
+@@ -301,7 +308,9 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+         });
+         // Sectors still come from the universe, for the same-sector filter.
+         try {
+-          daySectors.setUniverse((await deps.universe.load()).sectors);
++          const universe = await deps.universe.load();
++          daySectors.setUniverse(universe.sectors);
++          newsMapper.add(universe.symbols, universe.names);
+         } catch (error) {
+           logger.warn('Universe sectors unavailable after resume', {
+             reason: error instanceof Error ? error.message : String(error),
+@@ -325,6 +334,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+       );
+     }
+     daySectors.setUniverse(universe.sectors);
++    newsMapper.add(universe.symbols, universe.names);
+     if (universe.warning) {
+       logger.warn(universe.warning);
+       alert.emit('system.alert', { level: 'warn', message: universe.warning });
+@@ -346,6 +356,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+   const activate = async (stocks: readonly string[]): Promise<void> => {
+     const held = executor.openSymbols();
+     symbols = withIndex([...stocks, ...held]);
++    newsMapper.add([...stocks, ...held]);
+     const historyResults = await loader.ensure(symbols);
+     const failed = historyResults.filter((r) => !r.ok);
+     if (failed.length > 0) {
+@@ -390,6 +401,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+       }
+     });
+     picks = eligible;
++    newsMapper.add(eligible);
+     const noSector = eligible.filter((s) => !daySectors.sectorOf(s));
+     if (noSector.length > 0) {
+       logger.warn('Picks without a sector: the same-sector filter skips them', {
+diff --git a/apps/backend/src/scanner/universe.spec.ts b/apps/backend/src/scanner/universe.spec.ts
+index 6535940..659b790 100644
+--- a/apps/backend/src/scanner/universe.spec.ts
++++ b/apps/backend/src/scanner/universe.spec.ts
+@@ -1,6 +1,7 @@
+ import { mkdtemp, utimes, writeFile } from 'node:fs/promises';
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
++import { REFERENCE_DATA_DIR } from '../config/referenceData';
+ import {
+   FnoUniverse,
+   Nifty100CsvUniverse,
+@@ -27,6 +28,32 @@ describe('parseConstituentsCsv', () => {
+     expect(sectors['NSE:TCS']).toBe('INFORMATION TECHNOLOGY');
+   });
+ 
++  it('keeps company names for news matching', () => {
++    const { names } = parseConstituentsCsv(
++      [
++        'Company Name,Industry,Symbol,Series,ISIN Code',
++        '"Mahindra & Mahindra Ltd.",Automobile and Auto Components,M&M,EQ,INE101A01026',
++        'Tata Consultancy Services Ltd.,Information Technology,TCS,EQ,INE467B01029',
++      ].join('\n'),
++    );
++    expect(names).toEqual({
++      'NSE:M&M': 'Mahindra & Mahindra Ltd.',
++      'NSE:TCS': 'Tata Consultancy Services Ltd.',
++    });
++  });
++
++  it('the shipped Nifty 100 file gives every stock a name', async () => {
++    const universe = await Nifty100CsvUniverse.inDirectory(
++      REFERENCE_DATA_DIR,
++      'ind_nifty100list.csv',
++      () => new Date(),
++      100_000,
++    ).load();
++    expect(Object.keys(universe.names ?? {})).toHaveLength(
++      universe.symbols.length,
++    );
++  });
++
+   it('rejects a file without a Symbol column', () => {
+     expect(() => parseConstituentsCsv('Name,Code\nA,1')).toThrow(
+       'no Symbol column',
+diff --git a/apps/backend/src/scanner/universe.ts b/apps/backend/src/scanner/universe.ts
+index fd043a2..3dc9364 100644
+--- a/apps/backend/src/scanner/universe.ts
++++ b/apps/backend/src/scanner/universe.ts
+@@ -7,6 +7,8 @@ export interface Universe {
+   symbols: string[];
+   /** "NSE:SYMBOL" -> industry/sector, for the per-sector cap. */
+   sectors: Record<string, string>;
++  /** "NSE:SYMBOL" -> company name, when the source has it (for news matching). */
++  names?: Record<string, string>;
+   /** Set when the source looks out of date. */
+   warning?: string;
+ }
+@@ -55,6 +57,7 @@ function splitCsvLine(line: string): string[] {
+ export function parseConstituentsCsv(text: string): {
+   symbols: string[];
+   sectors: Record<string, string>;
++  names: Record<string, string>;
+ } {
+   const lines = text
+     .replace(/^\uFEFF/, '')
+@@ -65,10 +68,12 @@ export function parseConstituentsCsv(text: string): {
+   const symbolCol = header.indexOf('symbol');
+   const industryCol = header.indexOf('industry');
+   const seriesCol = header.indexOf('series');
++  const nameCol = header.indexOf('company name');
+   if (symbolCol < 0) throw new Error('constituents file has no Symbol column');
+ 
+   const symbols: string[] = [];
+   const sectors: Record<string, string> = {};
++  const names: Record<string, string> = {};
+   for (const line of lines.slice(1)) {
+     const cells = splitCsvLine(line);
+     const raw = (cells[symbolCol] ?? '').toUpperCase();
+@@ -80,8 +85,10 @@ export function parseConstituentsCsv(text: string): {
+     symbols.push(symbol);
+     const industry = industryCol >= 0 ? cells[industryCol] : '';
+     if (industry) sectors[symbol] = industry.toUpperCase();
++    const name = nameCol >= 0 ? cells[nameCol] : '';
++    if (name) names[symbol] = name;
+   }
+-  return { symbols, sectors };
++  return { symbols, sectors, names };
+ }
+ 
+ /** Nifty 100 from NSE's constituents CSV in data-ref/. */
+@@ -106,7 +113,7 @@ export class Nifty100CsvUniverse implements UniverseProvider {
+       readFile(this.path, 'utf8'),
+       stat(this.path),
+     ]);
+-    const { symbols, sectors } = parseConstituentsCsv(text);
++    const { symbols, sectors, names } = parseConstituentsCsv(text);
+     if (symbols.length < 50) {
+       throw new Error(
+         `${this.path} lists only ${symbols.length} stocks; expected about 100`,
+@@ -117,6 +124,7 @@ export class Nifty100CsvUniverse implements UniverseProvider {
+       source: 'NIFTY100',
+       symbols,
+       sectors,
++      names,
+       ...(ageDays > this.maxAgeDays
+         ? {
+             warning: `Nifty 100 constituents file is ${Math.floor(
+diff --git a/apps/backend/test/fixtures/nse-announcements-rss.xml b/apps/backend/test/fixtures/nse-announcements-rss.xml
+new file mode 100644
+index 0000000..abe94e6
+--- /dev/null
++++ b/apps/backend/test/fixtures/nse-announcements-rss.xml
+@@ -0,0 +1 @@
++<rss xmlns:atom="http://www.w3.org/2005/Atom" version="2.0"><channel><atom:link href="https://nsearchives.nseindia.in/content/RSS/Online_announcements.xml" rel="self" type="application/rss+xml"/><link>https://www.nseindia.in/companies-listing/corporate-filings-announcements</link><title>NSE News - Latest Announcements</title><description>National Stock Exchange- Announcements</description><language>en-us</language><lastBuildDate>Wed, 23 Dec 2026 08:47:17 +0530</lastBuildDate><ttl>5</ttl><image><title>Latest Announcements</title><link>https://www.nseindia.in/companies-listing/corporate-filings-announcements</link><url>https://www.nseindia.in/assets/images/NSE_Logo.svg</url><width>122</width><height>42</height><description>National Stock Exchange of India</description></image><item><title>HFCL Limited</title><link>https://nsearchives.nseindia.in/corporate/AHMED_23122026082647_HFCL_STX_Reg29_2_22122026.pdf</link><description>HFCL Limited has informed the Exchange regarding 'Disclosures under Regulation 29(2) of SEBI (Substantial Acquisition of Shares and Takeovers) Regulations, 2011 received from MNV Alliances Private Limited, a promoter group entity, in respect of its acquisition of 20,00,000 equity shares of the Company.'. |SUBJECT: Updates</description><pubDate>23-Dec-2026 08:27:04</pubDate></item><item><title>SBI Nifty Private Bank ETF</title><link/><description>SBIPVTBNK  : SBI Funds Management Limited has informed the Exchange that the Net Asset Value (per unit) of SBI Mutual Fund - SBI ETF Private Bank - SBI ETF Private Bank as on December 22, 2026 is Rs. 319.3304. |SUBJECT: Declaration of NAV</description><pubDate>23-Dec-2026 07:00:00</pubDate></item><item><title>Mahindra &amp; Mahindra Limited</title><link/><description>Mahindra &amp; Mahindra Limited has informed the Exchange about &#39;Press Release&#39;. |SUBJECT: Press Release</description><pubDate>23-Dec-2026 08:40:00</pubDate></item><item><title>Broken Item Limited</title><description>no date |SUBJECT: Updates</description><pubDate>yesterday</pubDate></item></channel></rss>
+diff --git a/docs/user-manual.md b/docs/user-manual.md
+index 490beb1..3830d47 100644
+--- a/docs/user-manual.md
++++ b/docs/user-manual.md
+@@ -372,13 +372,16 @@ Full detail and worked examples: [rules.md](rules.md).
+ 
+ ## 10. News scoring (optional)
+ 
+-With `ANTHROPIC_API_KEY` set, the system polls NSE corporate announcements every ~2.5 minutes (08:30–15:30), skips routine filings and stocks outside your watchlist, and asks Claude to classify each announcement (category, sentiment, impact, confidence). Scores fade with a 90-minute half-life and feed the news filter and the exit-on-adverse-news rule.
++With `ANTHROPIC_API_KEY` set, the system polls NSE corporate announcements every ~2.5 minutes (08:30–15:30), skips routine filings and companies outside the day's universe (the Nifty 100, plus picks, open positions and `MARKET_DATA_WATCHLIST`), and asks Claude to classify each announcement (category, sentiment, impact, confidence). Scores fade with a 90-minute half-life and feed the scanner's news factor, the news filter, the high-impact-news risk check and the exit-on-adverse-news rule.
+ 
+-- If Claude or NSE is unavailable, you get a neutral score and trading continues.
++- **Source:** NSE's announcements RSS on its archive host (`newsConfig.source: 'NSE_RSS'`, the default). It needs no cookies; the `www.nseindia.com` API (`'NSE_API'`) answers many connections with HTTP 403 or times out. The RSS names the company rather than the symbol, so announcements are matched by company name using the Nifty 100 file's names.
++- **Cost:** matching the whole universe means more announcements reach Claude than with the watchlist alone, typically a few dozen a day after routine filings are skipped.
++- **If the feed fails 3 polls in a row** (about 7.5 minutes; `outageAfterFailures`), an error alert says the news feed is down and that the news checks cannot block anything until it recovers; a second alert says when it is back. Trading continues on technicals alone in the meantime.
++- If Claude is unavailable, you get a neutral score and trading continues.
+ - Scores and raw model output are saved (`news_scores`) for audit.
+ - Without a key, news is neutral and a warning is logged at startup.
+ - **Check quality:** `npm run news:eval` scores a small built-in test set with the real model and prints accuracy. The shipped 24 cases are starters; replace them with about 50 real, hand-labelled announcements in `src/news/evalSet.ts` before trusting the numbers. Each run costs one API call per case.
+-- NSE sometimes blocks automated requests; expect warnings and neutral news in that case.
++- To check the feed from your machine: `curl -s -m 15 -A "Mozilla/5.0" https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml | head -c 500` should print RSS starting with `<rss`.
+ 
+ ## 11. Replay: re-running a recorded day
+ 
+@@ -452,25 +455,25 @@ Key database tables: `market_ticks`, `candles`, `indicator_snapshots`, `levels_d
+ 
+ ## 13. Troubleshooting
+ 
+-| Symptom                                                   | Likely cause and fix                                                                                                                                                                                                                                                                                                                                                                                                                                |
+-| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+-| `/health` shows `enabled: false`                          | `TRADING_ENABLED` is not `true` in `.env`. Fix and restart                                                                                                                                                                                                                                                                                                                                                                                          |
+-| `running: false` after login                              | The day starts only when the feed first reports `connected`. Check `/market-data/status`; check logs for "Trading day failed to start"                                                                                                                                                                                                                                                                                                              |
+-| Trading day fails with `column "short_id" does not exist` | Apply pending migrations with `npm run migrate` from `apps/backend`; migration 008 adds the persisted broker-tag mapping. The next feed connection retries day startup. A restart loses the in-memory paper order book                                                                                                                                                                                                                              |
+-| "History load failed" for a symbol                        | The log and alert include Kite's error message and error type when supplied. Check the historical data subscription, session and connection; do not assume the symbol is invalid                                                                                                                                                                                                                                                                    |
+-| "Announcement fetch failed"                               | NSE polling failed, not trading startup or the LLM call. `NSE session request` identifies the homepage cookie request; `NSE announcements request` identifies the API request. Each times out after `newsConfig.fetchTimeoutMs` (15 seconds); polling retries on the next 150-second interval without blocking trading. Check NSE reachability from the backend host and any HTTP errors. Missing news does not mean no adverse announcements exist |
+-| ASM/GSM `asOf 1970-01-01` or no ALL-scope event warning   | Reference data still contains placeholders. Maintain `data-ref/asm-gsm.json` from official surveillance lists and `data-ref/events.json` from verified calendars; do not invent dates or events just to silence warnings                                                                                                                                                                                                                            |
+-| Kite stream heartbeat timed out                           | No WebSocket message arrived for over 30 seconds. The stream reconnects automatically; check the connection and market-data status if it repeats. This is separate from database migration failures                                                                                                                                                                                                                                                 |
+-| Backend fails at start with "Invalid environment"         | A required variable is missing or invalid (for example `DATABASE_URL`). The message names the variable, never its value                                                                                                                                                                                                                                                                                                                             |
+-| "Only TRADING_MODE=paper is supported"                    | You set another mode. Use `paper`                                                                                                                                                                                                                                                                                                                                                                                                                   |
+-| Signals appear but are all rejected for the circuit check | Circuit limits did not load (Kite quote error or not logged in). Look for "Circuit limits could not be loaded"; log in again and restart                                                                                                                                                                                                                                                                                                            |
+-| No signals at all                                         | Usual and normal: the rules are strict. Check that `NSE:NIFTY 50` is in the watchlist, history loaded, and `rule_evaluations` shows why candles were skipped                                                                                                                                                                                                                                                                                        |
+-| `feed.live` is false                                      | A symbol is stale or Kite disconnected. Check the market-data status; the system repairs gaps from Kite history                                                                                                                                                                                                                                                                                                                                     |
+-| "Not flat after square-off" alert                         | A position did not close in the simulated broker. Check `positions` and the logs                                                                                                                                                                                                                                                                                                                                                                    |
+-| Dashboard empty                                           | No closed trades yet, or the ETL did not run. Pick the date and press _Rebuild day_                                                                                                                                                                                                                                                                                                                                                                 |
+-| EADDRINUSE: port 3000 in use                              | Another copy of the backend is running. Stop it first                                                                                                                                                                                                                                                                                                                                                                                               |
+-| Kite login fails                                          | Check API key/secret and the redirect URL in the Kite developer console                                                                                                                                                                                                                                                                                                                                                                             |
+-| Database connection errors                                | `docker ps`; restart with `docker compose -f infra/docker/compose.yaml up -d database`                                                                                                                                                                                                                                                                                                                                                              |
++| Symptom                                                   | Likely cause and fix                                                                                                                                                                                                                                                                                                                                                                                                                                         |
++| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
++| `/health` shows `enabled: false`                          | `TRADING_ENABLED` is not `true` in `.env`. Fix and restart                                                                                                                                                                                                                                                                                                                                                                                                   |
++| `running: false` after login                              | The day starts only when the feed first reports `connected`. Check `/market-data/status`; check logs for "Trading day failed to start"                                                                                                                                                                                                                                                                                                                       |
++| Trading day fails with `column "short_id" does not exist` | Apply pending migrations with `npm run migrate` from `apps/backend`; migration 008 adds the persisted broker-tag mapping. The next feed connection retries day startup. A restart loses the in-memory paper order book                                                                                                                                                                                                                                       |
++| "History load failed" for a symbol                        | The log and alert include Kite's error message and error type when supplied. Check the historical data subscription, session and connection; do not assume the symbol is invalid                                                                                                                                                                                                                                                                             |
++| "Announcement fetch failed"                               | NSE polling failed, not trading startup or the LLM call. With the default RSS source the reason starts `NSE announcements RSS`; with `NSE_API`, `NSE session request` (homepage cookie) or `NSE announcements request` (API). Each times out after `newsConfig.fetchTimeoutMs` (15 seconds) and retries on the next 150-second poll. After 3 failures in a row a "News feed down" alert is raised. Missing news does not mean no adverse announcements exist |
++| ASM/GSM `asOf 1970-01-01` or no ALL-scope event warning   | Reference data still contains placeholders. Maintain `data-ref/asm-gsm.json` from official surveillance lists and `data-ref/events.json` from verified calendars; do not invent dates or events just to silence warnings                                                                                                                                                                                                                                     |
++| Kite stream heartbeat timed out                           | No WebSocket message arrived for over 30 seconds. The stream reconnects automatically; check the connection and market-data status if it repeats. This is separate from database migration failures                                                                                                                                                                                                                                                          |
++| Backend fails at start with "Invalid environment"         | A required variable is missing or invalid (for example `DATABASE_URL`). The message names the variable, never its value                                                                                                                                                                                                                                                                                                                                      |
++| "Only TRADING_MODE=paper is supported"                    | You set another mode. Use `paper`                                                                                                                                                                                                                                                                                                                                                                                                                            |
++| Signals appear but are all rejected for the circuit check | Circuit limits did not load (Kite quote error or not logged in). Look for "Circuit limits could not be loaded"; log in again and restart                                                                                                                                                                                                                                                                                                                     |
++| No signals at all                                         | Usual and normal: the rules are strict. Check that `NSE:NIFTY 50` is in the watchlist, history loaded, and `rule_evaluations` shows why candles were skipped                                                                                                                                                                                                                                                                                                 |
++| `feed.live` is false                                      | A symbol is stale or Kite disconnected. Check the market-data status; the system repairs gaps from Kite history                                                                                                                                                                                                                                                                                                                                              |
++| "Not flat after square-off" alert                         | A position did not close in the simulated broker. Check `positions` and the logs                                                                                                                                                                                                                                                                                                                                                                             |
++| Dashboard empty                                           | No closed trades yet, or the ETL did not run. Pick the date and press _Rebuild day_                                                                                                                                                                                                                                                                                                                                                                          |
++| EADDRINUSE: port 3000 in use                              | Another copy of the backend is running. Stop it first                                                                                                                                                                                                                                                                                                                                                                                                        |
++| Kite login fails                                          | Check API key/secret and the redirect URL in the Kite developer console                                                                                                                                                                                                                                                                                                                                                                                      |
++| Database connection errors                                | `docker ps`; restart with `docker compose -f infra/docker/compose.yaml up -d database`                                                                                                                                                                                                                                                                                                                                                                       |
+ 
+ ## 14. Known limitations
+ 
+-- 
+2.43.0
+

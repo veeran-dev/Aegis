@@ -29,3 +29,9 @@ export const EtlQuery = z.object({
   mode: z.enum(TRADING_MODES).default('paper'),
   date,
 });
+
+export const TimelineQuery = z.object({
+  mode: z.enum(TRADING_MODES).default('paper'),
+  symbol: z.string().regex(/^NSE:[A-Z0-9&._-]{1,30}$/),
+  date,
+});

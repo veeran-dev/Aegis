@@ -1,0 +1,1121 @@
+From 8037d8755485f5b1ae338c23f26b27f61a363152 Mon Sep 17 00:00:00 2001
+From: aegis <aegis@local>
+Date: Wed, 23 Dec 2026 17:23:24 +0530
+Subject: [PATCH] volume: time-of-day ratio (experiment volByTimeOfDay), C6
+ detail parts, 10-session history, after-close top-up
+
+---
+ apps/backend/src/config/market.ts             | 11 ++-
+ apps/backend/src/config/rules.ts              | 15 ++-
+ apps/backend/src/indicators/engine.spec.ts    | 26 +++++-
+ apps/backend/src/indicators/engine.ts         | 17 +++-
+ apps/backend/src/indicators/indicatorSet.ts   |  7 ++
+ .../src/indicators/volumeProfile.spec.ts      | 93 +++++++++++++++++++
+ apps/backend/src/indicators/volumeProfile.ts  | 70 ++++++++++++++
+ .../src/market-data/historyLoader.spec.ts     | 34 ++++++-
+ apps/backend/src/market-data/historyLoader.ts | 11 ++-
+ .../src/orchestrator/trading.runtime.ts       |  7 ++
+ .../src/orchestrator/tradingSystem.spec.ts    | 42 +++++++++
+ .../backend/src/orchestrator/tradingSystem.ts | 28 ++++++
+ apps/backend/src/signal-engine/evaluate.ts    |  8 +-
+ .../src/signal-engine/setups/breakout.ts      |  7 +-
+ apps/backend/src/signal-engine/setups/orb.ts  |  8 +-
+ .../src/signal-engine/setups/pullback.ts      | 39 +++++---
+ .../src/signal-engine/setups/setups.spec.ts   | 85 +++++++++++++++++
+ .../src/signal-engine/volumeRatio.spec.ts     | 58 ++++++++++++
+ apps/backend/src/signal-engine/volumeRatio.ts | 51 ++++++++++
+ apps/backend/src/simulator/dbDayLoader.ts     |  4 +-
+ .../src/simulator/ruleOverrides.spec.ts       |  9 ++
+ apps/backend/src/simulator/ruleOverrides.ts   |  6 ++
+ apps/backend/src/types/indicators.ts          |  8 ++
+ docs/user-manual.md                           | 13 ++-
+ 24 files changed, 619 insertions(+), 38 deletions(-)
+ create mode 100644 apps/backend/src/indicators/volumeProfile.spec.ts
+ create mode 100644 apps/backend/src/indicators/volumeProfile.ts
+ create mode 100644 apps/backend/src/signal-engine/volumeRatio.spec.ts
+ create mode 100644 apps/backend/src/signal-engine/volumeRatio.ts
+
+diff --git a/apps/backend/src/config/market.ts b/apps/backend/src/config/market.ts
+index 2fd5974..f98cd78 100644
+--- a/apps/backend/src/config/market.ts
++++ b/apps/backend/src/config/market.ts
+@@ -17,7 +17,16 @@ export const marketConfig = deepFreeze({
+     retryDelayMs: 5_000,
+   },
+   /** One full session of 5m candles, so rules can see all of today. */
+-  indicators: { historySize: 75, seedDays: 2 },
++  indicators: {
++    historySize: 75,
++    seedDays: 2,
++    /**
++     * Previous sessions of 5m/15m candles kept for the time-of-day volume
++     * baseline (the median volume of each slot, e.g. 11:40). Loading them
++     * costs no extra Kite request: the same one request covers more days.
++     */
++    volumeProfileSessions: 10,
++  },
+   levels: {
+     /** Daily candles loaded per symbol. */
+     dailyHistoryCandles: 60,
+diff --git a/apps/backend/src/config/rules.ts b/apps/backend/src/config/rules.ts
+index 27b4369..3835dfb 100644
+--- a/apps/backend/src/config/rules.ts
++++ b/apps/backend/src/config/rules.ts
+@@ -101,7 +101,20 @@ export const rules = deepFreeze({
+   adx: { period: 14 },
+   ema: { fast: 9, slow: 20 },
+   rsi: { period: 14 },
+-  volume: { smaPeriod: 20 },
++  volume: {
++    smaPeriod: 20,
++    /**
++     * Which volume ratio the volume rules (A4, B5, C4, C6) use:
++     * - 'ROLLING_20': candle volume / average of the previous 20 candles. Reads
++     *   low all morning, because volume falls from the open until ~13:00.
++     * - 'TIME_OF_DAY' (experiment volByTimeOfDay): candle volume / the median
++     *   volume of the same slot (e.g. 11:40) over the previous sessions.
++     * Both are always computed and shown in each rule's detail.
++     */
++    basis: 'ROLLING_20' as 'ROLLING_20' | 'TIME_OF_DAY',
++    /** Sessions a slot needs for the time-of-day ratio; fewer falls back to rolling. */
++    minProfileSessions: 5,
++  },
+ });
+ 
+ export type RulesConfig = typeof rules;
+diff --git a/apps/backend/src/indicators/engine.spec.ts b/apps/backend/src/indicators/engine.spec.ts
+index 627d114..293ff32 100644
+--- a/apps/backend/src/indicators/engine.spec.ts
++++ b/apps/backend/src/indicators/engine.spec.ts
+@@ -10,6 +10,8 @@ import { RecordingLogger } from '../../test/mocks/memoryEventStore';
+ import { MemorySnapshotStore } from '../../test/mocks/memorySnapshotStore';
+ import { IndicatorEngine } from './engine';
+ import { IndicatorSet } from './indicatorSet';
++import { VolumeProfile } from './volumeProfile';
++import { rules } from '../config/rules';
+ 
+ const ist = (date: string, time: string) =>
+   new Date(`${date}T${time}.000+05:30`);
+@@ -116,7 +118,17 @@ describe('IndicatorEngine', () => {
+     }
+     await engine.settle();
+ 
+-    const reference = new IndicatorSet('NSE:TCS', '5m');
++    // Same inputs: the seed days, and the volume baseline from earlier sessions.
++    const reference = new IndicatorSet(
++      'NSE:TCS',
++      '5m',
++      rules,
++      VolumeProfile.build(
++        history5,
++        TODAY,
++        marketConfig.indicators.volumeProfileSessions,
++      ),
++    );
+     const expected = [...history5, ...live]
+       .map((c) => reference.update(c))
+       .slice(-30);
+@@ -211,7 +223,17 @@ describe('IndicatorEngine', () => {
+     expect(repaired.every((s) => !s.dirty)).toBe(true);
+ 
+     // Rebuilt values equal a clean run over the seed days plus corrected candles.
+-    const reference = new IndicatorSet('NSE:TCS', '5m');
++    // Same inputs: the seed days, and the volume baseline from earlier sessions.
++    const reference = new IndicatorSet(
++      'NSE:TCS',
++      '5m',
++      rules,
++      VolumeProfile.build(
++        history5,
++        TODAY,
++        marketConfig.indicators.volumeProfileSessions,
++      ),
++    );
+     const expected = [...history5, ...live].map((c) => reference.update(c));
+     const last = repaired[repaired.length - 1];
+     expect(last.ema20).toBeCloseTo(expected[expected.length - 1].ema20, 9);
+diff --git a/apps/backend/src/indicators/engine.ts b/apps/backend/src/indicators/engine.ts
+index 0a270bb..82c870c 100644
+--- a/apps/backend/src/indicators/engine.ts
++++ b/apps/backend/src/indicators/engine.ts
+@@ -8,12 +8,17 @@ import type { Candle } from '../types/candle';
+ import type { IntradayTimeframe } from '../types/core';
+ import type { IndicatorSnapshot } from '../types/indicators';
+ import { IndicatorSet } from './indicatorSet';
++import { VolumeProfile } from './volumeProfile';
++import { rules } from '../config/rules';
+ import type { SnapshotStore } from './snapshotStore';
+ 
+ const TIMEFRAMES: readonly IntradayTimeframe[] = ['5m', '15m'];
+ const DAY_MS = 86_400_000;
+-/** Calendar days scanned to find the previous trading days (covers holidays). */
+-const SEED_LOOKBACK_DAYS = 10;
++/**
++ * Calendar days scanned for previous trading days: the indicator seed days and
++ * the volume-profile sessions, with room for weekends and holidays.
++ */
++const SEED_LOOKBACK_DAYS = 21;
+ 
+ export interface IndicatorEngineDeps {
+   clock: Clock;
+@@ -156,7 +161,13 @@ export class IndicatorEngine {
+       .slice(-this.config.indicators.seedDays);
+     const wanted = new Set([...previousDays, today]);
+ 
+-    const set = new IndicatorSet(symbol, timeframe);
++    // Usual volume per slot from earlier sessions only: no look-ahead.
++    const profile = VolumeProfile.build(
++      candles,
++      today,
++      this.config.indicators.volumeProfileSessions,
++    );
++    const set = new IndicatorSet(symbol, timeframe, rules, profile);
+     const track: Track = {
+       set,
+       history: [],
+diff --git a/apps/backend/src/indicators/indicatorSet.ts b/apps/backend/src/indicators/indicatorSet.ts
+index bc4b675..73eb345 100644
+--- a/apps/backend/src/indicators/indicatorSet.ts
++++ b/apps/backend/src/indicators/indicatorSet.ts
+@@ -6,6 +6,7 @@ import { Adx } from './adx';
+ import { Atr } from './atr';
+ import { Ema } from './ema';
+ import { Rsi } from './rsi';
++import { VolumeProfile } from './volumeProfile';
+ import { VolumeSma } from './volume';
+ import { SessionVwap } from './vwap';
+ 
+@@ -28,6 +29,8 @@ export class IndicatorSet {
+     private readonly symbol: string,
+     private readonly timeframe: IntradayTimeframe,
+     config: RulesConfig = rules,
++    /** Usual volume per slot from previous sessions (time-of-day ratio). */
++    private readonly profile: VolumeProfile = VolumeProfile.EMPTY,
+   ) {
+     this.ema9 = new Ema(config.ema.fast);
+     this.ema20 = new Ema(config.ema.slow);
+@@ -47,6 +50,7 @@ export class IndicatorSet {
+     this.volume.update(candle.volume);
+ 
+     const volSma20 = this.volume.value();
++    const usual = this.profile.forSlot(candle.start);
+     const range = candle.high - candle.low;
+     return {
+       symbol: this.symbol,
+@@ -65,6 +69,9 @@ export class IndicatorSet {
+       adx14: this.adx.value(),
+       volSma20,
+       volRatio: volSma20 > 0 ? candle.volume / volSma20 : Number.NaN,
++      volRatioTod:
++        usual && usual.median > 0 ? candle.volume / usual.median : Number.NaN,
++      volTodSessions: usual?.sessions ?? 0,
+       candleBodyPct:
+         range > 0 ? Math.abs(candle.close - candle.open) / range : 0,
+       ready:
+diff --git a/apps/backend/src/indicators/volumeProfile.spec.ts b/apps/backend/src/indicators/volumeProfile.spec.ts
+new file mode 100644
+index 0000000..d31579c
+--- /dev/null
++++ b/apps/backend/src/indicators/volumeProfile.spec.ts
+@@ -0,0 +1,93 @@
++import type { Candle } from '../types/candle';
++import { slotOf, VolumeProfile } from './volumeProfile';
++
++const candle = (
++  date: string,
++  hhmm: string,
++  volume: number,
++  dirty = false,
++): Candle => {
++  const start = new Date(`${date}T${hhmm}:00+05:30`);
++  return {
++    symbol: 'NSE:TCS',
++    timeframe: '5m',
++    start,
++    end: new Date(start.getTime() + 300_000),
++    open: 1,
++    high: 1,
++    low: 1,
++    close: 1,
++    volume,
++    vwapNumerator: volume,
++    tickCount: 1,
++    dirty,
++    source: 'backfill',
++  };
++};
++
++describe('VolumeProfile', () => {
++  it('names slots by their IST start time', () => {
++    expect(slotOf(new Date('2026-12-22T06:10:00Z'))).toBe('11:40');
++  });
++
++  it('takes the median volume of each slot over previous sessions', () => {
++    const profile = VolumeProfile.build(
++      [
++        candle('2026-12-17', '11:40', 30_000),
++        candle('2026-12-18', '11:40', 40_000),
++        candle('2026-12-19', '11:40', 500_000), // a news day: the median ignores it
++        candle('2026-12-19', '09:15', 900_000),
++      ],
++      '2026-12-22',
++      10,
++    );
++    expect(profile.forSlot(new Date('2026-12-22T11:40:00+05:30'))).toEqual({
++      median: 40_000,
++      sessions: 3,
++    });
++    expect(profile.forSlot(new Date('2026-12-22T09:15:00+05:30'))).toEqual({
++      median: 900_000,
++      sessions: 1,
++    });
++    expect(
++      profile.forSlot(new Date('2026-12-22T12:00:00+05:30')),
++    ).toBeUndefined();
++  });
++
++  it('never uses the day itself or later days (no look-ahead)', () => {
++    const profile = VolumeProfile.build(
++      [
++        candle('2026-12-18', '11:40', 40_000),
++        candle('2026-12-22', '11:40', 999_999),
++        candle('2026-12-23', '11:40', 999_999),
++      ],
++      '2026-12-22',
++      10,
++    );
++    expect(profile.forSlot(new Date('2026-12-22T11:40:00+05:30'))).toEqual({
++      median: 40_000,
++      sessions: 1,
++    });
++  });
++
++  it('keeps only the latest sessions and skips dirty or empty candles', () => {
++    const days = ['2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18'];
++    const profile = VolumeProfile.build(
++      [
++        ...days.map((d, i) => candle(d, '11:40', (i + 1) * 10_000)),
++        candle('2026-12-19', '11:40', 1_000_000, true),
++        candle('2026-12-19', '11:45', 0),
++      ],
++      '2026-12-22',
++      3, // the 3 latest sessions: 12-17, 12-18, 12-19
++    );
++    // 12-19's 11:40 is dirty, so only 12-17 and 12-18 count: median of 30k and 40k.
++    expect(profile.forSlot(new Date('2026-12-22T11:40:00+05:30'))).toEqual({
++      median: 35_000,
++      sessions: 2,
++    });
++    expect(
++      profile.forSlot(new Date('2026-12-22T11:45:00+05:30')),
++    ).toBeUndefined();
++  });
++});
+diff --git a/apps/backend/src/indicators/volumeProfile.ts b/apps/backend/src/indicators/volumeProfile.ts
+new file mode 100644
+index 0000000..40f5f62
+--- /dev/null
++++ b/apps/backend/src/indicators/volumeProfile.ts
+@@ -0,0 +1,70 @@
++import { istDate } from '../clock/ist';
++import type { Candle } from '../types/candle';
++
++const slotFormat = new Intl.DateTimeFormat('en-GB', {
++  timeZone: 'Asia/Kolkata',
++  hour: '2-digit',
++  minute: '2-digit',
++  hourCycle: 'h23',
++});
++
++/** "11:40": the IST time a candle starts at, which names its slot. */
++export const slotOf = (start: Date): string => slotFormat.format(start);
++
++export interface SlotVolume {
++  /** Median volume of this slot over the sessions that have it. */
++  median: number;
++  /** How many sessions the median is taken over. */
++  sessions: number;
++}
++
++/**
++ * Usual volume per time slot, from previous sessions only (never the day
++ * being traded). The median keeps one news or expiry day from inflating it.
++ */
++export class VolumeProfile {
++  static readonly EMPTY = new VolumeProfile(new Map());
++
++  private constructor(
++    private readonly slots: ReadonlyMap<string, SlotVolume>,
++  ) {}
++
++  /**
++   * Builds the profile from candles of one timeframe. Keeps the latest
++   * `sessions` trading days before `beforeDate`; dirty candles and candles
++   * without volume are left out.
++   */
++  static build(
++    candles: readonly Candle[],
++    beforeDate: string,
++    sessions: number,
++  ): VolumeProfile {
++    const days = [
++      ...new Set(
++        candles.map((c) => istDate(c.start)).filter((d) => d < beforeDate),
++      ),
++    ]
++      .sort()
++      .slice(-sessions);
++    const wanted = new Set(days);
++    const bySlot = new Map<string, number[]>();
++    for (const c of candles) {
++      if (!wanted.has(istDate(c.start)) || c.dirty || !(c.volume > 0)) continue;
++      const slot = slotOf(c.start);
++      bySlot.set(slot, [...(bySlot.get(slot) ?? []), c.volume]);
++    }
++    const slots = new Map<string, SlotVolume>();
++    for (const [slot, volumes] of bySlot) {
++      const sorted = [...volumes].sort((a, b) => a - b);
++      const mid = Math.floor(sorted.length / 2);
++      const median =
++        sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
++      slots.set(slot, { median, sessions: sorted.length });
++    }
++    return new VolumeProfile(slots);
++  }
++
++  forSlot(start: Date): SlotVolume | undefined {
++    return this.slots.get(slotOf(start));
++  }
++}
+diff --git a/apps/backend/src/market-data/historyLoader.spec.ts b/apps/backend/src/market-data/historyLoader.spec.ts
+index 08f43bc..ee55c9e 100644
+--- a/apps/backend/src/market-data/historyLoader.spec.ts
++++ b/apps/backend/src/market-data/historyLoader.spec.ts
+@@ -76,7 +76,7 @@ const DAYS = [
+ ];
+ 
+ describe('HistoryLoader', () => {
+-  it('stores daily candles and only the previous two trading days of 5m and 15m', async () => {
++  it('stores daily candles and the previous trading days of 5m and 15m', async () => {
+     const { loader, repository } = setup(fakeSource([...DAYS, '2026-12-17']));
+ 
+     const results = await loader.ensure(['NSE:TCS']);
+@@ -85,11 +85,12 @@ describe('HistoryLoader', () => {
+     const daily = await repository.readDaily('NSE:TCS', '2026-12-17', 60);
+     expect(daily.map((d) => d.tradeDate)).toEqual(DAYS); // today excluded
+     const five = repository.all('5m');
++    // All six earlier sessions: within the 10 kept for the volume baseline.
+     expect(
+       new Set(five.map((c) => c.start.toISOString().slice(0, 10))),
+-    ).toEqual(new Set(['2026-12-15', '2026-12-16']));
+-    expect(five).toHaveLength(150);
+-    expect(repository.all('15m')).toHaveLength(50);
++    ).toEqual(new Set(DAYS));
++    expect(five).toHaveLength(6 * 75);
++    expect(repository.all('15m')).toHaveLength(6 * 25);
+     expect(five.every((c) => c.source === 'backfill' && !c.dirty)).toBe(true);
+     expect(five[0].end.getTime() - five[0].start.getTime()).toBe(5 * 60_000);
+   });
+@@ -100,7 +101,30 @@ describe('HistoryLoader', () => {
+     await loader.ensure(['NSE:TCS']);
+     await loader.ensure(['NSE:TCS']);
+ 
+-    expect(repository.all('5m')).toHaveLength(150);
++    expect(repository.all('5m')).toHaveLength(6 * 75);
++  });
++
++  it('keeps at most the volume-baseline sessions (10), never today', async () => {
++    const many = [
++      '2026-11-30',
++      '2026-12-01',
++      '2026-12-02',
++      '2026-12-03',
++      '2026-12-04',
++      '2026-12-07',
++      '2026-12-08',
++      ...DAYS,
++    ];
++    const { loader, repository } = setup(fakeSource([...many, '2026-12-17']));
++
++    await loader.ensure(['NSE:TCS']);
++
++    const days = [
++      ...new Set(
++        repository.all('5m').map((c) => c.start.toISOString().slice(0, 10)),
++      ),
++    ].sort();
++    expect(days).toEqual(many.slice(-10));
+   });
+ 
+   it('alerts for a failing symbol and still loads the others', async () => {
+diff --git a/apps/backend/src/market-data/historyLoader.ts b/apps/backend/src/market-data/historyLoader.ts
+index 12afc43..55d883b 100644
+--- a/apps/backend/src/market-data/historyLoader.ts
++++ b/apps/backend/src/market-data/historyLoader.ts
+@@ -12,7 +12,8 @@ import { RateLimiter } from './rateLimiter';
+ const MINUTE_MS = 60_000;
+ const DAY_MS = 86_400_000;
+ /** Calendar days scanned for the previous trading days (covers long weekends). */
+-const INTRADAY_LOOKBACK_DAYS = 10;
++/** Calendar days requested for 5m/15m history: enough for the kept sessions. */
++const INTRADAY_LOOKBACK_DAYS = 21;
+ /** Calendar days of daily candles requested to obtain 60 trading days. */
+ const DAILY_LOOKBACK_DAYS = 120;
+ 
+@@ -170,7 +171,13 @@ export class HistoryLoader {
+       ),
+     ]
+       .sort()
+-      .slice(-this.config.indicators.seedDays);
++      // Indicator seed days plus the time-of-day volume baseline.
++      .slice(
++        -Math.max(
++          this.config.indicators.seedDays,
++          this.config.indicators.volumeProfileSessions,
++        ),
++      );
+     const wanted = new Set(previousDays);
+     const candles = bars
+       .filter((bar) => wanted.has(istDate(bar.start)))
+diff --git a/apps/backend/src/orchestrator/trading.runtime.ts b/apps/backend/src/orchestrator/trading.runtime.ts
+index c9d319b..7b0fed6 100644
+--- a/apps/backend/src/orchestrator/trading.runtime.ts
++++ b/apps/backend/src/orchestrator/trading.runtime.ts
+@@ -126,6 +126,13 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
+       domainWriter.settle(),
+     );
+     const system = createTradingSystem({
++      recentlyRecorded: async () =>
++        (
++          await pool.query<{ instrument: string }>(
++            `SELECT DISTINCT instrument FROM market_ticks
++             WHERE received_at >= now() - interval '8 days' ORDER BY 1`,
++          )
++        ).rows.map((r) => r.instrument),
+       clock,
+       onDayEnded: async () => {
+         await domainWriter.settle();
+diff --git a/apps/backend/src/orchestrator/tradingSystem.spec.ts b/apps/backend/src/orchestrator/tradingSystem.spec.ts
+index fffcef3..b0d46e0 100644
+--- a/apps/backend/src/orchestrator/tradingSystem.spec.ts
++++ b/apps/backend/src/orchestrator/tradingSystem.spec.ts
+@@ -25,6 +25,7 @@ function setup(
+   at = '08:50:00',
+   instruments?: Parameters<typeof createTradingSystem>[0]['instruments'],
+   referenceData?: ReferenceData,
++  extra: Partial<Parameters<typeof createTradingSystem>[0]> = {},
+ ) {
+   const clock = new SimClock(istTime(at));
+   const logger = new RecordingLogger();
+@@ -45,6 +46,7 @@ function setup(
+     circuits,
+     sleep: async () => undefined,
+     newId: () => `id-${(id += 1)}`,
++    ...extra,
+   });
+   return { clock, logger, system, candles };
+ }
+@@ -206,6 +208,46 @@ describe('createTradingSystem', () => {
+     expect(midSweep).not.toHaveBeenCalled();
+   });
+ 
++  it('after the close, tops up history for recently recorded stocks (for replays)', async () => {
++    const requested: string[] = [];
++    const history = {
++      bars: async (symbol: string) => {
++        requested.push(symbol);
++        return [];
++      },
++      minuteBars: async () => [],
++    };
++    const recentlyRecorded = async () => ['NSE:INFY'];
++    const closing = setup('09:00:00', undefined, undefined, {
++      history,
++      recentlyRecorded,
++    });
++    await closing.system.startDay();
++    expect(requested).not.toContain('NSE:INFY');
++    clock15m(closing.clock);
++    await closing.system.settle();
++    await new Promise((resolve) => setImmediate(resolve));
++    await new Promise((resolve) => setImmediate(resolve));
++    expect(requested).toContain('NSE:INFY');
++    expect(
++      closing.logger.lines.find(
++        (l) => l.message === 'History topped up for replays',
++      )?.fields,
++    ).toMatchObject({ symbols: 1 });
++
++    const stopping = setup('09:00:00', undefined, undefined, {
++      history: {
++        ...history,
++        bars: async (symbol: string) => (requested.push(`mid:${symbol}`), []),
++      },
++      recentlyRecorded,
++    });
++    await stopping.system.startDay();
++    stopping.clock.advanceBy(2 * 60 * 60_000);
++    await stopping.system.endDay();
++    expect(requested).not.toContain('mid:NSE:INFY');
++  });
++
+   it('refuses live mode without an explicit broker', () => {
+     expect(() =>
+       createTradingSystem({
+diff --git a/apps/backend/src/orchestrator/tradingSystem.ts b/apps/backend/src/orchestrator/tradingSystem.ts
+index 022d52b..795f6fa 100644
+--- a/apps/backend/src/orchestrator/tradingSystem.ts
++++ b/apps/backend/src/orchestrator/tradingSystem.ts
+@@ -68,6 +68,12 @@ import type { SelectionStore } from '../scanner/selectionStore';
+ 
+ /** Everything the trading system needs from the outside world. */
+ export interface TradingSystemDeps {
++  /**
++   * Stocks recorded recently (any day in the last week). After the close their
++   * 5m/15m history is topped up to the volume-baseline sessions, so those days
++   * can be replayed with the time-of-day volume ratio.
++   */
++  recentlyRecorded?: () => Promise<string[]>;
+   clock: Clock;
+   logger: AppLogger;
+   mode: TradingMode;
+@@ -342,6 +348,27 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+     return selection.selected;
+   };
+ 
++  /**
++   * After the close, when Kite is idle: earlier sessions for stocks recorded
++   * in the last week, for replays. Read-only market history; never throws.
++   */
++  const topUpRecordedHistory = async (): Promise<void> => {
++    if (!deps.recentlyRecorded) return;
++    try {
++      const recorded = await deps.recentlyRecorded();
++      if (recorded.length === 0) return;
++      const results = await loader.ensure(recorded);
++      logger.info('History topped up for replays', {
++        symbols: recorded.length,
++        failed: results.filter((r) => !r.ok).map((r) => r.symbol),
++      });
++    } catch (error) {
++      logger.warn('History top-up for replays failed', {
++        reason: error instanceof Error ? error.message : String(error),
++      });
++    }
++  };
++
+   /** Loads, subscribes and starts processing for `stocks` (today's picks). */
+   const activate = async (stocks: readonly string[]): Promise<void> => {
+     const held = executor.openSymbols();
+@@ -534,6 +561,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+       dayStartedAt = undefined;
+       if (day && clock.now().getTime() >= sessionFor(day).close.getTime()) {
+         await this.repairDay(day);
++        await topUpRecordedHistory();
+       }
+       try {
+         await deps.onDayEnded?.();
+diff --git a/apps/backend/src/signal-engine/evaluate.ts b/apps/backend/src/signal-engine/evaluate.ts
+index 0be3596..747cc15 100644
+--- a/apps/backend/src/signal-engine/evaluate.ts
++++ b/apps/backend/src/signal-engine/evaluate.ts
+@@ -27,6 +27,7 @@ import { evaluateOrb } from './setups/orb';
+ import { evaluatePullback } from './setups/pullback';
+ import type { SymbolState } from './stateMachine';
+ import { roundToTick } from './tick';
++import { volumeRatio } from './volumeRatio';
+ 
+ const FIVE_MINUTES_MS = 5 * 60_000;
+ 
+@@ -56,7 +57,7 @@ export interface EvaluationInput {
+ export interface EvaluationResult {
+   evaluation: RuleEvaluation;
+   signal?: Signal;
+-  /** Ranking score: volRatio x roomToTargetR x (1 + |news|). */
++  /** Ranking score: volume ratio (per rules.volume.basis) x roomToTargetR x (1 + |news|). */
+   score?: number;
+ }
+ 
+@@ -269,6 +270,9 @@ export function evaluateStock(
+       outcome: 'SIGNAL',
+     },
+     signal,
+-    score: snapshot.volRatio * roomR * (1 + Math.abs(input.newsScore)),
++    score:
++      volumeRatio(snapshot, config).value *
++      roomR *
++      (1 + Math.abs(input.newsScore)),
+   };
+ }
+diff --git a/apps/backend/src/signal-engine/setups/breakout.ts b/apps/backend/src/signal-engine/setups/breakout.ts
+index bb602be..20cb5b0 100644
+--- a/apps/backend/src/signal-engine/setups/breakout.ts
++++ b/apps/backend/src/signal-engine/setups/breakout.ts
+@@ -6,6 +6,7 @@ import type { SetupEvaluation, StockContext } from '../context';
+ import { failedRequired, fmt, rule } from '../rule';
+ import { roundToTick } from '../tick';
+ import { directionOf, type Direction } from '../../shared/direction';
++import { volumeRatio } from '../volumeRatio';
+ 
+ /** Absorbs floating-point noise when a price sits exactly on a boundary. */
+ const EPSILON = 1e-9;
+@@ -92,8 +93,10 @@ export function evaluateBreakout(
+     ),
+     rule(
+       'B5',
+-      c.volRatio >= config.breakout.minVolRatio,
+-      `volume ratio ${fmt(c.volRatio)} >= ${config.breakout.minVolRatio}`,
++      volumeRatio(c, config).value >= config.breakout.minVolRatio,
++      `volume ratio ${fmt(volumeRatio(c, config).value)} >= ${
++        config.breakout.minVolRatio
++      } [${volumeRatio(c, config).detail}]`,
+     ),
+     rule(
+       'B6',
+diff --git a/apps/backend/src/signal-engine/setups/orb.ts b/apps/backend/src/signal-engine/setups/orb.ts
+index 23eb297..72cd853 100644
+--- a/apps/backend/src/signal-engine/setups/orb.ts
++++ b/apps/backend/src/signal-engine/setups/orb.ts
+@@ -6,6 +6,7 @@ import type { SetupEvaluation, StockContext } from '../context';
+ import { failedRequired, fmt, rule } from '../rule';
+ import { roundToTick } from '../tick';
+ import { directionOf } from '../../shared/direction';
++import { volumeRatio } from '../volumeRatio';
+ 
+ /**
+  * Setup A: Opening Range Breakout (rules section 6.1, rules A1-A6).
+@@ -18,6 +19,7 @@ export function evaluateOrb(
+ ): SetupEvaluation {
+   const dir = directionOf(side);
+   const c = ctx.candle;
++  const vol = volumeRatio(c, config);
+   const { levels } = ctx;
+   const minutes = istMinutesOfDay(ctx.now);
+ 
+@@ -83,8 +85,10 @@ export function evaluateOrb(
+     ),
+     rule(
+       'A4',
+-      c.volRatio >= config.orb.minVolRatio,
+-      `volume ratio ${fmt(c.volRatio)} >= ${config.orb.minVolRatio}`,
++      vol.value >= config.orb.minVolRatio,
++      `volume ratio ${fmt(vol.value)} >= ${config.orb.minVolRatio} [${
++        vol.detail
++      }]`,
+     ),
+     rule(
+       'A5',
+diff --git a/apps/backend/src/signal-engine/setups/pullback.ts b/apps/backend/src/signal-engine/setups/pullback.ts
+index d59558c..fa9afd5 100644
+--- a/apps/backend/src/signal-engine/setups/pullback.ts
++++ b/apps/backend/src/signal-engine/setups/pullback.ts
+@@ -7,6 +7,7 @@ import type { SetupEvaluation, StockContext } from '../context';
+ import { failedRequired, fmt, rule } from '../rule';
+ import { roundToTick } from '../tick';
+ import { directionOf, mirrorRsi, type Direction } from '../../shared/direction';
++import { volumeRatio } from '../volumeRatio';
+ 
+ /**
+  * Index of the latest swing extreme among `candles` (the highest high for
+@@ -99,6 +100,8 @@ export function evaluatePullback(
+   }
+ 
+   const pullbackExtreme = dir.worst(...pullback.map((x) => dir.adverse(x)));
++  const pullbackReadings = pullback.map((x) => volumeRatio(x, config));
++  const pullbackVol = average(pullbackReadings.map((r) => r.value));
+   const zoneNear = dir.shift(dir.best(c.vwap, c.ema9), 0.2 * atr5);
+   const zoneFar = dir.back(c.ema20, 0.2 * atr5);
+   results.push(
+@@ -112,10 +115,12 @@ export function evaluatePullback(
+     ),
+     rule(
+       'C4',
+-      average(pullback.map((x) => x.volRatio)) < p.maxPbVolRatio,
+-      `pullback volume ratio ${fmt(
+-        average(pullback.map((x) => x.volRatio)),
+-      )} < ${p.maxPbVolRatio}`,
++      pullbackVol < p.maxPbVolRatio,
++      `pullback volume ratio ${fmt(pullbackVol)} < ${p.maxPbVolRatio} [${
++        pullbackReadings[pullbackReadings.length - 1].basis === 'TIME_OF_DAY'
++          ? 'usual for each slot'
++          : 'last 20 candles'
++      }, ${pullback.length} candles]`,
+     ),
+     rule(
+       'C5',
+@@ -127,19 +132,29 @@ export function evaluatePullback(
+     ),
+   );
+ 
+-  const triggered =
+-    prev !== undefined &&
+-    dir.beyond(c.close, c.open) &&
+-    dir.beyond(c.close, dir.favourable(prev)) &&
+-    c.volRatio >= p.triggerVolRatio;
++  // The trigger needs all three; the detail says which part failed.
++  const trigVol = volumeRatio(c, config);
++  const candleWay = dir.beyond(c.close, c.open);
++  const pastPrev =
++    prev !== undefined && dir.beyond(c.close, dir.favourable(prev));
++  const volOk = trigVol.value >= p.triggerVolRatio;
++  const mark = (ok: boolean) => (ok ? 'ok' : 'FAIL');
++  const prevWord = dir.side === 'BUY' ? 'high' : 'low';
++  const triggered = candleWay && pastPrev && volOk;
+   const rsi = mirrorRsi(c.rsi14, dir);
+   results.push(
+     rule(
+       'C6',
+       triggered,
+-      `trigger candle close ${fmt(c.close)}, volume ratio ${fmt(
+-        c.volRatio,
+-      )} >= ${p.triggerVolRatio}`,
++      `candle ${dir.side === 'BUY' ? 'green' : 'red'}: ${mark(
++        candleWay,
++      )}; close ${fmt(c.close)} ${
++        dir.side === 'BUY' ? 'above' : 'below'
++      } previous ${prevWord} ${
++        prev ? fmt(dir.favourable(prev)) : 'n/a'
++      }: ${mark(pastPrev)}; volume ratio ${fmt(trigVol.value)} >= ${
++        p.triggerVolRatio
++      }: ${mark(volOk)} [${trigVol.detail}]`,
+     ),
+     rule(
+       'C7',
+diff --git a/apps/backend/src/signal-engine/setups/setups.spec.ts b/apps/backend/src/signal-engine/setups/setups.spec.ts
+index f59acf2..40c8a04 100644
+--- a/apps/backend/src/signal-engine/setups/setups.spec.ts
++++ b/apps/backend/src/signal-engine/setups/setups.spec.ts
+@@ -31,6 +31,14 @@ function withCandle(
+   };
+ }
+ 
++/** rules with the time-of-day volume ratio switched on (experiment volByTimeOfDay). */
++const timeOfDay = {
++  ...rules,
++  volume: { ...rules.volume, basis: 'TIME_OF_DAY' as const },
++};
++const detailOf = (e: SetupEvaluation, id: string) =>
++  e.results.find((r) => r.id === id)?.detail ?? '';
++
+ describe('Setup A: ORB (A1-A6)', () => {
+   const run = (input: EvaluationInput, side: 'BUY' | 'SELL' = 'BUY') =>
+     evaluateOrb(contextFrom(input), side);
+@@ -188,6 +196,45 @@ describe('Setup A: ORB (A1-A6)', () => {
+     });
+   });
+ 
++  describe('volume basis TIME_OF_DAY (experiment)', () => {
++    it('A4 passes on a candle busy for its time slot, though quiet against the last 20', () => {
++      const input = withCandle(orbInput(), {
++        volRatio: 0.8,
++        volRatioTod: 1.6,
++        volTodSessions: 10,
++      });
++      expect(passed(run(input), 'A4')).toBe(false);
++      const evaluation = evaluateOrb(contextFrom(input), 'BUY', timeOfDay);
++      expect(passed(evaluation, 'A4')).toBe(true);
++      expect(detailOf(evaluation, 'A4')).toMatch(
++        /^volume ratio 1\.6 >= 1\.5 \[1\.60x usual for/,
++      );
++    });
++
++    it('A4 fails a candle quiet for its slot, though busy against the last 20', () => {
++      const input = withCandle(orbInput(), {
++        volRatio: 2,
++        volRatioTod: 0.9,
++        volTodSessions: 10,
++      });
++      expect(passed(run(input), 'A4')).toBe(true);
++      expect(
++        passed(evaluateOrb(contextFrom(input), 'BUY', timeOfDay), 'A4'),
++      ).toBe(false);
++    });
++
++    it('A4 falls back to the rolling ratio without enough sessions', () => {
++      const input = withCandle(orbInput(), {
++        volRatio: 0.8,
++        volRatioTod: 3,
++        volTodSessions: 4,
++      });
++      const evaluation = evaluateOrb(contextFrom(input), 'BUY', timeOfDay);
++      expect(passed(evaluation, 'A4')).toBe(false);
++      expect(detailOf(evaluation, 'A4')).toContain('fallback');
++    });
++  });
++
+   it('a gap of exactly 2% is still allowed', () => {
+     const base = orbInput();
+ 
+@@ -317,6 +364,16 @@ describe('Setup B: level breakout (B1-B7)', () => {
+     expect(evaluation.candidate).toBeUndefined();
+   });
+ 
++  it('B5 uses the time-of-day ratio when switched on', () => {
++    const input = withCandle(breakoutInput(), {
++      volRatio: 1.2,
++      volRatioTod: 2.1,
++      volTodSessions: 10,
++    });
++    expect(passed(run(input), 'B5')).toBe(false);
++    expect(passed(run(input, { config: timeOfDay }), 'B5')).toBe(true);
++  });
++
+   it('boundaries are inclusive for B5 (1.8) and B6 (50%), strict for B4', () => {
+     expect(
+       passed(run(withCandle(breakoutInput(), { volRatio: 1.8 })), 'B5'),
+@@ -539,6 +596,34 @@ describe('Setup C: VWAP/EMA pullback (C1-C7)', () => {
+     expect(passed(evaluation, 'C2')).toBe(false);
+   });
+ 
++  it('C6 says which of its three parts failed', () => {
++    const red = run(
++      edited((_, i) => (i === 11 ? { open: 501, close: 500.4 } : {})),
++    );
++    expect(detailOf(red, 'C6')).toMatch(
++      /^candle green: FAIL; close 500\.4 above previous high [\d.]+: (ok|FAIL); volume ratio/,
++    );
++    const notPast = run(edited((_, i) => (i === 11 ? { close: 499.9 } : {})));
++    expect(detailOf(notPast, 'C6')).toMatch(
++      /above previous high [\d.]+: FAIL; volume ratio [\d.]+ >= 1\.2: ok/,
++    );
++    const quiet = run(edited((_, i) => (i === 11 ? { volRatio: 1.19 } : {})));
++    expect(detailOf(quiet, 'C6')).toMatch(
++      /^candle green: ok; .*: ok; volume ratio 1\.19 >= 1\.2: FAIL \[/,
++    );
++  });
++
++  it('C4 and C6 use the time-of-day ratio when switched on', () => {
++    const input = edited((_, i) =>
++      i === 11 ? { volRatio: 0.8, volRatioTod: 1.4, volTodSessions: 10 } : {},
++    );
++    expect(passed(run(input), 'C6')).toBe(false);
++    const evaluation = evaluatePullback(contextFrom(input), 'BUY', timeOfDay);
++    expect(passed(evaluation, 'C6')).toBe(true);
++    // Pullback candles without a baseline fall back to rolling: C4 unchanged.
++    expect(passed(evaluation, 'C4')).toBe(passed(run(input), 'C4'));
++  });
++
+   it('C3 needs at least two pullback candles', () => {
+     const evaluation = run(edited((_, i) => (i === 10 ? { high: 503 } : {})));
+ 
+diff --git a/apps/backend/src/signal-engine/volumeRatio.spec.ts b/apps/backend/src/signal-engine/volumeRatio.spec.ts
+new file mode 100644
+index 0000000..46a46e7
+--- /dev/null
++++ b/apps/backend/src/signal-engine/volumeRatio.spec.ts
+@@ -0,0 +1,58 @@
++import { rules } from '../config/rules';
++import { volumeRatio } from './volumeRatio';
++
++// The 11:40-11:45 candle: snapshots are stamped with the candle end.
++const snap = (
++  fields: { volRatioTod?: number; volTodSessions?: number } = {},
++) => ({
++  ts: new Date('2026-12-22T11:45:00+05:30'),
++  timeframe: '5m' as const,
++  volRatio: 0.71,
++  volRatioTod: 1.5,
++  volTodSessions: 10,
++  ...fields,
++});
++
++const timeOfDay = {
++  ...rules,
++  volume: { ...rules.volume, basis: 'TIME_OF_DAY' as const },
++};
++
++describe('volumeRatio', () => {
++  it('uses the rolling ratio by default and reports the other one', () => {
++    expect(volumeRatio(snap())).toEqual({
++      value: 0.71,
++      basis: 'ROLLING_20',
++      detail: '0.71x last 20 candles; 1.50x usual for 11:40 (10 sessions)',
++    });
++  });
++
++  it('uses the time-of-day ratio when switched on', () => {
++    expect(volumeRatio(snap(), timeOfDay)).toEqual({
++      value: 1.5,
++      basis: 'TIME_OF_DAY',
++      detail: '1.50x usual for 11:40 (10 sessions); 0.71x last 20 candles',
++    });
++  });
++
++  it('falls back to rolling when the slot has too few sessions', () => {
++    const reading = volumeRatio(snap({ volTodSessions: 3 }), timeOfDay);
++    expect(reading.value).toBe(0.71);
++    expect(reading.basis).toBe('ROLLING_20');
++    expect(reading.detail).toBe(
++      '0.71x last 20 candles (fallback: usual for 11:40 n/a (3 sessions))',
++    );
++  });
++
++  it('handles snapshots without a baseline (older data)', () => {
++    const reading = volumeRatio(
++      {
++        ts: new Date('2026-12-22T11:45:00+05:30'),
++        timeframe: '5m',
++        volRatio: 0.71,
++      },
++      timeOfDay,
++    );
++    expect(reading).toMatchObject({ value: 0.71, basis: 'ROLLING_20' });
++  });
++});
+diff --git a/apps/backend/src/signal-engine/volumeRatio.ts b/apps/backend/src/signal-engine/volumeRatio.ts
+new file mode 100644
+index 0000000..1621f8d
+--- /dev/null
++++ b/apps/backend/src/signal-engine/volumeRatio.ts
+@@ -0,0 +1,51 @@
++import { rules, type RulesConfig } from '../config/rules';
++import { slotOf } from '../indicators/volumeProfile';
++import type { IndicatorSnapshot } from '../types/indicators';
++
++const MINUTES: Record<string, number> = { '5m': 5, '15m': 15 };
++
++export interface VolumeReading {
++  /** The ratio the rules compare with their threshold. */
++  value: number;
++  /** Which ratio `value` is ('TIME_OF_DAY' only when the slot has enough sessions). */
++  basis: 'ROLLING_20' | 'TIME_OF_DAY';
++  /** Both ratios in words, for the rule detail. */
++  detail: string;
++}
++
++const f = (x: number) => (Number.isFinite(x) ? x.toFixed(2) : 'n/a');
++
++/**
++ * The volume ratio a rule should use, per `rules.volume.basis`. The other
++ * ratio is reported next to it, so every check records both measures.
++ */
++export function volumeRatio(
++  s: Pick<
++    IndicatorSnapshot,
++    'ts' | 'timeframe' | 'volRatio' | 'volRatioTod' | 'volTodSessions'
++  >,
++  config: RulesConfig = rules,
++): VolumeReading {
++  const slot = slotOf(
++    new Date(s.ts.getTime() - (MINUTES[s.timeframe] ?? 5) * 60_000),
++  );
++  const sessions = s.volTodSessions ?? 0;
++  const tod = s.volRatioTod ?? Number.NaN;
++  const usable =
++    Number.isFinite(tod) && sessions >= config.volume.minProfileSessions;
++  const rolling = `${f(s.volRatio)}x last 20 candles`;
++  const usual = usable
++    ? `${f(tod)}x usual for ${slot} (${sessions} sessions)`
++    : `usual for ${slot} n/a (${sessions} sessions)`;
++  if (config.volume.basis === 'TIME_OF_DAY' && usable) {
++    return { value: tod, basis: 'TIME_OF_DAY', detail: `${usual}; ${rolling}` };
++  }
++  return {
++    value: s.volRatio,
++    basis: 'ROLLING_20',
++    detail:
++      config.volume.basis === 'TIME_OF_DAY'
++        ? `${rolling} (fallback: ${usual})`
++        : `${rolling}; ${usual}`,
++  };
++}
+diff --git a/apps/backend/src/simulator/dbDayLoader.ts b/apps/backend/src/simulator/dbDayLoader.ts
+index a36329f..5edec9e 100644
+--- a/apps/backend/src/simulator/dbDayLoader.ts
++++ b/apps/backend/src/simulator/dbDayLoader.ts
+@@ -14,8 +14,8 @@ const MINUTE_MS = 60_000;
+ const DAY_MS = 86_400_000;
+ /** Daily candles: enough for levels (EMA20, ATR) and the scanner averages. */
+ const DAILY_LIMIT = 120;
+-/** Calendar days of 5m/15m seed candles (the HistoryLoader keeps 2 trading days). */
+-const INTRADAY_LOOKBACK_DAYS = 10;
++/** Calendar days of earlier 5m/15m candles: indicator seed and volume baseline. */
++const INTRADAY_LOOKBACK_DAYS = 21;
+ /** A date/instrument needs at least this many ticks to be offered. */
+ const MIN_TICKS = 500;
+ 
+diff --git a/apps/backend/src/simulator/ruleOverrides.spec.ts b/apps/backend/src/simulator/ruleOverrides.spec.ts
+index 07d1530..037b105 100644
+--- a/apps/backend/src/simulator/ruleOverrides.spec.ts
++++ b/apps/backend/src/simulator/ruleOverrides.spec.ts
+@@ -89,6 +89,15 @@ describe('rule experiments', () => {
+     expect(Object.isFrozen(config.orb)).toBe(true);
+   });
+ 
++  it('volByTimeOfDay switches the volume basis for that run only', () => {
++    const { config, applied } = applyRuleExperiments(['volByTimeOfDay']);
++    expect(config.volume.basis).toBe('TIME_OF_DAY');
++    expect(rules.volume.basis).toBe('ROLLING_20');
++    expect(applied).toEqual([
++      { key: 'volume.basis', from: 'ROLLING_20', to: 'TIME_OF_DAY' },
++    ]);
++  });
++
+   it('rejects unknown experiments and non-string names', () => {
+     expect(() => applyRuleExperiments(['nope'])).toThrow(RuleOverrideError);
+     expect(() => applyRuleExperiments([42])).toThrow(/Unknown experiment/);
+diff --git a/apps/backend/src/simulator/ruleOverrides.ts b/apps/backend/src/simulator/ruleOverrides.ts
+index c00c76b..e113b2f 100644
+--- a/apps/backend/src/simulator/ruleOverrides.ts
++++ b/apps/backend/src/simulator/ruleOverrides.ts
+@@ -93,6 +93,12 @@ export const RULE_EXPERIMENTS = {
+     key: 'orb.dayTypeGate',
+     value: 'CPR_OR_TREND',
+   },
++  volByTimeOfDay: {
++    description:
++      'Volume rules (A4, B5, C4, C6) compare each candle with the usual volume of its time slot',
++    key: 'volume.basis',
++    value: 'TIME_OF_DAY',
++  },
+ } as const satisfies Record<
+   string,
+   { description: string; key: string; value: string }
+diff --git a/apps/backend/src/types/indicators.ts b/apps/backend/src/types/indicators.ts
+index 3d6812f..21a9d93 100644
+--- a/apps/backend/src/types/indicators.ts
++++ b/apps/backend/src/types/indicators.ts
+@@ -18,7 +18,15 @@ export interface IndicatorSnapshot {
+   /** NaN while warming; optional for older snapshots without ADX. */
+   adx14?: number;
+   volSma20: number;
++  /** Candle volume / average of the previous 20 candles. */
+   volRatio: number;
++  /**
++   * Candle volume / the median volume of the same slot (e.g. 11:40) over the
++   * previous sessions; NaN without a baseline. Optional for older snapshots.
++   */
++  volRatioTod?: number;
++  /** Sessions behind `volRatioTod` (0 when there is no baseline). */
++  volTodSessions?: number;
+   /** |close - open| / (high - low). */
+   candleBodyPct: number;
+   /** All indicators are warmed up. */
+diff --git a/docs/user-manual.md b/docs/user-manual.md
+index 490beb1..4e8deb5 100644
+--- a/docs/user-manual.md
++++ b/docs/user-manual.md
+@@ -404,11 +404,16 @@ The report shows the funnel (where trades stop), the rules that block most, and
+ 
+ `--set key=number` changes a numeric threshold for that run only. `--experiment name` switches on a named experiment:
+ 
+-| Experiment     | What it changes                                                                                                                      |
+-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+-| `orbTrendGate` | ORB may run on a CPR "range-likely" day when Nifty's regime is a trend in the trade's direction (`orb.dayTypeGate: 'CPR_OR_TREND'`). |
++| Experiment       | What it changes                                                                                                                                                                                                                                                                                                                                                                  |
++| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
++| `orbTrendGate`   | ORB may run on a CPR "range-likely" day when Nifty's regime is a trend in the trade's direction (`orb.dayTypeGate: 'CPR_OR_TREND'`).                                                                                                                                                                                                                                             |
++| `volByTimeOfDay` | The volume rules (A4, B5, C4, C6) compare each candle with the usual volume of its time slot (the median of the last 10 sessions, e.g. all 11:40 candles) instead of the previous 20 candles, which read low all morning because volume falls from the open to about 13:00 (`volume.basis: 'TIME_OF_DAY'`). A slot with fewer than 5 sessions falls back to the 20-candle ratio. |
+ 
+-Experiments are off in `config/rules.ts`. A SIDEWAYS regime still allows only the pullback setup.
++Experiments are off in `config/rules.ts`.
++
++**Volume ratios in rule details.** Every volume rule shows both measures, for example `volume ratio 0.71 >= 1.2 [0.71x last 20 candles; 1.50x usual for 11:40 (10 sessions)]`: the first number is the one the rule used. C6 (pullback trigger) lists its three parts, for example `candle red: ok; close 5342.5 below previous low 5341: FAIL; volume ratio 1.41 >= 1.2: ok`.
++
++**History for the time-of-day baseline.** Each morning the day's picks get 10 earlier sessions of 5m/15m candles (one Kite request per stock, as before). After the close, stocks recorded in the last week are topped up the same way, so earlier days can be replayed with `volByTimeOfDay`. Until a stock has 5 stored sessions, its time-of-day ratio is `n/a` and the rule falls back to the 20-candle ratio. A SIDEWAYS regime still allows only the pullback setup.
+ 
+ ### Comparing an experiment over many days
+ 
+-- 
+2.43.0
+

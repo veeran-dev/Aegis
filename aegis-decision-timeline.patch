@@ -1,0 +1,2392 @@
+From f768bbf6cf22e5b388c9554a46e29f553cd94dd6 Mon Sep 17 00:00:00 2001
+From: aegis <aegis@local>
+Date: Wed, 23 Dec 2026 09:51:04 +0530
+Subject: [PATCH] dashboard: per-stock decision timeline and chart markers
+
+---
+ .../src/analytics/analytics.controller.ts     |   7 +
+ .../src/analytics/analytics.service.ts        |  12 +-
+ apps/backend/src/analytics/query.ts           |   6 +
+ apps/backend/src/analytics/ruleGlossary.ts    | 110 +++
+ apps/backend/src/analytics/timeline.spec.ts   | 451 ++++++++++++
+ apps/backend/src/analytics/timeline.ts        | 642 ++++++++++++++++++
+ .../src/analytics/timelineRepository.ts       | 217 ++++++
+ apps/backend/src/signal-engine/ruleGroups.ts  |  33 +
+ apps/backend/src/simulator/observer.ts        |  24 +-
+ apps/frontend/src/App.tsx                     |  87 +--
+ apps/frontend/src/DecisionPanel.test.tsx      |  49 ++
+ apps/frontend/src/DecisionPanel.tsx           |  97 +++
+ apps/frontend/src/ObservedChart.tsx           | 147 ++++
+ apps/frontend/src/api.ts                      |  39 ++
+ apps/frontend/src/styles.css                  |  39 ++
+ apps/frontend/src/timeline.test.ts            |  70 ++
+ apps/frontend/src/timeline.ts                 | 116 ++++
+ apps/frontend/vite.config.ts                  |   1 +
+ docs/user-manual.md                           |  15 +
+ 19 files changed, 2071 insertions(+), 91 deletions(-)
+ create mode 100644 apps/backend/src/analytics/ruleGlossary.ts
+ create mode 100644 apps/backend/src/analytics/timeline.spec.ts
+ create mode 100644 apps/backend/src/analytics/timeline.ts
+ create mode 100644 apps/backend/src/analytics/timelineRepository.ts
+ create mode 100644 apps/backend/src/signal-engine/ruleGroups.ts
+ create mode 100644 apps/frontend/src/DecisionPanel.test.tsx
+ create mode 100644 apps/frontend/src/DecisionPanel.tsx
+ create mode 100644 apps/frontend/src/ObservedChart.tsx
+ create mode 100644 apps/frontend/src/timeline.test.ts
+ create mode 100644 apps/frontend/src/timeline.ts
+
+diff --git a/apps/backend/src/analytics/analytics.controller.ts b/apps/backend/src/analytics/analytics.controller.ts
+index 3fd3adc..993e0cc 100644
+--- a/apps/backend/src/analytics/analytics.controller.ts
++++ b/apps/backend/src/analytics/analytics.controller.ts
+@@ -29,6 +29,13 @@ export class AnalyticsController {
+     return this.analytics.trades(query);
+   }
+ 
++  /** One stock's decision timeline: ?symbol=NSE:TCS&date=YYYY-MM-DD[&mode=paper]. */
++  @Get('timeline')
++  @Header('Cache-Control', 'no-store')
++  timeline(@Query() query: unknown) {
++    return this.analytics.timeline(query);
++  }
++
+   /** Rebuilds one day's trade facts (also runs automatically after the close). */
+   @Post('etl')
+   @Header('Cache-Control', 'no-store')
+diff --git a/apps/backend/src/analytics/analytics.service.ts b/apps/backend/src/analytics/analytics.service.ts
+index 4ceecf7..adac9de 100644
+--- a/apps/backend/src/analytics/analytics.service.ts
++++ b/apps/backend/src/analytics/analytics.service.ts
+@@ -15,7 +15,9 @@ import {
+   maxDrawdown,
+   summarize,
+ } from './metrics';
+-import { BreakdownQuery, EtlQuery, FilterQuery } from './query';
++import { BreakdownQuery, EtlQuery, FilterQuery, TimelineQuery } from './query';
++import { buildTimeline, type StockTimeline } from './timeline';
++import { TimelineRepository } from './timelineRepository';
+ import { FactRepository } from './repository';
+ 
+ const parse = <T>(
+@@ -68,6 +70,14 @@ export class AnalyticsService implements OnApplicationShutdown {
+     return breakdown(await new FactRepository(this.db()).facts(filter), by);
+   }
+ 
++  /** One stock's day: picks, checks, signals, risk, fills, exits, news. */
++  async timeline(query: unknown): Promise<StockTimeline> {
++    const { mode, symbol, date } = parse(TimelineQuery, query);
++    return buildTimeline(
++      await new TimelineRepository(this.db()).load(mode, symbol, date),
++    );
++  }
++
+   trades(query: unknown) {
+     return new FactRepository(this.db()).facts(parse(FilterQuery, query));
+   }
+diff --git a/apps/backend/src/analytics/query.ts b/apps/backend/src/analytics/query.ts
+index 506956a..7073cfe 100644
+--- a/apps/backend/src/analytics/query.ts
++++ b/apps/backend/src/analytics/query.ts
+@@ -29,3 +29,9 @@ export const EtlQuery = z.object({
+   mode: z.enum(TRADING_MODES).default('paper'),
+   date,
+ });
++
++export const TimelineQuery = z.object({
++  mode: z.enum(TRADING_MODES).default('paper'),
++  symbol: z.string().regex(/^NSE:[A-Z0-9&._-]{1,30}$/),
++  date,
++});
+diff --git a/apps/backend/src/analytics/ruleGlossary.ts b/apps/backend/src/analytics/ruleGlossary.ts
+new file mode 100644
+index 0000000..f727e9b
+--- /dev/null
++++ b/apps/backend/src/analytics/ruleGlossary.ts
+@@ -0,0 +1,110 @@
++/**
++ * Plain-language names for signal rules and risk checks, for the dashboard.
++ * The stored `detail` keeps the numbers ("volume ratio 0.27 >= 1.8"); this
++ * says what the rule means. Unknown ids fall back to the id itself.
++ */
++export const RULE_LABELS: Readonly<Record<string, string>> = {
++  // Gates (layer 0)
++  G1: 'Kill switch is on',
++  G2: 'Market data feed not healthy',
++  G3: 'Before 09:30 (opening range still forming)',
++  G4: 'Past the cutoff for new entries',
++  G5: 'Lunch window: only pullbacks allowed',
++  G6: 'Daily trade limit reached',
++  G7: 'Scheduled event within 15 minutes',
++  G8: 'Nifty moved too fast (15-minute shock pause)',
++  // Regime and bias
++  R1: 'Nifty regime does not allow this direction',
++  BIAS: 'Stock direction (bias) after the Nifty regime',
++  // Opening range breakout
++  A_WINDOW: 'Outside the ORB window',
++  A_DAYTYPE: 'Day type: CPR says range day',
++  A_GAP: 'Gap too large for an ORB',
++  A1: 'Stock bias does not match the breakout side',
++  A2: 'Opening range too small or too large',
++  A3: 'No close beyond the opening range',
++  A4: 'Breakout volume too low',
++  A5: 'Close on the wrong side of VWAP',
++  A6: 'Too far past the range to chase',
++  // Level breakout
++  B_WINDOW: 'Outside the breakout window',
++  B_LUNCH: 'No breakouts in the lunch window',
++  B1: 'Stock bias does not match the breakout side',
++  B2: 'No key level to break',
++  B3: 'Level not tested earlier, or already broken',
++  B4: 'No close beyond the level',
++  B5: 'Breakout volume too low',
++  B6: 'Breakout candle body too small',
++  B7: 'Not aligned with VWAP and the EMAs',
++  // VWAP pullback
++  C_WINDOW: 'Outside the pullback window',
++  C1: 'Stock bias does not match the trend side',
++  C1_TREND: 'No steady trend (EMA9 vs EMA20)',
++  C2: 'No fresh high/low before the pullback',
++  C3: 'Pullback never formed (or missed the VWAP zone)',
++  C4: 'Pullback volume too high',
++  C5: 'Pullback went too far past VWAP',
++  C6: 'No trigger candle with volume',
++  C7: 'RSI out of range',
++  // Filters (layer 4)
++  F1: 'RSI too stretched',
++  F2: 'Not enough room to the next level',
++  F3: 'Too far from VWAP (late entry)',
++  F4: 'News against the trade',
++  F5: 'Spread and depth (checked by risk)',
++  F6: 'Already holding a stock in this sector',
++  F7: 'Cooling down after a stop-out',
++  F8: 'Signal candle is a spike',
++  // Stop and targets (layers 5-6)
++  S1: 'Stop attached',
++  S2: 'Stop could not be placed beyond the structure',
++  S3: 'Stop widened to the minimum',
++  S4: 'Stop too wide for the setup (more than 1.5x ATR)',
++  S5: 'Stop distance (checked by risk)',
++  T1: 'First target',
++  T2: 'Second target',
++  T3: 'Next level too close for the second target',
++  // Risk manager checks
++  KILL_SWITCH: 'Kill switch is on',
++  FEED_HEALTH: 'Market data feed not healthy',
++  TIME_WINDOW: 'Outside trading hours for entries',
++  SIGNAL_FRESH: 'Signal too old',
++  STOP_LOSS_PRESENT: 'No stop on the signal',
++  DAILY_LOSS_LIMIT: 'Daily loss limit reached',
++  LOSS_STREAK: 'Too many losses in a row',
++  MAX_TRADES_DAY: 'Daily trade limit reached',
++  MAX_OPEN_POSITIONS: 'Too many open positions',
++  ONE_POSITION_PER_SYMBOL: 'Already in a position in this stock',
++  COOLDOWN: 'Cooling down after a stop-out',
++  ASM_GSM: 'Stock is on the ASM/GSM surveillance list',
++  HIGH_IMPACT_NEWS: 'High-impact news on this stock',
++  MIN_STOP_DISTANCE: 'Stop too close',
++  MAX_STOP_DISTANCE: 'Stop too far',
++  MIN_REWARD_RISK: 'Reward too small for the risk',
++  RISK_PER_TRADE: 'Risk per trade over the limit',
++  QTY_POSITIVE: 'Position size rounds to zero',
++  MAX_POSITION_VALUE: 'Position value over the limit',
++  MARGIN_AVAILABLE: 'Not enough margin',
++  COST_TO_RISK: 'Costs too high for the risk',
++  PRICE_SANITY: 'Price looks wrong',
++  SPREAD_CHECK: 'Bid-ask spread too wide',
++  DEPTH_CHECK: 'Not enough order book depth',
++  CIRCUIT_CHECK: 'Too close to the circuit limit',
++};
++
++export const SETUP_LABELS: Readonly<Record<string, string>> = {
++  ORB: 'Opening range breakout',
++  LEVEL_BREAKOUT: 'Level breakout',
++  VWAP_PULLBACK: 'VWAP pullback',
++};
++
++export const ruleLabel = (id: string): string => RULE_LABELS[id] ?? id;
++
++export const setupLabel = (setup: string): string =>
++  SETUP_LABELS[setup] ?? setup;
++
++/** "Breakout volume too low (volume ratio 0.27 >= 1.8)". */
++export function describeRule(id: string, detail?: string): string {
++  const label = ruleLabel(id);
++  return detail && detail !== label ? `${label} (${detail})` : label;
++}
+diff --git a/apps/backend/src/analytics/timeline.spec.ts b/apps/backend/src/analytics/timeline.spec.ts
+new file mode 100644
+index 0000000..6753d10
+--- /dev/null
++++ b/apps/backend/src/analytics/timeline.spec.ts
+@@ -0,0 +1,451 @@
++import {
++  buildTimeline,
++  type EvaluationRow,
++  type TimelineInput,
++} from './timeline';
++import { describeRule, ruleLabel } from './ruleGlossary';
++
++const DATE = '2026-12-22';
++const at = (hhmmss: string) => new Date(`${DATE}T${hhmmss}+05:30`);
++const ok = (id: string, detail = '') => ({
++  id,
++  passed: true,
++  required: true,
++  detail,
++});
++const fail = (id: string, detail = '') => ({
++  id,
++  passed: false,
++  required: true,
++  detail,
++});
++
++const ORB_ALL = [
++  'A_WINDOW',
++  'A_DAYTYPE',
++  'A_GAP',
++  'A1',
++  'A2',
++  'A3',
++  'A4',
++  'A5',
++  'A6',
++];
++
++function evaluation(
++  time: string,
++  fields: Partial<EvaluationRow> = {},
++): EvaluationRow {
++  return {
++    ts: at(time),
++    layer: 3,
++    regime: 'TREND_DOWN',
++    bias: 'SHORT',
++    setupTried: ['LEVEL_BREAKOUT'],
++    results: [
++      ok('B1'),
++      ok('B2'),
++      ok('B3'),
++      ok('B4'),
++      fail('B5', 'volume ratio 0.27 >= 1.8'),
++    ],
++    outcome: 'SKIPPED',
++    reason: 'no setup fired',
++    ...fields,
++  };
++}
++
++function day(overrides: Partial<TimelineInput> = {}): TimelineInput {
++  return {
++    symbol: 'NSE:TMCV',
++    date: DATE,
++    pick: {
++      selected: true,
++      rank: 2,
++      score: 0.71,
++      relVolume: 2.4,
++      gapPct: -1.1,
++      avgRangePct: 2.3,
++      newsScore: 0,
++      sector: 'AUTOMOBILE AND AUTO COMPONENTS',
++      decidedAt: at('09:12:05'),
++    },
++    evaluations: [
++      evaluation('09:20:02', {
++        layer: 0,
++        regime: 'UNKNOWN',
++        bias: 'NONE',
++        results: [
++          ok('G1'),
++          fail('G3', 'no entries before 09:30 (opening range forming)'),
++        ],
++        reason: 'gates failed: G3',
++      }),
++      evaluation('09:25:02', {
++        layer: 0,
++        regime: 'UNKNOWN',
++        bias: 'NONE',
++        results: [
++          ok('G1'),
++          fail('G3', 'no entries before 09:30 (opening range forming)'),
++        ],
++        reason: 'gates failed: G3',
++      }),
++      evaluation('09:30:01'),
++      evaluation('09:35:01'),
++      evaluation('09:40:02', {
++        results: [
++          ok('B1'),
++          ok('B2'),
++          ok('B3'),
++          ok('B4'),
++          fail('B5', 'volume ratio 0.31 >= 1.8'),
++        ],
++      }),
++      // ORB fully checked, only volume failed: a near miss.
++      evaluation('09:45:02', {
++        setupTried: ['ORB'],
++        results: ORB_ALL.map((id) =>
++          id === 'A4' ? fail(id, 'volume ratio 0.77 >= 1.5') : ok(id),
++        ),
++      }),
++      // ORB stopped at the day-type gate: NOT a near miss.
++      evaluation('09:50:02', {
++        setupTried: ['ORB'],
++        results: [ok('A_WINDOW'), fail('A_DAYTYPE', 'day type RANGE_LIKELY')],
++      }),
++      evaluation('09:55:01', {
++        outcome: 'SIGNAL',
++        layer: 6,
++        reason: undefined,
++      }),
++      evaluation('14:15:01', {
++        bias: 'NONE',
++        layer: 2,
++        reason: 'bias NONE not tradable in TREND_DOWN',
++      }),
++    ],
++    signals: [
++      {
++        id: 'sig-1',
++        ts: at('09:55:01'),
++        side: 'SELL',
++        setup: 'ORB',
++        entry: 409.5,
++        stopLoss: 412,
++        riskPerShare: 2.5,
++        t1: 405.75,
++        t2: 402,
++      },
++    ],
++    risk: [
++      {
++        signalId: 'sig-1',
++        ts: at('09:55:02'),
++        approved: true,
++        quantity: 40,
++        checks: [ok('KILL_SWITCH'), ok('COST_TO_RISK')],
++      },
++    ],
++    orders: [],
++    positions: [
++      {
++        id: 'pos-1',
++        signalId: 'sig-1',
++        side: 'SELL',
++        quantity: 40,
++        entryPrice: 409.45,
++        stopLoss: 409.45,
++        t1: 405.75,
++        t2: 402,
++        exitPrice: 404.2,
++        exitReason: 'TRAILING_STOP',
++        realizedPnl: 160,
++        openedAt: at('10:01:10'),
++        closedAt: at('11:42:00'),
++      },
++    ],
++    stopMoves: [
++      { positionId: 'pos-1', ts: at('10:20:00'), stopLoss: 412 },
++      { positionId: 'pos-1', ts: at('10:35:00'), stopLoss: 409.45 },
++    ],
++    news: [
++      {
++        id: 'n1',
++        ts: at('10:05:00'),
++        category: 'ORDER_WIN',
++        sentiment: -0.4,
++        impact: 'HIGH',
++        summary: 'Plant shutdown announced',
++      },
++    ],
++    openingRange: { high: 414.2, low: 409.6 },
++    ...overrides,
++  };
++}
++
++const kinds = (input: TimelineInput) =>
++  buildTimeline(input).events.map((e) => e.kind);
++
++describe('buildTimeline', () => {
++  it('tells the day in order with repeats merged', () => {
++    expect(kinds(day())).toEqual([
++      'pick',
++      'regime', // unknown
++      'bias', // none
++      'checks', // 09:20-09:25 before 09:30, x2
++      'regime', // trend down
++      'bias', // short
++      'checks', // 09:30-09:40 breakout volume, x3
++      'near_miss', // 09:45 ORB volume
++      'checks', // 09:50 ORB day type (stopped early)
++      'signal',
++      'risk_approved',
++      'entry',
++      'news',
++      'stop_moved', // 412 equals the initial stop: skipped; 409.45 is a move
++      'exit',
++      'bias', // 14:15 none
++      'checks',
++    ]);
++  });
++
++  it('merges identical consecutive checks, keeping the latest values', () => {
++    const merged = buildTimeline(day()).events.filter(
++      (e) => e.kind === 'checks',
++    )[1];
++    expect(merged.count).toBe(3);
++    expect(merged.at).toBe(at('09:30:01').toISOString());
++    expect(merged.until).toBe(at('09:40:02').toISOString());
++    expect(merged.title).toBe(
++      'No setup: Level breakout – breakout volume too low',
++    );
++    expect(merged.details).toEqual([
++      `Level breakout: ${describeRule('B5', 'volume ratio 0.31 >= 1.8')}`,
++    ]);
++    // A check is about the candle that just closed.
++    expect(merged.candle).toBe(at('09:25:00').toISOString());
++  });
++
++  it('the day starts with "not known yet", not with a change', () => {
++    const events = buildTimeline(day()).events;
++    expect(events[1].title).toBe('Nifty regime not known yet');
++    expect(events[2]).toMatchObject({
++      title: 'No direction for the stock yet (bias none)',
++    });
++    expect(events[2].marker).toBeUndefined();
++    const lost = events.filter((e) => e.kind === 'bias').pop();
++    expect(lost).toMatchObject({
++      title: 'Stock direction lost (bias none)',
++      marker: 'bias',
++    });
++  });
++
++  it('a near miss needs the whole setup checked; an early stop is just a check', () => {
++    const events = buildTimeline(day()).events;
++    const miss = events.find((e) => e.kind === 'near_miss');
++    expect(miss).toMatchObject({
++      title: 'Near miss: Opening range breakout – breakout volume too low',
++      marker: 'near_miss',
++      tone: 'warn',
++    });
++    const early = events.find((e) => e.title.includes('day type'));
++    expect(early?.kind).toBe('checks');
++  });
++
++  it('signal, risk, entry, stop move and exit carry markers, prices and R', () => {
++    const events = buildTimeline(day()).events;
++    const byKind = (k: string) => events.find((e) => e.kind === k);
++    expect(byKind('signal')).toMatchObject({
++      marker: 'signal',
++      side: 'SELL',
++      price: 409.5,
++    });
++    expect(byKind('risk_approved')?.title).toBe(
++      'Risk approved: 40 shares, ₹100 at risk',
++    );
++    expect(byKind('entry')).toMatchObject({
++      marker: 'entry',
++      title: 'Entered short: 40 @ 409.45',
++    });
++    expect(byKind('stop_moved')).toMatchObject({
++      title: 'Stop moved to 409.45',
++      details: ['was 412'],
++    });
++    expect(byKind('exit')).toMatchObject({
++      marker: 'exit',
++      tone: 'good',
++      title: 'Exited @ 404.2 (trailing stop)',
++      details: ['P&L ₹160 before charges, +1.6R'],
++    });
++    expect(byKind('news')).toMatchObject({ marker: 'news', tone: 'warn' });
++  });
++
++  it('a risk rejection names each failed check in plain words', () => {
++    const t = buildTimeline(
++      day({
++        positions: [],
++        stopMoves: [],
++        risk: [
++          {
++            signalId: 'sig-1',
++            ts: at('09:55:02'),
++            approved: false,
++            quantity: 0,
++            checks: [
++              ok('KILL_SWITCH'),
++              fail('COST_TO_RISK', 'costs 0.21R > 0.15R'),
++            ],
++          },
++        ],
++      }),
++    );
++    const rejected = t.events.find((e) => e.kind === 'risk_rejected');
++    expect(rejected?.title).toBe(
++      `Risk rejected: ${ruleLabel('COST_TO_RISK').toLowerCase()}`,
++    );
++    expect(rejected?.details).toEqual([
++      describeRule('COST_TO_RISK', 'costs 0.21R > 0.15R'),
++    ]);
++    expect(t.events.find((e) => e.kind === 'signal')?.marker).toBe(
++      'signal_rejected',
++    );
++    expect(t.stoppedAt).toBe('Risk OK');
++  });
++
++  it('funnel and where the stock stopped', () => {
++    const t = buildTimeline(
++      day({ signals: [], risk: [], positions: [], stopMoves: [] }),
++    );
++    expect(t.funnel).toMatchObject({
++      evaluated: 9,
++      passedGates: 7,
++      regimeOk: 7,
++      biasOk: 6,
++      setupFired: 1,
++      signals: 0,
++    });
++    expect(t.stoppedAt).toBe('Signal');
++  });
++
++  it('overlays: opening range and the position lines', () => {
++    const t = buildTimeline(day());
++    expect(t.overlays.openingRange).toEqual({
++      high: 414.2,
++      low: 409.6,
++      from: at('09:15:00').toISOString(),
++      to: at('09:30:00').toISOString(),
++    });
++    expect(t.overlays.positions).toEqual([
++      {
++        side: 'SELL',
++        entry: 409.45,
++        stop: 412,
++        t1: 405.75,
++        t2: 402,
++        from: at('10:01:10').toISOString(),
++        to: at('11:42:00').toISOString(),
++      },
++    ]);
++  });
++
++  it('keeps abbreviations in titles', () => {
++    const t = buildTimeline(
++      day({
++        evaluations: [
++          evaluation('10:05:01', {
++            setupTried: ['VWAP_PULLBACK'],
++            results: [
++              ok('C1'),
++              ok('C1_TREND'),
++              ok('C2'),
++              fail('C3', 'pullback has 0 candles, need 2'),
++            ],
++          }),
++        ],
++      }),
++    );
++    expect(t.events.find((e) => e.kind === 'checks')?.title).toBe(
++      'No setup: VWAP pullback – pullback never formed (or missed the VWAP zone)',
++    );
++    const rsi = buildTimeline(
++      day({
++        evaluations: [
++          evaluation('10:05:01', {
++            setupTried: ['VWAP_PULLBACK'],
++            results: [
++              'C_WINDOW',
++              'C1',
++              'C1_TREND',
++              'C2',
++              'C3',
++              'C4',
++              'C5',
++              'C6',
++              'C7',
++            ].map((id) => (id === 'C7' ? fail(id, 'RSI 81') : ok(id))),
++          }),
++        ],
++      }),
++    );
++    expect(rsi.events.find((e) => e.kind === 'near_miss')?.title).toBe(
++      'Near miss: VWAP pullback – RSI out of range',
++    );
++  });
++
++  it('an empty day is empty, without a stopped-at stage', () => {
++    const t = buildTimeline({
++      symbol: 'NSE:TCS',
++      date: DATE,
++      evaluations: [],
++      signals: [],
++      risk: [],
++      orders: [],
++      positions: [],
++      stopMoves: [],
++      news: [],
++    });
++    expect(t.events).toEqual([]);
++    expect(t.stoppedAt).toBeUndefined();
++  });
++
++  it('an unfilled entry is reported; a stock that was not picked says why', () => {
++    const t = buildTimeline(
++      day({
++        pick: {
++          ...(day().pick as NonNullable<TimelineInput['pick']>),
++          selected: false,
++          rank: 31,
++          skippedReason: 'sector X already has 3',
++        },
++        positions: [],
++        stopMoves: [],
++        orders: [
++          {
++            id: 'o1',
++            signalId: 'sig-1',
++            kind: 'ENTRY',
++            side: 'SELL',
++            status: 'CANCELLED',
++            quantity: 40,
++            filledQty: 0,
++            updatedAt: at('10:10:00'),
++          },
++        ],
++      }),
++    );
++    expect(t.events[0].title).toBe('Not picked: sector X already has 3');
++    expect(t.events.find((e) => e.kind === 'entry_unfilled')?.title).toBe(
++      'Entry not filled (cancelled)',
++    );
++  });
++});
++
++describe('rule glossary', () => {
++  it('describes a rule with its stored numbers, and falls back to the id', () => {
++    expect(describeRule('B5', 'volume ratio 0.27 >= 1.8')).toBe(
++      'Breakout volume too low (volume ratio 0.27 >= 1.8)',
++    );
++    expect(ruleLabel('Z9')).toBe('Z9');
++  });
++});
+diff --git a/apps/backend/src/analytics/timeline.ts b/apps/backend/src/analytics/timeline.ts
+new file mode 100644
+index 0000000..67130f2
+--- /dev/null
++++ b/apps/backend/src/analytics/timeline.ts
+@@ -0,0 +1,642 @@
++import { LAST_RULE, setupOf, WINDOW_RULES } from '../signal-engine/ruleGroups';
++import { describeRule, ruleLabel, setupLabel } from './ruleGlossary';
++
++/**
++ * One stock's day as a readable timeline: why it was picked, how the regime
++ * and its bias changed, what each 5-minute check concluded (repeats merged),
++ * near misses, signals, risk decisions, fills, stop moves, exits and news.
++ * Pure: the repository loads the rows, the dashboard renders the result.
++ */
++
++export interface RuleResultRow {
++  id: string;
++  passed: boolean;
++  required?: boolean;
++  detail?: string;
++}
++
++export interface EvaluationRow {
++  ts: Date;
++  layer: number;
++  regime: string;
++  bias: string;
++  setupTried: string[];
++  results: RuleResultRow[];
++  outcome: 'SKIPPED' | 'SIGNAL';
++  reason?: string;
++}
++
++export interface PickRow {
++  selected: boolean;
++  rank?: number;
++  score: number;
++  relVolume?: number;
++  gapPct?: number;
++  avgRangePct?: number;
++  newsScore: number;
++  sector?: string;
++  excludedReason?: string;
++  skippedReason?: string;
++  decidedAt: Date;
++}
++
++export interface SignalRow {
++  id: string;
++  ts: Date;
++  side: 'BUY' | 'SELL';
++  setup: string;
++  entry: number;
++  stopLoss: number;
++  riskPerShare: number;
++  t1: number;
++  t2: number;
++}
++
++export interface RiskRow {
++  signalId: string;
++  ts: Date;
++  approved: boolean;
++  quantity: number;
++  checks: RuleResultRow[];
++}
++
++export interface OrderRow {
++  id: string;
++  signalId: string;
++  kind: 'ENTRY' | 'STOP' | 'TARGET' | 'SQUARE_OFF';
++  side: 'BUY' | 'SELL';
++  status: string;
++  quantity: number;
++  filledQty: number;
++  avgPrice?: number;
++  updatedAt: Date;
++}
++
++export interface PositionRow {
++  id: string;
++  signalId: string;
++  side: 'BUY' | 'SELL';
++  quantity: number;
++  entryPrice: number;
++  stopLoss: number;
++  t1: number;
++  t2: number;
++  exitPrice?: number;
++  exitReason?: string;
++  realizedPnl: number;
++  openedAt: Date;
++  closedAt?: Date;
++}
++
++export interface StopMoveRow {
++  positionId: string;
++  ts: Date;
++  stopLoss: number;
++}
++
++export interface NewsRow {
++  id: string;
++  ts: Date;
++  category: string;
++  sentiment: number;
++  impact: string;
++  summary: string;
++}
++
++export interface TimelineInput {
++  symbol: string;
++  date: string;
++  pick?: PickRow;
++  evaluations: EvaluationRow[];
++  signals: SignalRow[];
++  risk: RiskRow[];
++  orders: OrderRow[];
++  positions: PositionRow[];
++  stopMoves: StopMoveRow[];
++  news: NewsRow[];
++  openingRange?: { high: number; low: number };
++}
++
++export type TimelineKind =
++  | 'pick'
++  | 'regime'
++  | 'bias'
++  | 'checks'
++  | 'near_miss'
++  | 'signal'
++  | 'risk_approved'
++  | 'risk_rejected'
++  | 'entry'
++  | 'entry_unfilled'
++  | 'stop_moved'
++  | 'exit'
++  | 'news';
++
++export type MarkerKind =
++  | 'bias'
++  | 'near_miss'
++  | 'signal'
++  | 'signal_rejected'
++  | 'entry'
++  | 'exit'
++  | 'stop'
++  | 'news';
++
++export interface TimelineEvent {
++  id: string;
++  kind: TimelineKind;
++  /** When it happened (ISO); for merged checks the first one. */
++  at: string;
++  /** Last merged check (ISO), when several were merged. */
++  until?: string;
++  /** How many 5-minute checks were merged into this row. */
++  count?: number;
++  /** Start of the 5-minute candle the event belongs to (ISO), for markers. */
++  candle: string;
++  title: string;
++  details: string[];
++  tone: 'neutral' | 'info' | 'warn' | 'bad' | 'good';
++  marker?: MarkerKind;
++  side?: 'BUY' | 'SELL';
++  price?: number;
++}
++
++export const FUNNEL_STAGES = [
++  ['evaluated', 'Checked'],
++  ['passedGates', 'Gates open'],
++  ['regimeOk', 'Regime OK'],
++  ['biasOk', 'Direction OK'],
++  ['setupFired', 'Setup fired'],
++  ['signals', 'Signal'],
++  ['approved', 'Risk OK'],
++  ['filled', 'Entered'],
++  ['closed', 'Closed'],
++] as const;
++
++export type FunnelKey = (typeof FUNNEL_STAGES)[number][0];
++
++export interface StockTimeline {
++  symbol: string;
++  date: string;
++  funnel: Record<FunnelKey, number>;
++  /** Label of the first stage nothing got past, if any check ran. */
++  stoppedAt?: string;
++  events: TimelineEvent[];
++  overlays: {
++    openingRange?: { high: number; low: number; from: string; to: string };
++    positions: Array<{
++      side: 'BUY' | 'SELL';
++      entry: number;
++      stop: number;
++      t1: number;
++      t2: number;
++      from: string;
++      to?: string;
++    }>;
++  };
++}
++
++const FIVE_MIN = 5 * 60_000;
++
++/** Start of the 5-minute candle `ts` falls in. */
++const candleOf = (ts: Date): string =>
++  new Date(Math.floor(ts.getTime() / FIVE_MIN) * FIVE_MIN).toISOString();
++
++/**
++ * A check runs just after its candle closes (09:30:01 checks the 09:25-09:30
++ * candle), so it belongs to the candle that started five minutes earlier.
++ */
++const checkedCandleOf = (ts: Date): string =>
++  candleOf(new Date(ts.getTime() - FIVE_MIN));
++
++const failedRequired = (results: readonly RuleResultRow[]) =>
++  results.filter((r) => !r.passed && r.required !== false);
++
++const fmt = (x: number) =>
++  Number.isFinite(x)
++    ? x.toLocaleString('en-IN', { maximumFractionDigits: 2 })
++    : '-';
++
++/** Lower-cases the first letter of a sentence, but not an abbreviation ("RSI ..."). */
++const lcFirst = (text: string) =>
++  /^[A-Z][a-z]/.test(text) ? text[0].toLowerCase() + text.slice(1) : text;
++
++const sideWord = (side: 'BUY' | 'SELL') => (side === 'BUY' ? 'long' : 'short');
++
++const prettyRegime = (regime: string) =>
++  regime.toLowerCase().replace(/_/g, ' ');
++
++/** The first failed required rule of each setup that was tried. */
++function setupBlockers(e: EvaluationRow): Array<[string, RuleResultRow]> {
++  const blockers = new Map<string, RuleResultRow>();
++  for (const r of failedRequired(e.results)) {
++    const setup = setupOf(r.id);
++    if (!setup || setup === 'FILTERS' || blockers.has(setup)) continue;
++    blockers.set(setup, r);
++  }
++  return [...blockers];
++}
++
++/** A fully checked setup that failed exactly one rule (not a window rule). */
++function nearMiss(e: EvaluationRow): [string, RuleResultRow] | undefined {
++  if (e.outcome === 'SIGNAL') return undefined;
++  const ids = new Set(e.results.map((r) => r.id));
++  const failed = failedRequired(e.results);
++  for (const [setup, last] of Object.entries(LAST_RULE)) {
++    if (!ids.has(last)) continue;
++    const mine = failed.filter((r) => setupOf(r.id) === setup);
++    if (mine.length === 1 && !WINDOW_RULES.has(mine[0].id)) {
++      return [setup, mine[0]];
++    }
++  }
++  return undefined;
++}
++
++/** What a skipped check concluded, as a title, detail lines and a merge key. */
++function summarise(e: EvaluationRow): {
++  key: string;
++  title: string;
++  details: string[];
++} {
++  const failed = failedRequired(e.results);
++  if (e.layer === 0) {
++    const gates = failed.filter((r) => r.id.startsWith('G'));
++    return {
++      key: `gates:${gates.map((g) => g.id).join(',')}`,
++      title: gates.length
++        ? gates.map((g) => ruleLabel(g.id)).join('; ')
++        : e.reason ?? 'Gates closed',
++      details: gates.map((g) => describeRule(g.id, g.detail)),
++    };
++  }
++  if (e.layer === 3) {
++    const blockers = setupBlockers(e).filter(
++      ([, r]) => !WINDOW_RULES.has(r.id),
++    );
++    if (blockers.length === 0) {
++      return {
++        key: 'setup:none',
++        title: 'No setup in its time window',
++        details: [],
++      };
++    }
++    return {
++      key: `setup:${blockers.map(([, r]) => r.id).join(',')}`,
++      title: `No setup: ${blockers
++        .map(([s, r]) => `${setupLabel(s)} – ${lcFirst(ruleLabel(r.id))}`)
++        .join('; ')}`,
++      details: blockers.map(
++        ([s, r]) => `${setupLabel(s)}: ${describeRule(r.id, r.detail)}`,
++      ),
++    };
++  }
++  if (e.layer === 4 || e.layer === 5 || e.layer === 6) {
++    const relevant = failed.filter((r) => /^[FST]\d/.test(r.id));
++    return {
++      key: `L${e.layer}:${relevant.map((r) => r.id).join(',')}`,
++      title: relevant.length
++        ? `Setup fired, blocked: ${relevant
++            .map((r) => lcFirst(ruleLabel(r.id)))
++            .join('; ')}`
++        : e.reason ?? 'Blocked',
++      details: relevant.map((r) => describeRule(r.id, r.detail)),
++    };
++  }
++  // Layers 1-2: regime or direction.
++  const reason = e.reason ?? 'Not tradable';
++  return {
++    key: `L${e.layer}:${reason}`,
++    title:
++      e.layer === 2 && e.bias === 'NONE'
++        ? `No clear direction for the stock (Nifty ${prettyRegime(e.regime)})`
++        : reason,
++    details: e.reason ? [e.reason] : [],
++  };
++}
++
++function funnelOf(input: TimelineInput): Record<FunnelKey, number> {
++  const funnel = Object.fromEntries(
++    FUNNEL_STAGES.map(([key]) => [key, 0]),
++  ) as Record<FunnelKey, number>;
++  for (const e of input.evaluations) {
++    const signal = e.outcome === 'SIGNAL';
++    funnel.evaluated += 1;
++    if (signal || e.layer >= 1) funnel.passedGates += 1;
++    if (signal || e.layer >= 2) funnel.regimeOk += 1;
++    if (signal || e.layer >= 3) funnel.biasOk += 1;
++    if (signal || e.layer >= 4) funnel.setupFired += 1;
++  }
++  funnel.signals = input.signals.length;
++  funnel.approved = input.risk.filter((r) => r.approved).length;
++  funnel.filled = input.positions.length;
++  funnel.closed = input.positions.filter((p) => p.closedAt).length;
++  return funnel;
++}
++
++export function buildTimeline(input: TimelineInput): StockTimeline {
++  const events: TimelineEvent[] = [];
++  const push = (e: Omit<TimelineEvent, 'id'>) =>
++    events.push({ ...e, id: `${e.kind}-${e.at}-${events.length}` });
++
++  if (input.pick) {
++    const p = input.pick;
++    const factors = [
++      p.relVolume !== undefined ? `relative volume ${fmt(p.relVolume)}x` : '',
++      p.gapPct !== undefined ? `gap ${fmt(p.gapPct)}%` : '',
++      p.avgRangePct !== undefined ? `daily range ${fmt(p.avgRangePct)}%` : '',
++      p.newsScore ? `news ${fmt(p.newsScore)}` : '',
++      p.sector ? `sector ${p.sector.toLowerCase()}` : '',
++    ].filter(Boolean);
++    push({
++      kind: 'pick',
++      at: p.decidedAt.toISOString(),
++      candle: candleOf(p.decidedAt),
++      title: p.selected
++        ? `Picked by the scanner (#${p.rank ?? '-'}, score ${fmt(p.score)})`
++        : `Not picked: ${
++            p.excludedReason ?? p.skippedReason ?? 'ranked too low'
++          }`,
++      details: factors,
++      tone: p.selected ? 'info' : 'neutral',
++    });
++  }
++
++  // Checks in time order: regime and bias changes, merged runs, near misses.
++  const evaluations = [...input.evaluations].sort(
++    (a, b) => a.ts.getTime() - b.ts.getTime(),
++  );
++  let regime: string | undefined;
++  let bias: string | undefined;
++  let run: (TimelineEvent & { key: string }) | undefined;
++  const closeRun = () => {
++    if (run) {
++      const { key: _key, ...event } = run;
++      void _key;
++      events.push(event);
++    }
++    run = undefined;
++  };
++  for (const e of evaluations) {
++    const at = e.ts.toISOString();
++    if (e.regime !== regime) {
++      closeRun();
++      push({
++        kind: 'regime',
++        at,
++        candle: checkedCandleOf(e.ts),
++        title:
++          e.regime === 'UNKNOWN'
++            ? 'Nifty regime not known yet'
++            : `Nifty regime: ${prettyRegime(e.regime)}`,
++        details: regime ? [`was ${prettyRegime(regime)}`] : [],
++        tone: 'neutral',
++      });
++      regime = e.regime;
++    }
++    if (e.bias !== bias) {
++      closeRun();
++      const first = bias === undefined;
++      push({
++        kind: 'bias',
++        at,
++        candle: checkedCandleOf(e.ts),
++        title:
++          e.bias === 'NONE'
++            ? first
++              ? 'No direction for the stock yet (bias none)'
++              : 'Stock direction lost (bias none)'
++            : `Stock direction: ${e.bias.toLowerCase()}`,
++        details: bias ? [`was ${bias.toLowerCase()}`] : [],
++        tone: e.bias === 'NONE' ? 'neutral' : 'info',
++        // Starting with no direction is not an event worth a chart marker.
++        ...(first && e.bias === 'NONE' ? {} : { marker: 'bias' as const }),
++      });
++      bias = e.bias;
++    }
++    if (e.outcome === 'SIGNAL') {
++      closeRun();
++      continue; // the signal row says it
++    }
++    const miss = nearMiss(e);
++    if (miss) {
++      closeRun();
++      const [setup, rule] = miss;
++      push({
++        kind: 'near_miss',
++        at,
++        candle: checkedCandleOf(e.ts),
++        title: `Near miss: ${setupLabel(setup)} – ${lcFirst(
++          ruleLabel(rule.id),
++        )}`,
++        details: [
++          describeRule(rule.id, rule.detail),
++          'every other rule of this setup passed',
++        ],
++        tone: 'warn',
++        marker: 'near_miss',
++      });
++      continue;
++    }
++    const { key, title, details } = summarise(e);
++    if (run && run.key === key) {
++      run.count = (run.count ?? 1) + 1;
++      run.until = at;
++      run.details = details; // the latest values
++      continue;
++    }
++    closeRun();
++    run = {
++      key,
++      id: `checks-${at}-${events.length}`,
++      kind: 'checks',
++      at,
++      count: 1,
++      candle: checkedCandleOf(e.ts),
++      title,
++      details,
++      tone: 'neutral',
++    };
++  }
++  closeRun();
++
++  const riskBySignal = new Map(input.risk.map((r) => [r.signalId, r]));
++  for (const s of input.signals) {
++    const risk = riskBySignal.get(s.id);
++    push({
++      kind: 'signal',
++      at: s.ts.toISOString(),
++      candle: checkedCandleOf(s.ts),
++      title: `Signal: ${setupLabel(s.setup)}, ${sideWord(s.side)}`,
++      details: [
++        `entry ${fmt(s.entry)}, stop ${fmt(s.stopLoss)} (risk ${fmt(
++          s.riskPerShare,
++        )} per share)`,
++        `targets ${fmt(s.t1)} and ${fmt(s.t2)}`,
++      ],
++      tone: 'info',
++      marker: risk && !risk.approved ? 'signal_rejected' : 'signal',
++      side: s.side,
++      price: s.entry,
++    });
++    if (!risk) continue;
++    const failed = failedRequired(risk.checks);
++    push({
++      kind: risk.approved ? 'risk_approved' : 'risk_rejected',
++      at: risk.ts.toISOString(),
++      candle: candleOf(risk.ts),
++      title: risk.approved
++        ? `Risk approved: ${risk.quantity} shares, ₹${fmt(
++            risk.quantity * s.riskPerShare,
++          )} at risk`
++        : `Risk rejected: ${
++            failed.map((c) => lcFirst(ruleLabel(c.id))).join('; ') ||
++            'see checks'
++          }`,
++      details: risk.approved
++        ? []
++        : failed.map((c) => describeRule(c.id, c.detail)),
++      tone: risk.approved ? 'good' : 'bad',
++    });
++  }
++
++  const signalById = new Map(input.signals.map((s) => [s.id, s]));
++  for (const o of input.orders.filter((x) => x.kind === 'ENTRY')) {
++    const filled = o.filledQty > 0 && o.avgPrice !== undefined;
++    if (filled) continue; // the position row reports the entry
++    if (!['CANCELLED', 'EXPIRED', 'REJECTED'].includes(o.status)) continue;
++    push({
++      kind: 'entry_unfilled',
++      at: o.updatedAt.toISOString(),
++      candle: candleOf(o.updatedAt),
++      title: `Entry not filled (${o.status.toLowerCase()})`,
++      details: [],
++      tone: 'neutral',
++    });
++  }
++
++  const movesByPosition = new Map<string, StopMoveRow[]>();
++  for (const m of [...input.stopMoves].sort(
++    (a, b) => a.ts.getTime() - b.ts.getTime(),
++  )) {
++    movesByPosition.set(m.positionId, [
++      ...(movesByPosition.get(m.positionId) ?? []),
++      m,
++    ]);
++  }
++  const positionLines: StockTimeline['overlays']['positions'] = [];
++  for (const p of input.positions) {
++    const signal = signalById.get(p.signalId);
++    const initialStop = signal?.stopLoss ?? p.stopLoss;
++    push({
++      kind: 'entry',
++      at: p.openedAt.toISOString(),
++      candle: candleOf(p.openedAt),
++      title: `Entered ${sideWord(p.side)}: ${p.quantity} @ ${fmt(
++        p.entryPrice,
++      )}`,
++      details: [
++        `stop ${fmt(initialStop)}, targets ${fmt(p.t1)} and ${fmt(p.t2)}`,
++      ],
++      tone: 'info',
++      marker: 'entry',
++      side: p.side,
++      price: p.entryPrice,
++    });
++    let stop = initialStop;
++    for (const m of movesByPosition.get(p.id) ?? []) {
++      if (m.stopLoss === stop) continue;
++      push({
++        kind: 'stop_moved',
++        at: m.ts.toISOString(),
++        candle: candleOf(m.ts),
++        title: `Stop moved to ${fmt(m.stopLoss)}`,
++        details: [`was ${fmt(stop)}`],
++        tone: 'neutral',
++        marker: 'stop',
++        price: m.stopLoss,
++      });
++      stop = m.stopLoss;
++    }
++    if (p.closedAt) {
++      const risk =
++        (signal?.riskPerShare ?? Math.abs(p.entryPrice - initialStop)) *
++        p.quantity;
++      const r = risk > 0 ? p.realizedPnl / risk : 0;
++      push({
++        kind: 'exit',
++        at: p.closedAt.toISOString(),
++        candle: candleOf(p.closedAt),
++        title: `Exited @ ${fmt(p.exitPrice ?? Number.NaN)} (${(
++          p.exitReason ?? 'exit'
++        )
++          .toLowerCase()
++          .replace(/_/g, ' ')})`,
++        details: [
++          `P&L ₹${fmt(p.realizedPnl)} before charges, ${r >= 0 ? '+' : ''}${fmt(
++            r,
++          )}R`,
++        ],
++        tone: p.realizedPnl >= 0 ? 'good' : 'bad',
++        marker: 'exit',
++        side: p.side,
++        ...(p.exitPrice !== undefined ? { price: p.exitPrice } : {}),
++      });
++    }
++    positionLines.push({
++      side: p.side,
++      entry: p.entryPrice,
++      stop: initialStop,
++      t1: p.t1,
++      t2: p.t2,
++      from: p.openedAt.toISOString(),
++      ...(p.closedAt ? { to: p.closedAt.toISOString() } : {}),
++    });
++  }
++
++  for (const n of input.news) {
++    push({
++      kind: 'news',
++      at: n.ts.toISOString(),
++      candle: candleOf(n.ts),
++      title: `News (${n.impact.toLowerCase()} impact, ${
++        n.sentiment >= 0 ? 'positive' : 'negative'
++      } ${fmt(n.sentiment)}): ${n.category.toLowerCase().replace(/_/g, ' ')}`,
++      details: [n.summary],
++      tone: n.impact === 'HIGH' ? 'warn' : 'neutral',
++      marker: 'news',
++    });
++  }
++
++  events.sort((a, b) => a.at.localeCompare(b.at));
++  const funnel = funnelOf(input);
++  let stoppedAt: string | undefined;
++  if (funnel.evaluated > 0) {
++    for (const [key, label] of FUNNEL_STAGES) {
++      if (funnel[key] === 0) {
++        stoppedAt = label;
++        break;
++      }
++    }
++  }
++
++  const dayStart = new Date(`${input.date}T09:15:00+05:30`);
++  return {
++    symbol: input.symbol,
++    date: input.date,
++    funnel,
++    ...(stoppedAt ? { stoppedAt } : {}),
++    events,
++    overlays: {
++      ...(input.openingRange
++        ? {
++            openingRange: {
++              ...input.openingRange,
++              from: dayStart.toISOString(),
++              to: new Date(dayStart.getTime() + 15 * 60_000).toISOString(),
++            },
++          }
++        : {}),
++      positions: positionLines,
++    },
++  };
++}
+diff --git a/apps/backend/src/analytics/timelineRepository.ts b/apps/backend/src/analytics/timelineRepository.ts
+new file mode 100644
+index 0000000..f361730
+--- /dev/null
++++ b/apps/backend/src/analytics/timelineRepository.ts
+@@ -0,0 +1,217 @@
++import type { Pool } from 'pg';
++import type { TradingMode } from '../types/core';
++import type {
++  EvaluationRow,
++  NewsRow,
++  OrderRow,
++  PickRow,
++  PositionRow,
++  RiskRow,
++  RuleResultRow,
++  SignalRow,
++  StopMoveRow,
++  TimelineInput,
++} from './timeline';
++
++const num = (value: string | null | undefined): number | undefined =>
++  value === null || value === undefined ? undefined : Number(value);
++
++/** Loads one stock's day for the timeline. SELECT only. */
++export class TimelineRepository {
++  constructor(private readonly pool: Pool) {}
++
++  async load(
++    mode: TradingMode,
++    symbol: string,
++    date: string,
++  ): Promise<TimelineInput> {
++    const from = new Date(`${date}T00:00:00+05:30`);
++    const to = new Date(from.getTime() + 24 * 60 * 60_000);
++    const day = [mode, symbol, from, to];
++    const [
++      pick,
++      evaluations,
++      signals,
++      risk,
++      orders,
++      positions,
++      stops,
++      news,
++      levels,
++    ] = await Promise.all([
++      this.pool.query(
++        `SELECT selected, rank, score, rel_volume, gap_pct, avg_range_pct, news_score,
++                  sector, excluded_reason, skipped_reason, decided_at
++           FROM watchlist WHERE mode = $1 AND symbol = $2 AND trade_date = $3`,
++        [mode, symbol, date],
++      ),
++      this.pool.query(
++        `SELECT ts, layer, regime, bias, setup_tried, results, outcome, reason
++           FROM rule_evaluations
++           WHERE mode = $1 AND symbol = $2 AND ts >= $3 AND ts < $4 ORDER BY ts`,
++        day,
++      ),
++      this.pool.query(
++        `SELECT id, created_at, side, setup, entry, stop_loss, risk_per_share, t1, t2
++           FROM signals
++           WHERE mode = $1 AND symbol = $2 AND created_at >= $3 AND created_at < $4`,
++        day,
++      ),
++      this.pool.query(
++        `SELECT r.signal_id, r.decided_at, r.approved, r.quantity, r.checks
++           FROM risk_decisions r JOIN signals s ON s.id = r.signal_id
++           WHERE r.mode = $1 AND s.symbol = $2 AND r.decided_at >= $3 AND r.decided_at < $4`,
++        day,
++      ),
++      this.pool.query(
++        `SELECT id, signal_id, kind, side, status, quantity, filled_qty, avg_price, updated_at
++           FROM orders
++           WHERE mode = $1 AND symbol = $2 AND created_at >= $3 AND created_at < $4`,
++        day,
++      ),
++      this.pool.query(
++        `SELECT id, signal_id, side, quantity, entry_price, stop_loss, t1, t2,
++                  exit_price, exit_reason, realized_pnl, opened_at, closed_at
++           FROM positions
++           WHERE mode = $1 AND symbol = $2 AND opened_at >= $3 AND opened_at < $4`,
++        day,
++      ),
++      this.pool.query(
++        `SELECT ts, payload->>'id' AS position_id, payload->>'stopLoss' AS stop_loss
++           FROM event_log
++           WHERE event = 'position.updated' AND mode = $1 AND payload->>'symbol' = $2
++             AND ts >= $3 AND ts < $4
++           ORDER BY ts`,
++        day,
++      ),
++      this.pool.query(
++        `SELECT announcement_id, published_at, category, sentiment, impact, summary
++           FROM news_scores
++           WHERE mode = $1 AND symbol = $2 AND published_at >= $3 AND published_at < $4`,
++        day,
++      ),
++      this.pool.query(
++        `SELECT snapshot->>'orh' AS orh, snapshot->>'orl' AS orl
++           FROM levels_daily WHERE symbol = $1 AND trade_date = $2`,
++        [symbol, date],
++      ),
++    ]);
++
++    const p = pick.rows[0];
++    const orh = num(levels.rows[0]?.orh);
++    const orl = num(levels.rows[0]?.orl);
++    return {
++      symbol,
++      date,
++      ...(p
++        ? {
++            pick: {
++              selected: p.selected,
++              ...(p.rank !== null ? { rank: p.rank } : {}),
++              score: Number(p.score),
++              ...(p.rel_volume !== null
++                ? { relVolume: Number(p.rel_volume) }
++                : {}),
++              ...(p.gap_pct !== null ? { gapPct: Number(p.gap_pct) } : {}),
++              ...(p.avg_range_pct !== null
++                ? { avgRangePct: Number(p.avg_range_pct) }
++                : {}),
++              newsScore: Number(p.news_score),
++              ...(p.sector ? { sector: p.sector } : {}),
++              ...(p.excluded_reason
++                ? { excludedReason: p.excluded_reason }
++                : {}),
++              ...(p.skipped_reason ? { skippedReason: p.skipped_reason } : {}),
++              decidedAt: p.decided_at,
++            } satisfies PickRow,
++          }
++        : {}),
++      evaluations: evaluations.rows.map(
++        (r): EvaluationRow => ({
++          ts: r.ts,
++          layer: r.layer,
++          regime: r.regime,
++          bias: r.bias,
++          setupTried: r.setup_tried ?? [],
++          results: (r.results ?? []) as RuleResultRow[],
++          outcome: r.outcome,
++          ...(r.reason ? { reason: r.reason } : {}),
++        }),
++      ),
++      signals: signals.rows.map(
++        (r): SignalRow => ({
++          id: r.id,
++          ts: r.created_at,
++          side: r.side,
++          setup: r.setup,
++          entry: Number(r.entry),
++          stopLoss: Number(r.stop_loss),
++          riskPerShare: Number(r.risk_per_share),
++          t1: Number(r.t1),
++          t2: Number(r.t2),
++        }),
++      ),
++      risk: risk.rows.map(
++        (r): RiskRow => ({
++          signalId: r.signal_id,
++          ts: r.decided_at,
++          approved: r.approved,
++          quantity: r.quantity,
++          checks: (r.checks ?? []) as RuleResultRow[],
++        }),
++      ),
++      orders: orders.rows.map(
++        (r): OrderRow => ({
++          id: r.id,
++          signalId: r.signal_id,
++          kind: r.kind,
++          side: r.side,
++          status: r.status,
++          quantity: r.quantity,
++          filledQty: r.filled_qty,
++          ...(r.avg_price !== null ? { avgPrice: Number(r.avg_price) } : {}),
++          updatedAt: r.updated_at,
++        }),
++      ),
++      positions: positions.rows.map(
++        (r): PositionRow => ({
++          id: r.id,
++          signalId: r.signal_id,
++          side: r.side,
++          quantity: r.quantity,
++          entryPrice: Number(r.entry_price),
++          stopLoss: Number(r.stop_loss),
++          t1: Number(r.t1),
++          t2: Number(r.t2),
++          ...(r.exit_price !== null ? { exitPrice: Number(r.exit_price) } : {}),
++          ...(r.exit_reason ? { exitReason: r.exit_reason } : {}),
++          realizedPnl: Number(r.realized_pnl),
++          openedAt: r.opened_at,
++          ...(r.closed_at ? { closedAt: r.closed_at } : {}),
++        }),
++      ),
++      stopMoves: stops.rows
++        .filter((r) => r.position_id && r.stop_loss !== null)
++        .map(
++          (r): StopMoveRow => ({
++            positionId: r.position_id,
++            ts: r.ts,
++            stopLoss: Number(r.stop_loss),
++          }),
++        ),
++      news: news.rows.map(
++        (r): NewsRow => ({
++          id: r.announcement_id,
++          ts: r.published_at,
++          category: r.category,
++          sentiment: Number(r.sentiment),
++          impact: r.impact,
++          summary: r.summary,
++        }),
++      ),
++      ...(orh !== undefined && orl !== undefined
++        ? { openingRange: { high: orh, low: orl } }
++        : {}),
++    };
++  }
++}
+diff --git a/apps/backend/src/signal-engine/ruleGroups.ts b/apps/backend/src/signal-engine/ruleGroups.ts
+new file mode 100644
+index 0000000..0d75511
+--- /dev/null
++++ b/apps/backend/src/signal-engine/ruleGroups.ts
+@@ -0,0 +1,33 @@
++/**
++ * How rule ids group into setups, shared by everything that reports on rule
++ * evaluations (simulator report, dashboard timeline), so they agree on what a
++ * near miss is.
++ */
++export const SETUP_OF: ReadonlyArray<readonly [RegExp, string]> = [
++  [/^A(\d|_)/, 'ORB'],
++  [/^B(\d|_)/, 'LEVEL_BREAKOUT'],
++  [/^C(\d|_)/, 'VWAP_PULLBACK'],
++  [/^F\d/, 'FILTERS'],
++];
++
++/** Preconditions that only say "not this setup's time": not a near miss. */
++export const WINDOW_RULES: ReadonlySet<string> = new Set([
++  'A_WINDOW',
++  'B_WINDOW',
++  'B_LUNCH',
++  'C_WINDOW',
++]);
++
++/**
++ * The last rule of each setup. Setups stop at the first failing group (A_DAYTYPE,
++ * C3, B2...), so a setup whose last rule is missing was never fully checked:
++ * one failure there is not "missed by one rule".
++ */
++export const LAST_RULE: Readonly<Record<string, string>> = {
++  ORB: 'A6',
++  LEVEL_BREAKOUT: 'B7',
++  VWAP_PULLBACK: 'C7',
++};
++
++export const setupOf = (id: string): string | undefined =>
++  SETUP_OF.find(([pattern]) => pattern.test(id))?.[1];
+diff --git a/apps/backend/src/simulator/observer.ts b/apps/backend/src/simulator/observer.ts
+index bb5153d..14f255e 100644
+--- a/apps/backend/src/simulator/observer.ts
++++ b/apps/backend/src/simulator/observer.ts
+@@ -3,6 +3,7 @@ import { formatIst } from '../clock/ist';
+ import type { Order, Position } from '../types/order';
+ import type { RiskDecision } from '../types/risk';
+ import type { RuleEvaluation, RuleResult, Signal } from '../types/signal';
++import { LAST_RULE, setupOf, WINDOW_RULES } from '../signal-engine/ruleGroups';
+ 
+ /** Stages from candle to closed trade; the first one that stays 0 is where trades die. */
+ export const FUNNEL_STAGES = [
+@@ -57,29 +58,6 @@ export interface SimReport {
+   realizedPnl: number;
+ }
+ 
+-const SETUP_OF: Array<[RegExp, string]> = [
+-  [/^A(\d|_)/, 'ORB'],
+-  [/^B(\d|_)/, 'LEVEL_BREAKOUT'],
+-  [/^C(\d|_)/, 'VWAP_PULLBACK'],
+-  [/^F\d/, 'FILTERS'],
+-];
+-/** Preconditions that only say "not this setup's time": not a near miss. */
+-const WINDOW_RULES = new Set(['A_WINDOW', 'B_WINDOW', 'B_LUNCH', 'C_WINDOW']);
+-
+-/**
+- * The last rule of each setup. Setups stop at the first failing group (A_DAYTYPE,
+- * C3, B2...), so a setup whose last rule is missing was never fully checked:
+- * one failure there is not "missed by one rule".
+- */
+-const LAST_RULE: Record<string, string> = {
+-  ORB: 'A6',
+-  LEVEL_BREAKOUT: 'B7',
+-  VWAP_PULLBACK: 'C7',
+-};
+-
+-const setupOf = (id: string): string | undefined =>
+-  SETUP_OF.find(([pattern]) => pattern.test(id))?.[1];
+-
+ const hhmm = (date: Date): string => formatIst(date).slice(11, 16);
+ 
+ /**
+diff --git a/apps/frontend/src/App.tsx b/apps/frontend/src/App.tsx
+index 0c15e46..a821352 100644
+--- a/apps/frontend/src/App.tsx
++++ b/apps/frontend/src/App.tsx
+@@ -1,5 +1,8 @@
+ import { useEffect, useState } from 'react';
+-import { getCandles, type Candle, type Tick } from './api';
++import { type Tick } from './api';
++import { DecisionPanel, useTimeline } from './DecisionPanel';
++import { ObservedChart } from './ObservedChart';
++import { istToday } from './timeline';
+ import { price, quantity, time } from './format';
+ import { useDashboard } from './useDashboard';
+ 
+@@ -7,69 +10,6 @@ function Badge({ children, tone = 'neutral' }: { children: React.ReactNode; tone
+   return <span className={`badge ${tone}`}><span aria-hidden="true" className="badge-dot" />{children}</span>;
+ }
+ 
+-function ObservedChart({ instrument }: { instrument: string }) {
+-  const [timeframe, setTimeframe] = useState<'5m' | '15m'>('5m');
+-  const [result, setResult] = useState<{ instrument: string; timeframe: string; candles: Candle[] } | null>(null);
+-  const [error, setError] = useState(false);
+-  useEffect(() => {
+-    let active = true;
+-    const controller = new AbortController();
+-    setResult(null);
+-    setError(false);
+-    const refresh = () => {
+-      void getCandles(instrument, timeframe, controller.signal).then((value) => {
+-        if (active) { setResult({ instrument, timeframe, candles: value }); setError(false); }
+-      }).catch(() => { if (active) setError(true); });
+-    };
+-    refresh();
+-    const timer = window.setInterval(refresh, 15_000);
+-    return () => { active = false; controller.abort(); window.clearInterval(timer); };
+-  }, [instrument, timeframe]);
+-
+-  const candles = result?.instrument === instrument && result.timeframe === timeframe ? result.candles : null;
+-  const shown = candles?.slice(-78) ?? [];
+-  const high = Math.max(...shown.map((candle) => candle.high));
+-  const low = Math.min(...shown.map((candle) => candle.low));
+-  const range = high - low || 1;
+-  const y = (value: number) => 16 + (high - value) / range * 152;
+-  const step = 700 / Math.max(shown.length, 1);
+-  return <section className="panel chart-panel" aria-labelledby="chart-title">
+-    <div className="panel-heading">
+-      <div><div className="eyebrow">PRICE ACTION <span className="muted">/ OBSERVED TICKS</span></div>
+-        <h2 id="chart-title">{instrument.replace(/^[^:]+:/, '')} <span className="heading-subtle">intraday</span></h2></div>
+-      <div className="segmented" aria-label="Chart timeframe">
+-        {(['5m', '15m'] as const).map((value) => <button key={value} type="button" className={timeframe === value ? 'active' : ''} aria-pressed={timeframe === value} onClick={() => setTimeframe(value)}>{value}</button>)}
+-      </div>
+-    </div>
+-    <div className="chart-meta"><span>OBSERVED-TICK CANDLES</span><span>IST · INR</span></div>
+-    {error && <p className="inline-warning" role="status">Chart unavailable; retrying. Displayed data may be stale.</p>}
+-    {candles === null && !error && <div className="empty-chart">Loading observed candles…</div>}
+-    {candles !== null && shown.length === 0 && <div className="empty-chart">No observed candles for today’s session.</div>}
+-    {shown.length > 0 && <div className="chart-wrap">
+-      <svg viewBox="0 0 760 200" role="img" aria-label={`${timeframe} observed-tick candles for ${instrument}. Latest close ${price(shown[shown.length - 1].close)}.`}>
+-        {[16, 54, 92, 130, 168].map((line) => <line key={line} x1="0" x2="700" y1={line} y2={line} className="gridline" />)}
+-        {shown.map((candle, index) => {
+-          const x = step * index + step / 2;
+-          const up = candle.close >= candle.open;
+-          const top = y(Math.max(candle.open, candle.close));
+-          const bottom = y(Math.min(candle.open, candle.close));
+-          return <g key={candle.start} className={up ? 'candle-up' : 'candle-down'}>
+-            <line x1={x} x2={x} y1={y(candle.high)} y2={y(candle.low)} />
+-            <rect x={x - Math.min(step * 0.3, 5)} y={top} width={Math.min(step * 0.6, 10)} height={Math.max(bottom - top, 1)} />
+-          </g>;
+-        })}
+-        <text x="708" y="20">{price(high)}</text><text x="708" y="170">{price(low)}</text>
+-        <text x="0" y="195">{time(shown[0].start)}</text>
+-        <text x="700" y="195" textAnchor="end">{time(shown[shown.length - 1].start)}</text>
+-      </svg>
+-      <div className="chart-footer"><span>LAST CLOSE <strong>{price(shown[shown.length - 1].close)}</strong></span>
+-        <span>{shown[shown.length - 1].closed ? 'CLOSED*' : 'FORMING'}</span>
+-        <span>{shown.some((candle) => !candle.volumeComplete) ? 'INCOMPLETE VOLUME' : 'VOLUME OBSERVED'}</span></div>
+-    </div>}
+-    <p className="chart-note">Observed data may contain gaps; late ticks can change closed candles. Not trading-pipeline candles.</p>
+-  </section>;
+-}
+-
+ function TickTape({ ticks, instrument }: { ticks: Tick[]; instrument: string }) {
+   const [pausedTicks, setPausedTicks] = useState<Tick[] | null>(null);
+   useEffect(() => { setPausedTicks(null); }, [instrument]);
+@@ -90,6 +30,21 @@ function TickTape({ ticks, instrument }: { ticks: Tick[]; instrument: string })
+   </section>;
+ }
+ 
++/** Chart, decisions and tick tape for one stock; the chart's markers and the timeline share one selection. */
++function StockDetail({ instrument, ticks }: { instrument: string; ticks: Tick[] }) {
++  const [date, setDate] = useState(istToday());
++  const [selectedId, setSelectedId] = useState<string | null>(null);
++  const state = useTimeline(instrument, date);
++  // The chart shows today's candles, so it only carries today's decisions.
++  const onChart = date === istToday() ? state.timeline : undefined;
++  return <>
++    <ObservedChart instrument={instrument} timeline={onChart} selectedId={selectedId} onSelect={setSelectedId} />
++    <DecisionPanel symbol={instrument} date={date} onDateChange={(d) => { setDate(d); setSelectedId(null); }}
++      state={state} selectedId={selectedId} onSelect={setSelectedId} />
++    <TickTape ticks={ticks} instrument={instrument} />
++  </>;
++}
++
+ export function App() {
+   const { status, health, statusError, healthError, connection, streamWarning, market, now } = useDashboard();
+   const [selection, setSelection] = useState<string | null>(null);
+@@ -152,9 +107,7 @@ export function App() {
+               <div className="quote-number"><strong>{price(current?.lastPrice)}</strong><span>LAST PERSISTED PRICE</span></div>
+               <div className="quote-mini"><span>BID / ASK</span><strong>{price(current?.depth?.buy[0]?.price)} / {price(current?.depth?.sell[0]?.price)}</strong><small>Spread {current?.depth?.buy[0] && current?.depth?.sell[0] ? price(current.depth.sell[0].price - current.depth.buy[0].price) : '—'}</small></div>
+             </div>
+-            <ObservedChart key={`chart-${selected}`} instrument={selected} />
+-            <TickTape key={`tape-${selected}`} ticks={market.recent} instrument={selected} />
+-            <section className="panel decision"><div><div className="eyebrow">PIPELINE INSIGHT</div><h2>Decision context</h2><p>Rule evaluations, signals, risk decisions and order state are not available in this view yet.</p></div><Badge tone="warn">Unavailable</Badge></section>
++            <StockDetail key={`detail-${selected}`} instrument={selected} ticks={market.recent} />
+           </> : <section className="panel selection-empty"><div className="empty-icon">⌁</div><h2>No instrument selected</h2><p>Start the collector to see its configured watchlist and select an instrument.</p></section>}
+         </div>
+       </div>
+diff --git a/apps/frontend/src/DecisionPanel.test.tsx b/apps/frontend/src/DecisionPanel.test.tsx
+new file mode 100644
+index 0000000..166047c
+--- /dev/null
++++ b/apps/frontend/src/DecisionPanel.test.tsx
+@@ -0,0 +1,49 @@
++import { createElement } from 'react';
++import { renderToStaticMarkup } from 'react-dom/server';
++import { describe, expect, it } from 'vitest';
++import type { StockTimeline } from './api';
++import { DecisionPanel } from './DecisionPanel';
++
++const ist = (hhmm: string) => new Date(`2026-12-22T${hhmm}:00+05:30`).toISOString();
++
++const timeline: StockTimeline = {
++  symbol: 'NSE:TMCV',
++  date: '2026-12-22',
++  funnel: { evaluated: 74, passedGates: 63, regimeOk: 63, biasOk: 60, setupFired: 1, signals: 0, approved: 0, filled: 0, closed: 0 },
++  stoppedAt: 'Signal',
++  events: [
++    { id: 'a', kind: 'checks', at: ist('10:35'), until: ist('14:10'), count: 44, candle: ist('10:30'), title: 'No setup: VWAP pullback – pullback never formed', details: ['VWAP pullback: Pullback never formed (pullback has 0 candles, need 2)'], tone: 'neutral' },
++    { id: 'b', kind: 'near_miss', at: ist('09:45'), candle: ist('09:40'), title: 'Near miss: Opening range breakout – breakout volume too low', details: ['Breakout volume too low (volume ratio 0.77 >= 1.5)'], tone: 'warn', marker: 'near_miss' },
++  ],
++  overlays: { positions: [] },
++};
++
++const render = (props: Partial<Parameters<typeof DecisionPanel>[0]> = {}) =>
++  renderToStaticMarkup(createElement(DecisionPanel, {
++    symbol: 'NSE:TMCV', date: '2026-12-22', onDateChange: () => undefined,
++    state: { timeline, error: false, loading: false }, selectedId: null, onSelect: () => undefined, ...props,
++  }));
++
++describe('DecisionPanel', () => {
++  it('shows where the stock stopped, the funnel and the merged rows', () => {
++    const html = render();
++    expect(html).toContain('Stopped at: Signal');
++    expect(html).toContain('<li class="stopped"><span>Signal</span><strong>0</strong></li>');
++    expect(html).toContain('10:35–14:10');
++    expect(html).toContain(' ×44');
++    // A merged check shows its values only when selected; a near miss always does.
++    expect(html).not.toContain('pullback has 0 candles');
++    expect(html).toContain('volume ratio 0.77 &gt;= 1.5');
++    expect(render({ selectedId: 'a' })).toContain('pullback has 0 candles');
++  });
++
++  it('explains an empty day and the index', () => {
++    const empty = { ...timeline, events: [], funnel: { ...timeline.funnel, evaluated: 0 }, stoppedAt: undefined };
++    expect(render({ state: { timeline: empty, error: false, loading: false } })).toContain('Nothing recorded for TMCV on 2026-12-22');
++    expect(render({ symbol: 'NSE:NIFTY 50', state: { timeline: empty, error: false, loading: false } })).toContain('it is not traded');
++  });
++
++  it('reports a failed load', () => {
++    expect(render({ state: { error: true, loading: false } })).toContain('Decision timeline unavailable');
++  });
++});
+diff --git a/apps/frontend/src/DecisionPanel.tsx b/apps/frontend/src/DecisionPanel.tsx
+new file mode 100644
+index 0000000..8203b8c
+--- /dev/null
++++ b/apps/frontend/src/DecisionPanel.tsx
+@@ -0,0 +1,97 @@
++import { useEffect, useState } from 'react';
++import { getTimeline, type StockTimeline, type TimelineEvent } from './api';
++import { clockRange, FUNNEL, istToday } from './timeline';
++
++export interface TimelineState {
++  timeline?: StockTimeline;
++  error: boolean;
++  loading: boolean;
++}
++
++/** Loads one stock's timeline; refreshes every 30 s while showing today. */
++export function useTimeline(symbol: string, date: string): TimelineState {
++  const [state, setState] = useState<TimelineState>({ error: false, loading: true });
++  useEffect(() => {
++    let active = true;
++    const controller = new AbortController();
++    setState({ error: false, loading: true });
++    const refresh = () => {
++      void getTimeline(symbol, date, controller.signal)
++        .then((timeline) => { if (active) setState({ timeline, error: false, loading: false }); })
++        .catch(() => { if (active) setState((s) => ({ ...s, error: true, loading: false })); });
++    };
++    refresh();
++    const timer = date === istToday() ? window.setInterval(refresh, 30_000) : undefined;
++    return () => { active = false; controller.abort(); if (timer) window.clearInterval(timer); };
++  }, [symbol, date]);
++  return state;
++}
++
++function Row({ event, selected, onSelect }: { event: TimelineEvent; selected: boolean; onSelect: (id: string | null) => void }) {
++  const showDetails = selected || (event.kind !== 'checks' && event.kind !== 'regime' && event.kind !== 'bias');
++  return <li id={`tl-${event.id}`}>
++    <button type="button" className={`tl-row tone-${event.tone} ${selected ? 'selected' : ''}`} aria-pressed={selected}
++      onClick={() => onSelect(selected ? null : event.id)}>
++      <span className="tl-time">{clockRange(event)}</span>
++      <span className="tl-body">
++        <span className="tl-title">{event.title}{event.count && event.count > 1 ? <span className="tl-count"> ×{event.count}</span> : null}</span>
++        {showDetails && event.details.length > 0 && <span className="tl-details">{event.details.map((d, i) => <span key={i}>{d}</span>)}</span>}
++      </span>
++      {event.marker && <span className={`tl-marker marker-${event.marker}`} aria-hidden="true" />}
++    </button>
++  </li>;
++}
++
++export function DecisionPanel({ symbol, date, onDateChange, state, selectedId, onSelect }: {
++  symbol: string;
++  date: string;
++  onDateChange: (date: string) => void;
++  state: TimelineState;
++  selectedId: string | null;
++  onSelect: (id: string | null) => void;
++}) {
++  const { timeline, error, loading } = state;
++  useEffect(() => {
++    if (selectedId) document.getElementById(`tl-${selectedId}`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
++  }, [selectedId]);
++  const isIndex = symbol === 'NSE:NIFTY 50';
++  const traded = (timeline?.funnel.filled ?? 0) > 0;
++  const stopIndex = timeline?.stoppedAt ? FUNNEL.findIndex(([, label]) => label === timeline.stoppedAt) : -1;
++
++  return <section className="panel decision-panel" aria-labelledby="decision-title">
++    <div className="panel-heading">
++      <div><div className="eyebrow">PIPELINE INSIGHT <span className="muted">/ WHY AND WHEN</span></div>
++        <h2 id="decision-title">Decision context</h2></div>
++      <div className="tl-controls">
++        {timeline && timeline.funnel.evaluated > 0 && (traded
++          ? <span className="badge good"><span aria-hidden="true" className="badge-dot" />Traded</span>
++          : timeline.stoppedAt && <span className="badge warn"><span aria-hidden="true" className="badge-dot" />Stopped at: {timeline.stoppedAt}</span>)}
++        <label className="tl-date"><span className="sr-only">Day</span>
++          <input type="date" value={date} max={istToday()} onChange={(e) => e.target.value && onDateChange(e.target.value)} />
++        </label>
++      </div>
++    </div>
++
++    {error && <p className="inline-warning" role="status">Decision timeline unavailable; retrying.</p>}
++    {loading && !timeline && <p className="table-empty">Loading decisions…</p>}
++    {isIndex && <p className="subcopy tl-note">NIFTY 50 sets the market regime; it is not traded, so it has no decisions of its own.</p>}
++
++    {timeline && timeline.funnel.evaluated > 0 && <ol className="tl-funnel" aria-label="How far this stock got today">
++      {FUNNEL.map(([key, label], i) => <li key={key} className={i === stopIndex ? 'stopped' : i > stopIndex && stopIndex >= 0 ? 'after' : ''}>
++        <span>{label}</span><strong>{timeline.funnel[key] ?? 0}</strong>
++      </li>)}
++    </ol>}
++
++    {timeline && timeline.events.length === 0 && !isIndex && <p className="table-empty">
++      Nothing recorded for {symbol.replace(/^[^:]+:/, '')} on {date}. It may not have been picked, or the trading day had not started.
++    </p>}
++
++    {timeline && timeline.events.length > 0 && <ol className="tl-list">
++      {timeline.events.map((event) => <Row key={event.id} event={event} selected={event.id === selectedId} onSelect={onSelect} />)}
++    </ol>}
++
++    {timeline && timeline.events.length > 0 && <p className="chart-note">
++      Repeated identical checks are merged (×n); click a row for its latest values, or a chart marker to find its row. A near miss means the whole setup was checked and exactly one rule failed.
++    </p>}
++  </section>;
++}
+diff --git a/apps/frontend/src/ObservedChart.tsx b/apps/frontend/src/ObservedChart.tsx
+new file mode 100644
+index 0000000..369cad0
+--- /dev/null
++++ b/apps/frontend/src/ObservedChart.tsx
+@@ -0,0 +1,147 @@
++import { useEffect, useState, type KeyboardEvent } from 'react';
++import { getCandles, type Candle, type StockTimeline } from './api';
++import { price, time } from './format';
++import { MARKER_LEGEND, overlayPrices, placeMarkers, span, type PlacedMarker, type Timeframe } from './timeline';
++
++const TOP = 16;
++const BOTTOM = 168;
++const LANE = 184;
++const WIDTH = 700;
++
++const istMinutes = (iso: string) => {
++  const [h, m] = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false })
++    .format(new Date(iso)).split(':').map(Number);
++  return h * 60 + m;
++};
++
++function MarkerShape({ marker, x, y, up }: { marker: PlacedMarker; x: number; y: number; up: boolean }) {
++  const kind = marker.kind;
++  if (kind === 'signal' || kind === 'signal_rejected' || kind === 'entry') {
++    const d = up ? `M${x - 5} ${y + 7} L${x} ${y - 2} L${x + 5} ${y + 7} Z` : `M${x - 5} ${y - 7} L${x} ${y + 2} L${x + 5} ${y - 7} Z`;
++    return <path d={d} className={`mk mk-${kind}`} />;
++  }
++  if (kind === 'exit') return <rect x={x - 4} y={y - 4} width={8} height={8} className={`mk mk-exit tone-${marker.event.tone}`} />;
++  if (kind === 'stop') return <line x1={x - 7} x2={x + 7} y1={y} y2={y} className="mk mk-stop" />;
++  if (kind === 'news') return <rect x={x - 4} y={y - 4} width={8} height={8} transform={`rotate(45 ${x} ${y})`} className="mk mk-news" />;
++  return <circle cx={x} cy={y} r={4.5} className={`mk mk-${kind}`} />;
++}
++
++export function ObservedChart({ instrument, timeline, selectedId, onSelect }: {
++  instrument: string;
++  /** Decisions to draw; leave out to show candles only (e.g. another day is selected). */
++  timeline?: StockTimeline;
++  selectedId?: string | null;
++  onSelect?: (id: string | null) => void;
++}) {
++  const [timeframe, setTimeframe] = useState<Timeframe>('5m');
++  const [result, setResult] = useState<{ instrument: string; timeframe: string; candles: Candle[] } | null>(null);
++  const [error, setError] = useState(false);
++  useEffect(() => {
++    let active = true;
++    const controller = new AbortController();
++    setResult(null);
++    setError(false);
++    const refresh = () => {
++      void getCandles(instrument, timeframe, controller.signal).then((value) => {
++        if (active) { setResult({ instrument, timeframe, candles: value }); setError(false); }
++      }).catch(() => { if (active) setError(true); });
++    };
++    refresh();
++    const timer = window.setInterval(refresh, 15_000);
++    return () => { active = false; controller.abort(); window.clearInterval(timer); };
++  }, [instrument, timeframe]);
++
++  const candles = result?.instrument === instrument && result.timeframe === timeframe ? result.candles : null;
++  const shown = candles?.slice(-78) ?? [];
++  const extra = overlayPrices(timeline);
++  const high = Math.max(...shown.map((candle) => candle.high), ...extra);
++  const low = Math.min(...shown.map((candle) => candle.low), ...extra);
++  const range = high - low || 1;
++  const y = (value: number) => TOP + (high - value) / range * (BOTTOM - TOP);
++  const step = WIDTH / Math.max(shown.length, 1);
++  const xOf = (index: number) => step * index + step / 2;
++
++  const markers = timeline ? placeMarkers(timeline.events, shown, timeframe) : [];
++  const lunch = shown.map((c, i) => [i, istMinutes(c.start)] as const).filter(([, m]) => m >= 720 && m < 780);
++  const or = timeline?.overlays.openingRange;
++  const orSpan = or ? span(or.from, new Date(new Date(or.to).getTime() - 1).toISOString(), shown, timeframe) : undefined;
++  const legend = MARKER_LEGEND.filter(([kind]) => markers.some((m) => m.kind === kind));
++  const activate = (id: string) => onSelect?.(selectedId === id ? null : id);
++  const onKey = (id: string) => (e: KeyboardEvent) => {
++    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(id); }
++  };
++
++  return <section className="panel chart-panel" aria-labelledby="chart-title">
++    <div className="panel-heading">
++      <div><div className="eyebrow">PRICE ACTION <span className="muted">/ OBSERVED TICKS</span></div>
++        <h2 id="chart-title">{instrument.replace(/^[^:]+:/, '')} <span className="heading-subtle">intraday</span></h2></div>
++      <div className="segmented" aria-label="Chart timeframe">
++        {(['5m', '15m'] as const).map((value) => <button key={value} type="button" className={timeframe === value ? 'active' : ''} aria-pressed={timeframe === value} onClick={() => setTimeframe(value)}>{value}</button>)}
++      </div>
++    </div>
++    <div className="chart-meta"><span>OBSERVED-TICK CANDLES</span><span>IST · INR</span></div>
++    {error && <p className="inline-warning" role="status">Chart unavailable; retrying. Displayed data may be stale.</p>}
++    {candles === null && !error && <div className="empty-chart">Loading observed candles…</div>}
++    {candles !== null && shown.length === 0 && <div className="empty-chart">No observed candles for today’s session.</div>}
++    {shown.length > 0 && <div className="chart-wrap">
++      <svg viewBox="0 0 760 212" role="img" aria-label={`${timeframe} observed-tick candles for ${instrument}. Latest close ${price(shown[shown.length - 1].close)}.${markers.length ? ` ${markers.length} decision markers.` : ''}`}>
++        {[16, 54, 92, 130, 168].map((line) => <line key={line} x1="0" x2={WIDTH} y1={line} y2={line} className="gridline" />)}
++        {lunch.length > 0 && <g className="lunch-band">
++          <rect x={step * lunch[0][0]} y={TOP - 6} width={step * (lunch[lunch.length - 1][0] - lunch[0][0] + 1)} height={BOTTOM - TOP + 6} />
++          <text x={step * lunch[0][0] + 4} y={TOP + 4}>LUNCH · NO BREAKOUTS</text>
++        </g>}
++        {or && orSpan && <g className="or-box">
++          <rect x={step * orSpan[0]} y={y(or.high)} width={step * (orSpan[1] - orSpan[0] + 1)} height={Math.max(y(or.low) - y(or.high), 1)} />
++          <text x={step * orSpan[0] + 3} y={y(or.low) + 11}>OPENING RANGE</text>
++        </g>}
++        {shown.map((candle, index) => {
++          const x = xOf(index);
++          const up = candle.close >= candle.open;
++          const top = y(Math.max(candle.open, candle.close));
++          const bottom = y(Math.min(candle.open, candle.close));
++          return <g key={candle.start} className={up ? 'candle-up' : 'candle-down'}>
++            <line x1={x} x2={x} y1={y(candle.high)} y2={y(candle.low)} />
++            <rect x={x - Math.min(step * 0.3, 5)} y={top} width={Math.min(step * 0.6, 10)} height={Math.max(bottom - top, 1)} />
++          </g>;
++        })}
++        {timeline?.overlays.positions.map((p, i) => {
++          const s = span(p.from, p.to, shown, timeframe);
++          if (!s) return null;
++          const x1 = xOf(s[0]);
++          const x2 = xOf(s[1]) + step / 2;
++          return <g key={i} className="position-lines">
++            <line className="pl-entry" x1={x1} x2={x2} y1={y(p.entry)} y2={y(p.entry)} />
++            <line className="pl-stop" x1={x1} x2={x2} y1={y(p.stop)} y2={y(p.stop)} />
++            <line className="pl-target" x1={x1} x2={x2} y1={y(p.t1)} y2={y(p.t1)} />
++            <text x={x2 + 3} y={y(p.stop) + 3}>STOP</text><text x={x2 + 3} y={y(p.t1) + 3}>T1</text>
++          </g>;
++        })}
++        {markers.map((m) => {
++          const onPrice = m.event.price !== undefined && m.kind !== 'bias' && m.kind !== 'near_miss' && m.kind !== 'news';
++          const x = xOf(m.index) + (onPrice ? 0 : m.slot * 9);
++          const my = onPrice ? y(m.event.price as number) : LANE;
++          const up = m.event.side === 'BUY' ? m.kind !== 'exit' : m.kind === 'exit';
++          const selected = m.event.id === selectedId;
++          return <g key={m.event.id} className={`marker ${selected ? 'selected' : ''}`} role="button" tabIndex={0}
++            aria-label={`${time(m.event.at).slice(0, 5)} ${m.event.title}`} aria-pressed={selected}
++            onClick={() => activate(m.event.id)} onKeyDown={onKey(m.event.id)}>
++            <title>{`${time(m.event.at).slice(0, 5)} · ${m.event.title}`}</title>
++            {selected && <circle cx={x} cy={my} r={9} className="mk-ring" />}
++            <MarkerShape marker={m} x={x} y={my} up={up} />
++          </g>;
++        })}
++        <text x="708" y="20">{price(high)}</text><text x="708" y="170">{price(low)}</text>
++        <text x="0" y="206">{time(shown[0].start)}</text>
++        <text x={WIDTH} y="206" textAnchor="end">{time(shown[shown.length - 1].start)}</text>
++      </svg>
++      {legend.length > 0 && <div className="marker-legend" aria-label="Marker legend">
++        {legend.map(([kind, label]) => <span key={kind}><span className={`tl-marker marker-${kind}`} aria-hidden="true" />{label}</span>)}
++      </div>}
++      <div className="chart-footer"><span>LAST CLOSE <strong>{price(shown[shown.length - 1].close)}</strong></span>
++        <span>{shown[shown.length - 1].closed ? 'CLOSED*' : 'FORMING'}</span>
++        <span>{shown.some((candle) => !candle.volumeComplete) ? 'INCOMPLETE VOLUME' : 'VOLUME OBSERVED'}</span></div>
++    </div>}
++    <p className="chart-note">Observed data may contain gaps; late ticks can change closed candles. Not trading-pipeline candles.{timeline ? ' Markers come from the trading pipeline’s decisions.' : ''}</p>
++  </section>;
++}
++
+diff --git a/apps/frontend/src/api.ts b/apps/frontend/src/api.ts
+index 44fa163..b0fa510 100644
+--- a/apps/frontend/src/api.ts
++++ b/apps/frontend/src/api.ts
+@@ -51,3 +51,42 @@ export const getStatus = (signal?: AbortSignal) => get('/market-data/status', st
+ export const getHealth = (signal?: AbortSignal) => get('/health', healthSchema, signal);
+ export const getCandles = (instrument: string, timeframe: string, signal?: AbortSignal) =>
+   get(`/market-data/candles?${new URLSearchParams({ instrument, timeframe })}`, candlesSchema, signal);
++
++const markerKinds = ['bias', 'near_miss', 'signal', 'signal_rejected', 'entry', 'exit', 'stop', 'news'] as const;
++export type MarkerKind = (typeof markerKinds)[number];
++
++const timelineEventSchema = z.object({
++  id: z.string(),
++  kind: z.string(),
++  at: z.string(),
++  until: z.string().optional(),
++  count: z.number().optional(),
++  candle: z.string(),
++  title: z.string(),
++  details: z.array(z.string()),
++  tone: z.enum(['neutral', 'info', 'warn', 'bad', 'good']),
++  marker: z.enum(markerKinds).optional(),
++  side: z.enum(['BUY', 'SELL']).optional(),
++  price: z.number().optional(),
++});
++export type TimelineEvent = z.infer<typeof timelineEventSchema>;
++
++const timelineSchema = z.object({
++  symbol: z.string(),
++  date: z.string(),
++  funnel: z.record(z.number()),
++  stoppedAt: z.string().optional(),
++  events: z.array(timelineEventSchema),
++  overlays: z.object({
++    openingRange: z.object({ high: z.number(), low: z.number(), from: z.string(), to: z.string() }).optional(),
++    positions: z.array(z.object({
++      side: z.enum(['BUY', 'SELL']), entry: z.number(), stop: z.number(), t1: z.number(), t2: z.number(),
++      from: z.string(), to: z.string().optional(),
++    })),
++  }),
++});
++export type StockTimeline = z.infer<typeof timelineSchema>;
++
++/** One stock's decision timeline for a day (read-only). */
++export const getTimeline = (symbol: string, date: string, signal?: AbortSignal) =>
++  get(`/api/analytics/timeline?${new URLSearchParams({ symbol, date })}`, timelineSchema, signal);
+diff --git a/apps/frontend/src/styles.css b/apps/frontend/src/styles.css
+index 60e082c..7abd32f 100644
+--- a/apps/frontend/src/styles.css
++++ b/apps/frontend/src/styles.css
+@@ -17,3 +17,42 @@ main{max-width:1600px;margin:auto;padding:43px 4.2% 20px}.page-heading{display:f
+ footer{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap;border-top:1px solid #28372d;margin-top:30px;padding:20px 0;color:#7e9082;font:10px 'IBM Plex Mono',monospace;line-height:1.5}
+ @media(max-width:850px){.status-strip{grid-template-columns:repeat(3,1fr)}.status-strip>div{border-bottom:1px solid #2b3930}.workspace{grid-template-columns:1fr}.watchlist-items{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.page-heading{align-items:start;gap:15px}.session-label{display:none}}
+ @media(max-width:540px){main{padding-top:28px}.topbar{height:65px}.clock strong{font-size:13px}.top-status{gap:10px}.top-divider{display:none}.page-heading h1{font-size:29px}.status-strip{grid-template-columns:repeat(2,1fr)}.status-strip>div{padding:14px}.watchlist-items{grid-template-columns:1fr}.quote-number strong{font-size:20px}.chart-panel,.tape,.decision{padding:18px}.decision{align-items:flex-start;flex-direction:column}}
++
++.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
++.tl-controls{display:flex;align-items:center;gap:14px}
++.tl-date input{background:#0e1711;border:1px solid #304136;border-radius:6px;color:#d9e8d9;padding:6px 8px;font:11px 'IBM Plex Mono',monospace;color-scheme:dark}
++.tl-note{margin-top:14px}
++.tl-funnel{display:grid;grid-template-columns:repeat(9,minmax(0,1fr));gap:4px;list-style:none;padding:0;margin:20px 0 16px}
++.tl-funnel li{background:#0f1913;border:1px solid #243329;border-radius:6px;padding:7px 8px;display:flex;flex-direction:column;gap:3px;min-width:0}
++.tl-funnel li span{font:9px 'IBM Plex Mono',monospace;letter-spacing:.06em;color:#829388;text-transform:uppercase;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++.tl-funnel li strong{font:600 15px 'IBM Plex Mono',monospace;color:#e4eee3}
++.tl-funnel li.stopped{border-color:#7a6236;background:#241f14}.tl-funnel li.stopped span,.tl-funnel li.stopped strong{color:#e5ba75}
++.tl-funnel li.after strong{color:#5d6f62}
++.tl-list{list-style:none;padding:0;margin:0;border-top:1px solid #27372c;max-height:520px;overflow:auto}
++.tl-row{width:100%;display:grid;grid-template-columns:96px minmax(0,1fr) 14px;gap:12px;align-items:start;text-align:left;background:transparent;border:0;border-bottom:1px solid #222f26;padding:10px 6px;color:#c9d6cc;cursor:pointer;font:12px 'DM Sans',system-ui,sans-serif}
++.tl-row:hover{background:#18241c}.tl-row.selected{background:#1d2b21;box-shadow:inset 3px 0 0 #a8d88c}
++.tl-row:focus-visible{outline:1px solid #a8d88c;outline-offset:-1px}
++.tl-time{font:11px 'IBM Plex Mono',monospace;color:#829388;padding-top:1px}
++.tl-body{display:flex;flex-direction:column;gap:4px;min-width:0}
++.tl-title{color:#dce7dd;line-height:1.4}.tl-count{color:#829388;font:11px 'IBM Plex Mono',monospace}
++.tl-details{display:flex;flex-direction:column;gap:2px;font:11px 'IBM Plex Mono',monospace;color:#8fa093;line-height:1.5;overflow-wrap:anywhere}
++.tl-row.tone-warn .tl-title{color:#e5ba75}.tl-row.tone-bad .tl-title{color:#eaa69b}.tl-row.tone-good .tl-title{color:#b4eb90}.tl-row.tone-info .tl-title{color:#a9d3e6}
++.tl-marker{display:inline-block;width:9px;height:9px;border-radius:50%;margin-top:4px}
++.marker-bias{background:#b7a8f0}.marker-near_miss{background:#e5ba75}.marker-signal{background:#8fc3d9}.marker-signal_rejected{background:#eaa69b}
++.marker-entry{background:#b4eb90}.marker-exit{background:#e4eee3;border-radius:2px}.marker-stop{background:#9aa79d;height:3px;border-radius:1px;margin-top:7px}.marker-news{background:#7fd1c1;transform:rotate(45deg);border-radius:1px}
++.marker-legend{display:flex;flex-wrap:wrap;gap:14px;margin-top:8px;font:10px 'IBM Plex Mono',monospace;color:#85988a}
++.marker-legend span{display:inline-flex;align-items:center;gap:6px}.marker-legend .tl-marker{margin-top:0}
++.marker{cursor:pointer;outline:none}.marker:focus-visible .mk-ring,.marker.selected .mk-ring{stroke:#e4eee3}
++.mk-ring{fill:none;stroke:#e4eee3;stroke-width:1.2}
++.mk{stroke:#0d1411;stroke-width:1}
++.mk-bias{fill:#b7a8f0}.mk-near_miss{fill:#e5ba75}.mk-signal{fill:#8fc3d9}.mk-signal_rejected{fill:#eaa69b}.mk-entry{fill:#b4eb90}
++.mk-exit{fill:#e4eee3}.mk-exit.tone-good{fill:#b4eb90}.mk-exit.tone-bad{fill:#eaa69b}
++.mk-stop{stroke:#c6d2c8;stroke-width:2.5}.mk-news{fill:#7fd1c1}
++.lunch-band rect{fill:#1a261e;opacity:.7}.lunch-band text{fill:#6c7f71}
++.or-box rect{fill:rgba(143,195,217,.06);stroke:#5f8fa3;stroke-dasharray:4 3}.or-box text{fill:#7ea9bb}
++.position-lines line{stroke-width:1.2}.pl-entry{stroke:#c9d6cc}.pl-stop{stroke:#eaa69b;stroke-dasharray:5 3}.pl-target{stroke:#b4eb90;stroke-dasharray:5 3}
++.position-lines text{fill:#8fa093}
++@media (max-width:900px){.tl-funnel{grid-template-columns:repeat(3,minmax(0,1fr))}.tl-row{grid-template-columns:78px minmax(0,1fr) 12px}}
++
++.decision-panel{padding:23px}
++.decision-panel h2{color:#edf4ed;font-size:19px;letter-spacing:-.03em;font-weight:600;margin:8px 0 0}
+diff --git a/apps/frontend/src/timeline.test.ts b/apps/frontend/src/timeline.test.ts
+new file mode 100644
+index 0000000..1c68f7a
+--- /dev/null
++++ b/apps/frontend/src/timeline.test.ts
+@@ -0,0 +1,70 @@
++import { describe, expect, it } from 'vitest';
++import type { Candle, StockTimeline, TimelineEvent } from './api';
++import { bucketStart, candleIndex, clockRange, istToday, overlayPrices, placeMarkers, span } from './timeline';
++
++const ist = (hhmm: string) => new Date(`2026-12-22T${hhmm}:00+05:30`).toISOString();
++
++const candle = (hhmm: string): Candle => ({
++  start: ist(hhmm), end: ist(hhmm), open: 1, high: 2, low: 0.5, close: 1.5,
++  volume: 1, volumeComplete: true, tickCount: 1, closed: true,
++});
++
++// 09:15, 09:20, (gap at 09:25), 09:30, 09:35
++const candles = ['09:15', '09:20', '09:30', '09:35'].map(candle);
++
++const event = (fields: Partial<TimelineEvent>): TimelineEvent => ({
++  id: 'e', kind: 'near_miss', at: ist('09:30'), candle: ist('09:30'),
++  title: 't', details: [], tone: 'warn', ...fields,
++});
++
++describe('timeline helpers', () => {
++  it('buckets instants into 5m and 15m candles', () => {
++    expect(new Date(bucketStart(ist('09:37'), '5m')).toISOString()).toBe(ist('09:35'));
++    expect(new Date(bucketStart(ist('09:37'), '15m')).toISOString()).toBe(ist('09:30'));
++  });
++
++  it('finds the candle for an instant, falling back over gaps', () => {
++    expect(candleIndex(ist('09:20'), candles, '5m')).toBe(1);
++    expect(candleIndex(ist('09:25'), candles, '5m')).toBe(1); // gap: previous candle
++    expect(candleIndex(ist('09:36'), candles, '5m')).toBe(3);
++    expect(candleIndex(ist('09:10'), candles, '5m')).toBe(-1);
++  });
++
++  it('places only events with markers and stacks those on one candle', () => {
++    const placed = placeMarkers(
++      [
++        event({ id: 'a', marker: 'bias' }),
++        event({ id: 'b', marker: 'near_miss' }),
++        event({ id: 'c', marker: undefined, kind: 'checks' }),
++        event({ id: 'd', marker: 'news', candle: ist('09:00') }), // before the chart
++      ],
++      candles,
++      '5m',
++    );
++    expect(placed.map((m) => [m.event.id, m.index, m.slot])).toEqual([
++      ['a', 2, 0],
++      ['b', 2, 1],
++    ]);
++  });
++
++  it('spans a position from entry to exit, or to the last candle while open', () => {
++    expect(span(ist('09:20'), ist('09:31'), candles, '5m')).toEqual([1, 2]);
++    expect(span(ist('09:20'), undefined, candles, '5m')).toEqual([1, 3]);
++    expect(span(ist('09:00'), undefined, candles, '5m')).toBeUndefined();
++  });
++
++  it('collects prices the chart must fit', () => {
++    const timeline = {
++      symbol: 'NSE:TMCV', date: '2026-12-22', funnel: {}, events: [event({ marker: 'entry', price: 409.45 })],
++      overlays: { positions: [{ side: 'SELL', entry: 409.45, stop: 412, t1: 405.75, t2: 402, from: ist('10:00') }] },
++    } satisfies StockTimeline;
++    expect(overlayPrices(timeline)).toEqual([409.45, 412, 405.75, 409.45]);
++    expect(overlayPrices(undefined)).toEqual([]);
++  });
++
++  it('formats IST dates and clock ranges', () => {
++    expect(istToday(new Date('2026-12-22T19:00:00Z'))).toBe('2026-12-23');
++    expect(clockRange(event({ at: ist('09:30') }))).toBe('09:30');
++    expect(clockRange(event({ at: ist('09:30'), until: ist('10:10') }))).toBe('09:30–10:10');
++  });
++});
+diff --git a/apps/frontend/src/timeline.ts b/apps/frontend/src/timeline.ts
+new file mode 100644
+index 0000000..292f29a
+--- /dev/null
++++ b/apps/frontend/src/timeline.ts
+@@ -0,0 +1,116 @@
++import type { Candle, MarkerKind, StockTimeline, TimelineEvent } from './api';
++
++/** Funnel stages in order, as the backend names them. */
++export const FUNNEL = [
++  ['evaluated', 'Checked'],
++  ['passedGates', 'Gates open'],
++  ['regimeOk', 'Regime OK'],
++  ['biasOk', 'Direction OK'],
++  ['setupFired', 'Setup fired'],
++  ['signals', 'Signal'],
++  ['approved', 'Risk OK'],
++  ['filled', 'Entered'],
++  ['closed', 'Closed'],
++] as const;
++
++export const MARKER_LEGEND: ReadonlyArray<readonly [MarkerKind, string]> = [
++  ['bias', 'Direction change'],
++  ['near_miss', 'Near miss'],
++  ['signal', 'Signal'],
++  ['signal_rejected', 'Signal rejected'],
++  ['entry', 'Entry'],
++  ['exit', 'Exit'],
++  ['stop', 'Stop moved'],
++  ['news', 'News'],
++];
++
++const MINUTES = { '5m': 5, '15m': 15 } as const;
++export type Timeframe = keyof typeof MINUTES;
++
++/** Start of the candle of `timeframe` that `iso` falls in (epoch ms). */
++export function bucketStart(iso: string, timeframe: Timeframe): number {
++  const size = MINUTES[timeframe] * 60_000;
++  return Math.floor(new Date(iso).getTime() / size) * size;
++}
++
++/**
++ * Index of the chart candle an instant belongs to: its own candle, or the
++ * last earlier one when the chart has a gap there. -1 before the first.
++ */
++export function candleIndex(iso: string, candles: readonly Candle[], timeframe: Timeframe): number {
++  const target = bucketStart(iso, timeframe);
++  let found = -1;
++  for (let i = 0; i < candles.length; i += 1) {
++    const start = new Date(candles[i].start).getTime();
++    if (start > target) break;
++    found = i;
++  }
++  return found;
++}
++
++export interface PlacedMarker {
++  event: TimelineEvent;
++  kind: MarkerKind;
++  index: number;
++  /** Several markers on one candle are stacked: 0, 1, 2... */
++  slot: number;
++}
++
++/** Markers that land on the shown candles, stacked when they share one. */
++export function placeMarkers(
++  events: readonly TimelineEvent[],
++  candles: readonly Candle[],
++  timeframe: Timeframe,
++): PlacedMarker[] {
++  const used = new Map<number, number>();
++  const placed: PlacedMarker[] = [];
++  for (const event of events) {
++    if (!event.marker) continue;
++    const index = candleIndex(event.candle, candles, timeframe);
++    if (index < 0) continue;
++    const slot = used.get(index) ?? 0;
++    used.set(index, slot + 1);
++    placed.push({ event, kind: event.marker, index, slot });
++  }
++  return placed;
++}
++
++/** Candle index range [from, to] covering two instants (to = last candle if open). */
++export function span(
++  from: string,
++  to: string | undefined,
++  candles: readonly Candle[],
++  timeframe: Timeframe,
++): [number, number] | undefined {
++  const start = candleIndex(from, candles, timeframe);
++  if (start < 0) return undefined;
++  const end = to ? candleIndex(to, candles, timeframe) : candles.length - 1;
++  return [start, Math.max(start, end)];
++}
++
++/** Prices the chart must show besides the candles (position levels, marker prices). */
++export function overlayPrices(timeline: StockTimeline | undefined): number[] {
++  if (!timeline) return [];
++  const prices: number[] = [];
++  for (const p of timeline.overlays.positions) prices.push(p.entry, p.stop, p.t1);
++  for (const e of timeline.events) if (e.marker && e.price !== undefined) prices.push(e.price);
++  return prices;
++}
++
++const istDate = new Intl.DateTimeFormat('en-CA', {
++  timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
++});
++const istClock = new Intl.DateTimeFormat('en-IN', {
++  timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false,
++});
++
++/** Today's date in IST as YYYY-MM-DD. */
++export const istToday = (now: Date = new Date()): string => istDate.format(now);
++
++/** "09:30" or "09:30–10:10" for merged checks. */
++export function clockRange(event: TimelineEvent): string {
++  const from = istClock.format(new Date(event.at));
++  if (!event.until) return from;
++  const to = istClock.format(new Date(event.until));
++  return to === from ? from : `${from}–${to}`;
++}
+diff --git a/apps/frontend/vite.config.ts b/apps/frontend/vite.config.ts
+index 5e9ba8a..db36be3 100644
+--- a/apps/frontend/vite.config.ts
++++ b/apps/frontend/vite.config.ts
+@@ -8,6 +8,7 @@ export default defineConfig({
+     proxy: {
+       '/market-data': 'http://127.0.0.1:3000',
+       '/health': 'http://127.0.0.1:3000',
++      '/api': 'http://127.0.0.1:3000',
+     },
+   },
+ });
+diff --git a/docs/user-manual.md b/docs/user-manual.md
+index 490beb1..7b5e561 100644
+--- a/docs/user-manual.md
++++ b/docs/user-manual.md
+@@ -314,6 +314,20 @@ Look at the backend logs too. Lines are structured JSON and always carry the mod
+ 
+ ## 7. Reading the results
+ 
++### Why a stock did or did not trade (Market Desk)
++
++On the Market Desk (`apps/frontend`, `npm run dev`, then `http://127.0.0.1:5173`), select a stock. Under its chart, **Decision context** tells that stock's day:
++
++- **Funnel:** how many 5-minute checks got past each stage (gates, regime, direction, setup, signal, risk, entry, exit). The stage where the count drops to 0 is highlighted: "Stopped at: Setup fired" means no setup ever fired.
++- **Timeline:** why it was picked, regime and direction changes, each check's conclusion in plain words ("No setup: Level breakout – breakout volume too low"), near misses, signals, risk decisions (each failed check named), entries, stop moves, exits with P&L and R, and news. Identical checks in a row merge into one line ("09:30–09:40 … ×3"); click it for the latest values.
++- **Near miss:** a setup whose rules were all checked and exactly one failed. A setup that stopped early (outside its window, CPR day type, no pullback yet) is shown as a check, never as a near miss.
++- **Chart markers:** direction change, near miss, signal (red when risk rejected it), entry, exit, stop moved and news, plus the opening-range box, the lunch band, and entry/stop/target lines while a position is open. Click a marker to find its row, or a row to highlight its marker.
++- **Other days:** pick a date to read an earlier day's timeline. The chart shows today only, so its markers appear only for today.
++
++It refreshes every 30 seconds and only reads the database (`GET /api/analytics/timeline?symbol=NSE:TMCV&date=YYYY-MM-DD`).
++
++### Trading analytics
++
+ Open **`http://127.0.0.1:3000/chart/dashboard.html`**.
+ 
+ - **Filters:** mode (use `paper`), date range, symbol, setup. Press _Apply_.
+@@ -445,6 +459,7 @@ Run npm commands in `apps/backend`.
+ | `GET /market-data/status`, `/candles`, `/ltp`, `/stream` | Market data                                            |
+ | `GET /api/analytics/summary                              | equity                                                 | breakdown | trades` | Analytics JSON |
+ | `POST /api/analytics/etl?date=&mode=`                    | Rebuild one day                                        |
++| `GET /api/analytics/timeline?symbol=&date=`              | One stock's decision timeline (Market Desk)            |
+ | `GET /chart/index.html`, `/chart/dashboard.html`         | Chart and dashboard                                    |
+ | `GET /fundamental-analysis/:symbol`                      | Separate fundamentals report (needs `DALALOS_API_KEY`) |
+ 
+-- 
+2.43.0
+

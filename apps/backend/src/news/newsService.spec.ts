@@ -31,6 +31,8 @@ function setup(at = '10:00:00') {
     },
   };
   const scored: string[] = [];
+  const alerts: string[] = [];
+  const mapper = new SymbolMapper(['NSE:TCS']);
   hub.forModule('risk-manager').on('news.scored', (e) => {
     scored.push(e.payload.announcementId);
   });
@@ -45,11 +47,12 @@ function setup(at = '10:00:00') {
     },
     scorer: new NewsScorer(client, clock, logger),
     store,
-    mapper: new SymbolMapper(['NSE:TCS']),
+    mapper,
     book,
     logger,
+    alert: (level, message) => alerts.push(`${level}: ${message}`),
   });
-  return { clock, service, store, book, state, scored };
+  return { clock, service, store, book, state, scored, alerts, mapper, logger };
 }
 
 describe('NewsService', () => {
@@ -106,6 +109,54 @@ describe('NewsService', () => {
     await t.service.poll();
 
     expect(t.scored).toEqual(['ann-1']);
+  });
+
+  it('reports the feed down after 3 failed polls in a row, once, and its recovery', async () => {
+    const t = setup();
+    t.state.failFetch = true;
+    await t.service.poll();
+    await t.service.poll();
+    expect(t.alerts).toEqual([]);
+    expect(t.service.outageSince).toBeUndefined();
+
+    await t.service.poll();
+    await t.service.poll();
+    expect(t.alerts).toHaveLength(1);
+    expect(t.alerts[0]).toMatch(
+      /^error: News feed down: 3 polls failed in a row \(nse down\)/,
+    );
+    expect(t.alerts[0]).toContain('cannot block anything');
+    expect(t.service.outageSince).toEqual(t.clock.now());
+
+    t.state.failFetch = false;
+    await t.service.poll();
+    expect(t.alerts[1]).toBe('warn: News feed recovered after 4 failed polls');
+    expect(t.service.outageSince).toBeUndefined();
+  });
+
+  it('a single failure between successes raises no alert', async () => {
+    const t = setup();
+    for (const fail of [true, false, true, true, false]) {
+      t.state.failFetch = fail;
+      await t.service.poll();
+    }
+    expect(t.alerts).toEqual([]);
+  });
+
+  it('maps an announcement without a symbol by company name (NSE RSS)', async () => {
+    const t = setup();
+    t.mapper.add(['NSE:HAL'], { 'NSE:HAL': 'Hindustan Aeronautics Limited' });
+    t.state.feed = [
+      {
+        ...announcement(),
+        id: 'rss-1',
+        symbol: '',
+        companyName: 'Hindustan Aeronautics Ltd.',
+      },
+    ];
+    await t.service.poll();
+    expect(t.scored).toEqual(['rss-1']);
+    expect(t.book.effectiveScore('NSE:HAL', t.clock.now())).not.toBe(0);
   });
 
   it('does not poll outside 08:30-15:30', async () => {

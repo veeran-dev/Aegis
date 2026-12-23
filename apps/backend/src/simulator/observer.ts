@@ -3,6 +3,7 @@ import { formatIst } from '../clock/ist';
 import type { Order, Position } from '../types/order';
 import type { RiskDecision } from '../types/risk';
 import type { RuleEvaluation, RuleResult, Signal } from '../types/signal';
+import { LAST_RULE, setupOf, WINDOW_RULES } from '../signal-engine/ruleGroups';
 
 /** Stages from candle to closed trade; the first one that stays 0 is where trades die. */
 export const FUNNEL_STAGES = [
@@ -56,29 +57,6 @@ export interface SimReport {
   positions: Position[];
   realizedPnl: number;
 }
-
-const SETUP_OF: Array<[RegExp, string]> = [
-  [/^A(\d|_)/, 'ORB'],
-  [/^B(\d|_)/, 'LEVEL_BREAKOUT'],
-  [/^C(\d|_)/, 'VWAP_PULLBACK'],
-  [/^F\d/, 'FILTERS'],
-];
-/** Preconditions that only say "not this setup's time": not a near miss. */
-const WINDOW_RULES = new Set(['A_WINDOW', 'B_WINDOW', 'B_LUNCH', 'C_WINDOW']);
-
-/**
- * The last rule of each setup. Setups stop at the first failing group (A_DAYTYPE,
- * C3, B2...), so a setup whose last rule is missing was never fully checked:
- * one failure there is not "missed by one rule".
- */
-const LAST_RULE: Record<string, string> = {
-  ORB: 'A6',
-  LEVEL_BREAKOUT: 'B7',
-  VWAP_PULLBACK: 'C7',
-};
-
-const setupOf = (id: string): string | undefined =>
-  SETUP_OF.find(([pattern]) => pattern.test(id))?.[1];
 
 const hhmm = (date: Date): string => formatIst(date).slice(11, 16);
 

@@ -8,12 +8,17 @@ import type { Candle } from '../types/candle';
 import type { IntradayTimeframe } from '../types/core';
 import type { IndicatorSnapshot } from '../types/indicators';
 import { IndicatorSet } from './indicatorSet';
+import { VolumeProfile } from './volumeProfile';
+import { rules } from '../config/rules';
 import type { SnapshotStore } from './snapshotStore';
 
 const TIMEFRAMES: readonly IntradayTimeframe[] = ['5m', '15m'];
 const DAY_MS = 86_400_000;
-/** Calendar days scanned to find the previous trading days (covers holidays). */
-const SEED_LOOKBACK_DAYS = 10;
+/**
+ * Calendar days scanned for previous trading days: the indicator seed days and
+ * the volume-profile sessions, with room for weekends and holidays.
+ */
+const SEED_LOOKBACK_DAYS = 21;
 
 export interface IndicatorEngineDeps {
   clock: Clock;
@@ -156,7 +161,13 @@ export class IndicatorEngine {
       .slice(-this.config.indicators.seedDays);
     const wanted = new Set([...previousDays, today]);
 
-    const set = new IndicatorSet(symbol, timeframe);
+    // Usual volume per slot from earlier sessions only: no look-ahead.
+    const profile = VolumeProfile.build(
+      candles,
+      today,
+      this.config.indicators.volumeProfileSessions,
+    );
+    const set = new IndicatorSet(symbol, timeframe, rules, profile);
     const track: Track = {
       set,
       history: [],

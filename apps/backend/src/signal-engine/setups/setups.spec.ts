@@ -31,6 +31,14 @@ function withCandle(
   };
 }
 
+/** rules with the time-of-day volume ratio switched on (experiment volByTimeOfDay). */
+const timeOfDay = {
+  ...rules,
+  volume: { ...rules.volume, basis: 'TIME_OF_DAY' as const },
+};
+const detailOf = (e: SetupEvaluation, id: string) =>
+  e.results.find((r) => r.id === id)?.detail ?? '';
+
 describe('Setup A: ORB (A1-A6)', () => {
   const run = (input: EvaluationInput, side: 'BUY' | 'SELL' = 'BUY') =>
     evaluateOrb(contextFrom(input), side);
@@ -188,6 +196,45 @@ describe('Setup A: ORB (A1-A6)', () => {
     });
   });
 
+  describe('volume basis TIME_OF_DAY (experiment)', () => {
+    it('A4 passes on a candle busy for its time slot, though quiet against the last 20', () => {
+      const input = withCandle(orbInput(), {
+        volRatio: 0.8,
+        volRatioTod: 1.6,
+        volTodSessions: 10,
+      });
+      expect(passed(run(input), 'A4')).toBe(false);
+      const evaluation = evaluateOrb(contextFrom(input), 'BUY', timeOfDay);
+      expect(passed(evaluation, 'A4')).toBe(true);
+      expect(detailOf(evaluation, 'A4')).toMatch(
+        /^volume ratio 1\.6 >= 1\.5 \[1\.60x usual for/,
+      );
+    });
+
+    it('A4 fails a candle quiet for its slot, though busy against the last 20', () => {
+      const input = withCandle(orbInput(), {
+        volRatio: 2,
+        volRatioTod: 0.9,
+        volTodSessions: 10,
+      });
+      expect(passed(run(input), 'A4')).toBe(true);
+      expect(
+        passed(evaluateOrb(contextFrom(input), 'BUY', timeOfDay), 'A4'),
+      ).toBe(false);
+    });
+
+    it('A4 falls back to the rolling ratio without enough sessions', () => {
+      const input = withCandle(orbInput(), {
+        volRatio: 0.8,
+        volRatioTod: 3,
+        volTodSessions: 4,
+      });
+      const evaluation = evaluateOrb(contextFrom(input), 'BUY', timeOfDay);
+      expect(passed(evaluation, 'A4')).toBe(false);
+      expect(detailOf(evaluation, 'A4')).toContain('fallback');
+    });
+  });
+
   it('a gap of exactly 2% is still allowed', () => {
     const base = orbInput();
 
@@ -315,6 +362,16 @@ describe('Setup B: level breakout (B1-B7)', () => {
 
     expect(passed(evaluation, id)).toBe(false);
     expect(evaluation.candidate).toBeUndefined();
+  });
+
+  it('B5 uses the time-of-day ratio when switched on', () => {
+    const input = withCandle(breakoutInput(), {
+      volRatio: 1.2,
+      volRatioTod: 2.1,
+      volTodSessions: 10,
+    });
+    expect(passed(run(input), 'B5')).toBe(false);
+    expect(passed(run(input, { config: timeOfDay }), 'B5')).toBe(true);
   });
 
   it('boundaries are inclusive for B5 (1.8) and B6 (50%), strict for B4', () => {
@@ -537,6 +594,34 @@ describe('Setup C: VWAP/EMA pullback (C1-C7)', () => {
     const evaluation = run({ ...input, window: [...earlier, ...input.window] });
 
     expect(passed(evaluation, 'C2')).toBe(false);
+  });
+
+  it('C6 says which of its three parts failed', () => {
+    const red = run(
+      edited((_, i) => (i === 11 ? { open: 501, close: 500.4 } : {})),
+    );
+    expect(detailOf(red, 'C6')).toMatch(
+      /^candle green: FAIL; close 500\.4 above previous high [\d.]+: (ok|FAIL); volume ratio/,
+    );
+    const notPast = run(edited((_, i) => (i === 11 ? { close: 499.9 } : {})));
+    expect(detailOf(notPast, 'C6')).toMatch(
+      /above previous high [\d.]+: FAIL; volume ratio [\d.]+ >= 1\.2: ok/,
+    );
+    const quiet = run(edited((_, i) => (i === 11 ? { volRatio: 1.19 } : {})));
+    expect(detailOf(quiet, 'C6')).toMatch(
+      /^candle green: ok; .*: ok; volume ratio 1\.19 >= 1\.2: FAIL \[/,
+    );
+  });
+
+  it('C4 and C6 use the time-of-day ratio when switched on', () => {
+    const input = edited((_, i) =>
+      i === 11 ? { volRatio: 0.8, volRatioTod: 1.4, volTodSessions: 10 } : {},
+    );
+    expect(passed(run(input), 'C6')).toBe(false);
+    const evaluation = evaluatePullback(contextFrom(input), 'BUY', timeOfDay);
+    expect(passed(evaluation, 'C6')).toBe(true);
+    // Pullback candles without a baseline fall back to rolling: C4 unchanged.
+    expect(passed(evaluation, 'C4')).toBe(passed(run(input), 'C4'));
   });
 
   it('C3 needs at least two pullback candles', () => {

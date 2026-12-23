@@ -26,6 +26,12 @@ export const simulatorConfig = deepFreeze({
   logDir: 'logs/sim',
   /** Near-miss list length kept for the report. */
   maxNearMisses: 200,
+  /**
+   * After each close the app replays the day for the live rules and every
+   * configs/*.json and stores the results (config_scorecards). Runs in the
+   * background; stopping the app cancels it. `npm run sim:nightly` does the same.
+   */
+  nightly: { enabled: true },
 });
 
 export type SimulatorConfig = typeof simulatorConfig;

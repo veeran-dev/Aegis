@@ -7,6 +7,8 @@ export interface Universe {
   symbols: string[];
   /** "NSE:SYMBOL" -> industry/sector, for the per-sector cap. */
   sectors: Record<string, string>;
+  /** "NSE:SYMBOL" -> company name, when the source has it (for news matching). */
+  names?: Record<string, string>;
   /** Set when the source looks out of date. */
   warning?: string;
 }
@@ -55,6 +57,7 @@ function splitCsvLine(line: string): string[] {
 export function parseConstituentsCsv(text: string): {
   symbols: string[];
   sectors: Record<string, string>;
+  names: Record<string, string>;
 } {
   const lines = text
     .replace(/^\uFEFF/, '')
@@ -65,10 +68,12 @@ export function parseConstituentsCsv(text: string): {
   const symbolCol = header.indexOf('symbol');
   const industryCol = header.indexOf('industry');
   const seriesCol = header.indexOf('series');
+  const nameCol = header.indexOf('company name');
   if (symbolCol < 0) throw new Error('constituents file has no Symbol column');
 
   const symbols: string[] = [];
   const sectors: Record<string, string> = {};
+  const names: Record<string, string> = {};
   for (const line of lines.slice(1)) {
     const cells = splitCsvLine(line);
     const raw = (cells[symbolCol] ?? '').toUpperCase();
@@ -80,8 +85,10 @@ export function parseConstituentsCsv(text: string): {
     symbols.push(symbol);
     const industry = industryCol >= 0 ? cells[industryCol] : '';
     if (industry) sectors[symbol] = industry.toUpperCase();
+    const name = nameCol >= 0 ? cells[nameCol] : '';
+    if (name) names[symbol] = name;
   }
-  return { symbols, sectors };
+  return { symbols, sectors, names };
 }
 
 /** Nifty 100 from NSE's constituents CSV in data-ref/. */
@@ -106,7 +113,7 @@ export class Nifty100CsvUniverse implements UniverseProvider {
       readFile(this.path, 'utf8'),
       stat(this.path),
     ]);
-    const { symbols, sectors } = parseConstituentsCsv(text);
+    const { symbols, sectors, names } = parseConstituentsCsv(text);
     if (symbols.length < 50) {
       throw new Error(
         `${this.path} lists only ${symbols.length} stocks; expected about 100`,
@@ -117,6 +124,7 @@ export class Nifty100CsvUniverse implements UniverseProvider {
       source: 'NIFTY100',
       symbols,
       sectors,
+      names,
       ...(ageDays > this.maxAgeDays
         ? {
             warning: `Nifty 100 constituents file is ${Math.floor(

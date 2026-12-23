@@ -17,7 +17,16 @@ export const marketConfig = deepFreeze({
     retryDelayMs: 5_000,
   },
   /** One full session of 5m candles, so rules can see all of today. */
-  indicators: { historySize: 75, seedDays: 2 },
+  indicators: {
+    historySize: 75,
+    seedDays: 2,
+    /**
+     * Previous sessions of 5m/15m candles kept for the time-of-day volume
+     * baseline (the median volume of each slot, e.g. 11:40). Loading them
+     * costs no extra Kite request: the same one request covers more days.
+     */
+    volumeProfileSessions: 10,
+  },
   levels: {
     /** Daily candles loaded per symbol. */
     dailyHistoryCandles: 60,

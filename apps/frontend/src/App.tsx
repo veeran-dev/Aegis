@@ -1,73 +1,13 @@
 import { useEffect, useState } from 'react';
-import { getCandles, type Candle, type Tick } from './api';
+import { type Tick } from './api';
+import { DecisionPanel, useTimeline } from './DecisionPanel';
+import { ObservedChart } from './ObservedChart';
+import { istToday } from './timeline';
 import { price, quantity, time } from './format';
 import { useDashboard } from './useDashboard';
 
 function Badge({ children, tone = 'neutral' }: { children: React.ReactNode; tone?: 'good' | 'warn' | 'neutral' }) {
   return <span className={`badge ${tone}`}><span aria-hidden="true" className="badge-dot" />{children}</span>;
-}
-
-function ObservedChart({ instrument }: { instrument: string }) {
-  const [timeframe, setTimeframe] = useState<'5m' | '15m'>('5m');
-  const [result, setResult] = useState<{ instrument: string; timeframe: string; candles: Candle[] } | null>(null);
-  const [error, setError] = useState(false);
-  useEffect(() => {
-    let active = true;
-    const controller = new AbortController();
-    setResult(null);
-    setError(false);
-    const refresh = () => {
-      void getCandles(instrument, timeframe, controller.signal).then((value) => {
-        if (active) { setResult({ instrument, timeframe, candles: value }); setError(false); }
-      }).catch(() => { if (active) setError(true); });
-    };
-    refresh();
-    const timer = window.setInterval(refresh, 15_000);
-    return () => { active = false; controller.abort(); window.clearInterval(timer); };
-  }, [instrument, timeframe]);
-
-  const candles = result?.instrument === instrument && result.timeframe === timeframe ? result.candles : null;
-  const shown = candles?.slice(-78) ?? [];
-  const high = Math.max(...shown.map((candle) => candle.high));
-  const low = Math.min(...shown.map((candle) => candle.low));
-  const range = high - low || 1;
-  const y = (value: number) => 16 + (high - value) / range * 152;
-  const step = 700 / Math.max(shown.length, 1);
-  return <section className="panel chart-panel" aria-labelledby="chart-title">
-    <div className="panel-heading">
-      <div><div className="eyebrow">PRICE ACTION <span className="muted">/ OBSERVED TICKS</span></div>
-        <h2 id="chart-title">{instrument.replace(/^[^:]+:/, '')} <span className="heading-subtle">intraday</span></h2></div>
-      <div className="segmented" aria-label="Chart timeframe">
-        {(['5m', '15m'] as const).map((value) => <button key={value} type="button" className={timeframe === value ? 'active' : ''} aria-pressed={timeframe === value} onClick={() => setTimeframe(value)}>{value}</button>)}
-      </div>
-    </div>
-    <div className="chart-meta"><span>OBSERVED-TICK CANDLES</span><span>IST · INR</span></div>
-    {error && <p className="inline-warning" role="status">Chart unavailable; retrying. Displayed data may be stale.</p>}
-    {candles === null && !error && <div className="empty-chart">Loading observed candles…</div>}
-    {candles !== null && shown.length === 0 && <div className="empty-chart">No observed candles for today’s session.</div>}
-    {shown.length > 0 && <div className="chart-wrap">
-      <svg viewBox="0 0 760 200" role="img" aria-label={`${timeframe} observed-tick candles for ${instrument}. Latest close ${price(shown[shown.length - 1].close)}.`}>
-        {[16, 54, 92, 130, 168].map((line) => <line key={line} x1="0" x2="700" y1={line} y2={line} className="gridline" />)}
-        {shown.map((candle, index) => {
-          const x = step * index + step / 2;
-          const up = candle.close >= candle.open;
-          const top = y(Math.max(candle.open, candle.close));
-          const bottom = y(Math.min(candle.open, candle.close));
-          return <g key={candle.start} className={up ? 'candle-up' : 'candle-down'}>
-            <line x1={x} x2={x} y1={y(candle.high)} y2={y(candle.low)} />
-            <rect x={x - Math.min(step * 0.3, 5)} y={top} width={Math.min(step * 0.6, 10)} height={Math.max(bottom - top, 1)} />
-          </g>;
-        })}
-        <text x="708" y="20">{price(high)}</text><text x="708" y="170">{price(low)}</text>
-        <text x="0" y="195">{time(shown[0].start)}</text>
-        <text x="700" y="195" textAnchor="end">{time(shown[shown.length - 1].start)}</text>
-      </svg>
-      <div className="chart-footer"><span>LAST CLOSE <strong>{price(shown[shown.length - 1].close)}</strong></span>
-        <span>{shown[shown.length - 1].closed ? 'CLOSED*' : 'FORMING'}</span>
-        <span>{shown.some((candle) => !candle.volumeComplete) ? 'INCOMPLETE VOLUME' : 'VOLUME OBSERVED'}</span></div>
-    </div>}
-    <p className="chart-note">Observed data may contain gaps; late ticks can change closed candles. Not trading-pipeline candles.</p>
-  </section>;
 }
 
 function TickTape({ ticks, instrument }: { ticks: Tick[]; instrument: string }) {
@@ -88,6 +28,21 @@ function TickTape({ ticks, instrument }: { ticks: Tick[]; instrument: string }) 
       </tr>)}</tbody>
     </table>{selected.length === 0 && <p className="table-empty">Waiting for persisted ticks for this instrument.</p>}</div>
   </section>;
+}
+
+/** Chart, decisions and tick tape for one stock; the chart's markers and the timeline share one selection. */
+function StockDetail({ instrument, ticks }: { instrument: string; ticks: Tick[] }) {
+  const [date, setDate] = useState(istToday());
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const state = useTimeline(instrument, date);
+  // The chart shows today's candles, so it only carries today's decisions.
+  const onChart = date === istToday() ? state.timeline : undefined;
+  return <>
+    <ObservedChart instrument={instrument} timeline={onChart} selectedId={selectedId} onSelect={setSelectedId} />
+    <DecisionPanel symbol={instrument} date={date} onDateChange={(d) => { setDate(d); setSelectedId(null); }}
+      state={state} selectedId={selectedId} onSelect={setSelectedId} />
+    <TickTape ticks={ticks} instrument={instrument} />
+  </>;
 }
 
 export function App() {
@@ -152,9 +107,7 @@ export function App() {
               <div className="quote-number"><strong>{price(current?.lastPrice)}</strong><span>LAST PERSISTED PRICE</span></div>
               <div className="quote-mini"><span>BID / ASK</span><strong>{price(current?.depth?.buy[0]?.price)} / {price(current?.depth?.sell[0]?.price)}</strong><small>Spread {current?.depth?.buy[0] && current?.depth?.sell[0] ? price(current.depth.sell[0].price - current.depth.buy[0].price) : '—'}</small></div>
             </div>
-            <ObservedChart key={`chart-${selected}`} instrument={selected} />
-            <TickTape key={`tape-${selected}`} ticks={market.recent} instrument={selected} />
-            <section className="panel decision"><div><div className="eyebrow">PIPELINE INSIGHT</div><h2>Decision context</h2><p>Rule evaluations, signals, risk decisions and order state are not available in this view yet.</p></div><Badge tone="warn">Unavailable</Badge></section>
+            <StockDetail key={`detail-${selected}`} instrument={selected} ticks={market.recent} />
           </> : <section className="panel selection-empty"><div className="empty-icon">⌁</div><h2>No instrument selected</h2><p>Start the collector to see its configured watchlist and select an instrument.</p></section>}
         </div>
       </div>

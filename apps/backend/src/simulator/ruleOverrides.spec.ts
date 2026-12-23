@@ -66,7 +66,7 @@ describe('applyRuleOverrides', () => {
     const keys = overridableRules().map((r) => r.key);
     for (const key of keys) {
       expect(key).toMatch(
-        /^(orb|breakout|pullback|filters|cpr|stop|targets)\.|^regime\.minNiftyMovePct$/,
+        /^(orb|breakout|pullback|filters|cpr|stop|targets|scoring)\.|^regime\.minNiftyMovePct$/,
       );
     }
     expect(keys).toContain('pullback.triggerVolRatio');
@@ -87,6 +87,31 @@ describe('rule experiments', () => {
       { key: 'orb.dayTypeGate', from: 'CPR', to: 'CPR_OR_TREND' },
     ]);
     expect(Object.isFrozen(config.orb)).toBe(true);
+  });
+
+  it('volByTimeOfDay switches the volume basis for that run only', () => {
+    const { config, applied } = applyRuleExperiments(['volByTimeOfDay']);
+    expect(config.volume.basis).toBe('TIME_OF_DAY');
+    expect(rules.volume.basis).toBe('ROLLING_20');
+    expect(applied).toEqual([
+      { key: 'volume.basis', from: 'ROLLING_20', to: 'TIME_OF_DAY' },
+    ]);
+  });
+
+  it('orbLite changes two settings; sidewaysAllSetups one', () => {
+    expect(applyRuleExperiments(['orbLite']).applied).toEqual([
+      { key: 'orb.requireBias', from: 'true', to: 'false' },
+      { key: 'orb.dayTypeGate', from: 'CPR', to: 'OFF' },
+    ]);
+    expect(
+      applyRuleExperiments(['sidewaysAllSetups']).config.regime.sidewaysSetups,
+    ).toBe('ALL');
+    expect(rules.regime.sidewaysSetups).toBe('PULLBACK_ONLY');
+  });
+
+  it('scoring decides only in a run; live it is information only', () => {
+    expect(applyRuleExperiments(['scoring']).config.scoring.mode).toBe('ON');
+    expect(rules.scoring.mode).toBe('SHADOW');
   });
 
   it('rejects unknown experiments and non-string names', () => {

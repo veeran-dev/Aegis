@@ -1,6 +1,7 @@
 import { mkdtemp, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { REFERENCE_DATA_DIR } from '../config/referenceData';
 import {
   FnoUniverse,
   Nifty100CsvUniverse,
@@ -25,6 +26,32 @@ describe('parseConstituentsCsv', () => {
     expect(symbols).toEqual(['NSE:TCS', 'NSE:M&M', 'NSE:BAJAJ-AUTO']);
     expect(sectors['NSE:M&M']).toBe('AUTOMOBILE AND AUTO COMPONENTS');
     expect(sectors['NSE:TCS']).toBe('INFORMATION TECHNOLOGY');
+  });
+
+  it('keeps company names for news matching', () => {
+    const { names } = parseConstituentsCsv(
+      [
+        'Company Name,Industry,Symbol,Series,ISIN Code',
+        '"Mahindra & Mahindra Ltd.",Automobile and Auto Components,M&M,EQ,INE101A01026',
+        'Tata Consultancy Services Ltd.,Information Technology,TCS,EQ,INE467B01029',
+      ].join('\n'),
+    );
+    expect(names).toEqual({
+      'NSE:M&M': 'Mahindra & Mahindra Ltd.',
+      'NSE:TCS': 'Tata Consultancy Services Ltd.',
+    });
+  });
+
+  it('the shipped Nifty 100 file gives every stock a name', async () => {
+    const universe = await Nifty100CsvUniverse.inDirectory(
+      REFERENCE_DATA_DIR,
+      'ind_nifty100list.csv',
+      () => new Date(),
+      100_000,
+    ).load();
+    expect(Object.keys(universe.names ?? {})).toHaveLength(
+      universe.symbols.length,
+    );
   });
 
   it('rejects a file without a Symbol column', () => {

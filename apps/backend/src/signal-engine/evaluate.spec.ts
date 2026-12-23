@@ -3,8 +3,11 @@ import {
   exampleOneInput,
   exampleOneWindow,
   levels,
+  orbInput,
   snapshot5m,
 } from '../../test/factories/signals';
+import { rules } from '../config/rules';
+import type { LevelsSnapshot } from '../types/levels';
 import { evaluateStock } from './evaluate';
 import { SimClock } from '../clock/simClock';
 import {
@@ -335,5 +338,162 @@ describe('evaluateStock layer ordering and skip reasons', () => {
 
     expect(signal?.sizeMultiplier).toBe(0.5);
     expect(evaluation.setupTried).toEqual(['VWAP_PULLBACK']);
+  });
+});
+
+describe('experiments orbLite and sidewaysAllSetups', () => {
+  const withRules = (changes: {
+    requireBias?: boolean;
+    dayTypeGate?: 'CPR' | 'CPR_OR_TREND' | 'OFF';
+    sidewaysSetups?: 'PULLBACK_ONLY' | 'ALL';
+  }) => ({
+    ...rules,
+    orb: {
+      ...rules.orb,
+      ...(changes.requireBias !== undefined
+        ? { requireBias: changes.requireBias }
+        : {}),
+      ...(changes.dayTypeGate ? { dayTypeGate: changes.dayTypeGate } : {}),
+    },
+    regime: {
+      ...rules.regime,
+      ...(changes.sidewaysSetups
+        ? { sidewaysSetups: changes.sidewaysSetups }
+        : {}),
+    },
+  });
+  const orbLite = withRules({ requireBias: false, dayTypeGate: 'OFF' });
+  const orbLiteSideways = withRules({
+    requireBias: false,
+    dayTypeGate: 'OFF',
+    sidewaysSetups: 'ALL',
+  });
+  // A 10:00 close at 503 above an opening range high of 502, stock without a direction.
+  const noDirection = (fields: Partial<Parameters<typeof orbInput>[0]> = {}) =>
+    orbInput({ bias: 'NONE', ...fields });
+
+  it('live rules: a stock without a direction is skipped before any setup', () => {
+    const { evaluation } = evaluateStock(noDirection());
+    expect(evaluation.reason).toBe('bias NONE not tradable in TREND_UP');
+    expect(evaluation.setupTried).toEqual([]);
+  });
+
+  it('ORB-lite: tries ORB alone, on the side of the opening-range break', () => {
+    const { evaluation, signal } = evaluateStock(noDirection(), orbLite);
+    expect(evaluation.setupTried).toEqual(['ORB']);
+    expect(evaluation.results.find((r) => r.id === 'BIAS')).toMatchObject({
+      passed: true,
+      detail: expect.stringContaining(
+        'ORB-lite: BUY from the opening-range break',
+      ),
+    });
+    expect(evaluation.results.find((r) => r.id === 'A1')).toMatchObject({
+      passed: true,
+    });
+    expect(signal?.side).toBe('BUY');
+    expect(signal?.setup).toBe('ORB');
+  });
+
+  it('ORB-lite keeps the regime: no long breakout in a falling market', () => {
+    const { evaluation } = evaluateStock(
+      noDirection({ regime: 'TREND_DOWN' }),
+      orbLite,
+    );
+    expect(evaluation.reason).toBe('bias NONE not tradable in TREND_DOWN');
+  });
+
+  it('ORB-lite skips a stock whose own direction points the other way', () => {
+    // A LONG stock in a falling market breaks down: the regime would allow a
+    // short, but the stock's own direction says up, so ORB-lite stays out.
+    const base = noDirection({ bias: 'LONG', regime: 'TREND_DOWN' });
+    const breakDown = {
+      ...base.snapshot,
+      close: 496,
+      low: 495.8,
+      open: 497.5,
+      vwap: 499,
+    };
+    const { evaluation } = evaluateStock(
+      { ...base, snapshot: breakDown, window: [breakDown] },
+      orbLite,
+    );
+    expect(evaluation.reason).toBe('bias LONG not tradable in TREND_DOWN');
+    expect(evaluation.setupTried).toEqual([]);
+  });
+
+  it('ORB-lite takes a short breakdown for a stock without a direction', () => {
+    const base = noDirection({ regime: 'TREND_DOWN' });
+    const breakDown = {
+      ...base.snapshot,
+      close: 496,
+      low: 495.8,
+      open: 497.5,
+      vwap: 499,
+    };
+    const { evaluation } = evaluateStock(
+      { ...base, snapshot: breakDown, window: [breakDown] },
+      orbLite,
+    );
+    expect(evaluation.setupTried).toEqual(['ORB']);
+    expect(evaluation.results.find((r) => r.id === 'BIAS')?.detail).toContain(
+      'ORB-lite: SELL',
+    );
+  });
+
+  it('ORB-lite only inside the ORB window and only on a break', () => {
+    const inside = noDirection();
+    const noBreak = {
+      ...inside,
+      snapshot: { ...inside.snapshot, close: 501, high: 501.5 },
+      window: [{ ...inside.snapshot, close: 501, high: 501.5 }],
+    };
+    expect(evaluateStock(noBreak, orbLite).evaluation.reason).toBe(
+      'bias NONE not tradable in TREND_UP',
+    );
+    const late = {
+      ...inside,
+      snapshot: { ...inside.snapshot, ts: istAt('11:00:00') },
+      window: [{ ...inside.snapshot, ts: istAt('11:00:00') }],
+    };
+    expect(evaluateStock(late, orbLite).evaluation.reason).toBe(
+      'bias NONE not tradable in TREND_UP',
+    );
+  });
+
+  it('SIDEWAYS: pullback only on live rules; every setup with sidewaysAllSetups', () => {
+    const sideways = orbInput({ regime: 'SIDEWAYS' });
+    expect(evaluateStock(sideways).evaluation.setupTried).toEqual([
+      'VWAP_PULLBACK',
+    ]);
+    const all = evaluateStock(sideways, withRules({ sidewaysSetups: 'ALL' }));
+    expect(all.evaluation.setupTried).toContain('ORB');
+    // Still at the sideways half size.
+    expect(all.signal?.sizeMultiplier).toBe(rules.regime.sidewaysSizeMult);
+  });
+
+  it('ORB-lite on a sideways day needs sidewaysAllSetups', () => {
+    const sideways = noDirection({ regime: 'SIDEWAYS' });
+    expect(evaluateStock(sideways, orbLite).evaluation.setupTried).toEqual([]);
+    expect(
+      evaluateStock(sideways, orbLiteSideways).evaluation.setupTried,
+    ).toEqual(['ORB']);
+  });
+
+  it('day-type gate OFF lets ORB run on a CPR range day', () => {
+    const range = orbInput({
+      levels: {
+        ...(orbInput().levels as LevelsSnapshot),
+        dayType: 'RANGE_LIKELY',
+      },
+    });
+    const live = evaluateStock(range).evaluation.results.find(
+      (r) => r.id === 'A_DAYTYPE',
+    );
+    const off = evaluateStock(
+      range,
+      withRules({ dayTypeGate: 'OFF' }),
+    ).evaluation.results.find((r) => r.id === 'A_DAYTYPE');
+    expect(live?.passed).toBe(false);
+    expect(off?.passed).toBe(true);
   });
 });

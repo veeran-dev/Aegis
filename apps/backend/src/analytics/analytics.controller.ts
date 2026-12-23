@@ -29,6 +29,13 @@ export class AnalyticsController {
     return this.analytics.trades(query);
   }
 
+  /** One stock's decision timeline: ?symbol=NSE:TCS&date=YYYY-MM-DD[&mode=paper]. */
+  @Get('timeline')
+  @Header('Cache-Control', 'no-store')
+  timeline(@Query() query: unknown) {
+    return this.analytics.timeline(query);
+  }
+
   /** Rebuilds one day's trade facts (also runs automatically after the close). */
   @Post('etl')
   @Header('Cache-Control', 'no-store')

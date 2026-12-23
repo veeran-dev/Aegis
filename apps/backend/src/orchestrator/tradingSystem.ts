@@ -68,6 +68,17 @@ import type { SelectionStore } from '../scanner/selectionStore';
 
 /** Everything the trading system needs from the outside world. */
 export interface TradingSystemDeps {
+  /**
+   * Stocks recorded recently (any day in the last week). After the close their
+   * 5m/15m history is topped up to the volume-baseline sessions, so those days
+   * can be replayed with the time-of-day volume ratio.
+   */
+  recentlyRecorded?: () => Promise<string[]>;
+  /**
+   * After a full session only (not on a mid-session stop), once history is
+   * topped up: e.g. the nightly replay comparison. Runs in the background.
+   */
+  afterClose?: (tradeDate: string) => Promise<void>;
   clock: Clock;
   logger: AppLogger;
   mode: TradingMode;
@@ -211,6 +222,9 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     logger,
   });
   const newsBook = new NewsBook();
+  // Starts with the configured watchlist; each day adds the universe (with
+  // company names, which the NSE RSS gives instead of symbols) and the picks.
+  const newsMapper = new SymbolMapper(deps.watchlist);
   const news = deps.news
     ? new NewsService({
         clock,
@@ -218,9 +232,13 @@ export function createTradingSystem(deps: TradingSystemDeps) {
         source: deps.news.source,
         scorer: new NewsScorer(deps.news.llm, clock, logger),
         store: deps.news.store,
-        mapper: new SymbolMapper(deps.watchlist),
+        mapper: newsMapper,
         book: newsBook,
         logger,
+        alert: (level, message) =>
+          hub
+            .forModule('orchestrator')
+            .emit('system.alert', { level, message }),
       })
     : undefined;
   const daySectors = new DaySectors(referenceData.sectors);
@@ -301,7 +319,9 @@ export function createTradingSystem(deps: TradingSystemDeps) {
         });
         // Sectors still come from the universe, for the same-sector filter.
         try {
-          daySectors.setUniverse((await deps.universe.load()).sectors);
+          const universe = await deps.universe.load();
+          daySectors.setUniverse(universe.sectors);
+          newsMapper.add(universe.symbols, universe.names);
         } catch (error) {
           logger.warn('Universe sectors unavailable after resume', {
             reason: error instanceof Error ? error.message : String(error),
@@ -325,6 +345,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
       );
     }
     daySectors.setUniverse(universe.sectors);
+    newsMapper.add(universe.symbols, universe.names);
     if (universe.warning) {
       logger.warn(universe.warning);
       alert.emit('system.alert', { level: 'warn', message: universe.warning });
@@ -342,10 +363,32 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     return selection.selected;
   };
 
+  /**
+   * After the close, when Kite is idle: earlier sessions for stocks recorded
+   * in the last week, for replays. Read-only market history; never throws.
+   */
+  const topUpRecordedHistory = async (): Promise<void> => {
+    if (!deps.recentlyRecorded) return;
+    try {
+      const recorded = await deps.recentlyRecorded();
+      if (recorded.length === 0) return;
+      const results = await loader.ensure(recorded);
+      logger.info('History topped up for replays', {
+        symbols: recorded.length,
+        failed: results.filter((r) => !r.ok).map((r) => r.symbol),
+      });
+    } catch (error) {
+      logger.warn('History top-up for replays failed', {
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
   /** Loads, subscribes and starts processing for `stocks` (today's picks). */
   const activate = async (stocks: readonly string[]): Promise<void> => {
     const held = executor.openSymbols();
     symbols = withIndex([...stocks, ...held]);
+    newsMapper.add([...stocks, ...held]);
     const historyResults = await loader.ensure(symbols);
     const failed = historyResults.filter((r) => !r.ok);
     if (failed.length > 0) {
@@ -390,6 +433,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
       }
     });
     picks = eligible;
+    newsMapper.add(eligible);
     const noSector = eligible.filter((s) => !daySectors.sectorOf(s));
     if (noSector.length > 0) {
       logger.warn('Picks without a sector: the same-sector filter skips them', {
@@ -534,6 +578,15 @@ export function createTradingSystem(deps: TradingSystemDeps) {
       dayStartedAt = undefined;
       if (day && clock.now().getTime() >= sessionFor(day).close.getTime()) {
         await this.repairDay(day);
+        await topUpRecordedHistory();
+        if (deps.afterClose) {
+          const tradeDate = istDate(day);
+          void deps.afterClose(tradeDate).catch((error: unknown) => {
+            logger.error('After-close task failed', {
+              reason: error instanceof Error ? error.message : String(error),
+            });
+          });
+        }
       }
       try {
         await deps.onDayEnded?.();

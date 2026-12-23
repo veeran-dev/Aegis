@@ -1,0 +1,5 @@
+{
+  "name": "orb-lite",
+  "description": "ORB as commonly traded: no stock-direction match, no CPR day-type gate, also on sideways days (half size). Compare with sideways-breakouts to see what ORB-lite itself adds.",
+  "experiments": ["orbLite", "sidewaysAllSetups"]
+}

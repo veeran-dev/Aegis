@@ -13,6 +13,7 @@ const ALLOWED_SECTIONS = [
   'cpr',
   'stop',
   'targets',
+  'scoring',
 ] as const;
 const ALLOWED_KEYS = new Set(['regime.minNiftyMovePct']);
 
@@ -90,12 +91,37 @@ export const RULE_EXPERIMENTS = {
   orbTrendGate: {
     description:
       'ORB may run on a CPR range-likely day when Nifty trends in the trade direction',
-    key: 'orb.dayTypeGate',
-    value: 'CPR_OR_TREND',
+    changes: [{ key: 'orb.dayTypeGate', value: 'CPR_OR_TREND' }],
+  },
+  volByTimeOfDay: {
+    description:
+      'Volume rules (A4, B5, C4, C6) compare each candle with the usual volume of its time slot',
+    changes: [{ key: 'volume.basis', value: 'TIME_OF_DAY' }],
+  },
+  orbLite: {
+    description:
+      'ORB without the stock-direction match (A1) and the CPR day-type gate: the breakout side decides, within the regime',
+    changes: [
+      { key: 'orb.requireBias', value: false },
+      { key: 'orb.dayTypeGate', value: 'OFF' },
+    ],
+  },
+  sidewaysAllSetups: {
+    description:
+      'In a SIDEWAYS regime allow ORB and level breakouts too (not only pullbacks), at the sideways half size',
+    changes: [{ key: 'regime.sidewaysSetups', value: 'ALL' }],
+  },
+  scoring: {
+    description:
+      'Confirmations cost penalty points instead of blocking; trend signals are grouped and capped, and size follows the score',
+    changes: [{ key: 'scoring.mode', value: 'ON' }],
   },
 } as const satisfies Record<
   string,
-  { description: string; key: string; value: string }
+  {
+    description: string;
+    changes: ReadonlyArray<{ key: string; value: string | boolean }>;
+  }
 >;
 
 export type RuleExperiment = keyof typeof RULE_EXPERIMENTS;
@@ -125,12 +151,13 @@ export function applyRuleExperiments(
         ).join(', ')}`,
       );
     }
-    const { key, value } = RULE_EXPERIMENTS[name];
-    const [section, field] = key.split('.');
-    const from = copy[section][field];
-    if (from === value) continue;
-    copy[section][field] = value;
-    applied.push({ key, from: String(from), to: value });
+    for (const { key, value } of RULE_EXPERIMENTS[name].changes) {
+      const [section, field] = key.split('.');
+      const from = copy[section][field];
+      if (from === value) continue;
+      copy[section][field] = value;
+      applied.push({ key, from: String(from), to: String(value) });
+    }
   }
   return { config: deepFreeze(copy) as unknown as RulesConfig, applied };
 }

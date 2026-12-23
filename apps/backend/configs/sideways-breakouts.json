@@ -1,0 +1,5 @@
+{
+  "name": "sideways-breakouts",
+  "description": "On SIDEWAYS Nifty, allow ORB and level breakouts too (not only pullbacks), at the sideways half size.",
+  "experiments": ["sidewaysAllSetups"]
+}

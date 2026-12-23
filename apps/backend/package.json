@@ -26,6 +26,8 @@
     "test:e2e": "jest --config ./test/jest-e2e.json",
     "sim": "ts-node scripts/sim-server.ts",
     "sim:compare": "ts-node scripts/sim-compare.ts",
+    "sim:nightly": "ts-node scripts/sim-nightly.ts",
+    "sim:scorecard": "ts-node scripts/sim-scorecard.ts",
     "scanner:scorecard": "ts-node scripts/scanner-scorecard.ts"
   },
   "dependencies": {

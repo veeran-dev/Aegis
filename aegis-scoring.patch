@@ -1,0 +1,1450 @@
+From cd265565c1ee3d2ac2dc0cbe5d3461ee7ab00cb5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 16:13:55 +0000
+Subject: [PATCH] scoring: penalty scoring with grouped caps and size by score;
+ recorded in shadow mode
+
+Confirmations cost points instead of blocking (experiment and config
+'scoring'). The live rules still decide; each check stores what scoring
+would have done.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AMP4nEuAhCSGgyy5pSk5qY
+---
+ apps/backend/configs/README.md                |   4 +-
+ apps/backend/configs/scoring.json             |   5 +
+ apps/backend/src/analytics/ruleGlossary.ts    |   5 +
+ apps/backend/src/analytics/timeline.spec.ts   |  34 ++
+ apps/backend/src/analytics/timeline.ts        |  16 +-
+ apps/backend/src/config/rules.ts              |  34 ++
+ apps/backend/src/signal-engine/evaluate.ts    |  31 ++
+ .../src/signal-engine/evaluateScored.ts       | 332 ++++++++++++++++++
+ apps/backend/src/signal-engine/ruleGroups.ts  |   1 +
+ .../backend/src/signal-engine/scoring.spec.ts | 297 ++++++++++++++++
+ apps/backend/src/signal-engine/scoring.ts     | 160 +++++++++
+ .../src/signal-engine/setups/breakout.ts      |  18 +-
+ apps/backend/src/signal-engine/setups/orb.ts  |  65 ++--
+ .../src/signal-engine/setups/pullback.ts      |  33 +-
+ .../src/simulator/ruleOverrides.spec.ts       |   7 +-
+ apps/backend/src/simulator/ruleOverrides.ts   |   6 +
+ apps/backend/src/simulator/runConfigs.spec.ts |   1 +
+ apps/backend/src/types/signal.ts              |   2 +
+ docs/rules.md                                 |   2 +
+ docs/user-manual.md                           |  36 +-
+ 20 files changed, 1049 insertions(+), 40 deletions(-)
+ create mode 100644 apps/backend/configs/scoring.json
+ create mode 100644 apps/backend/src/signal-engine/evaluateScored.ts
+ create mode 100644 apps/backend/src/signal-engine/scoring.spec.ts
+ create mode 100644 apps/backend/src/signal-engine/scoring.ts
+
+diff --git a/apps/backend/configs/README.md b/apps/backend/configs/README.md
+index 1ba2249..edb9819 100644
+--- a/apps/backend/configs/README.md
++++ b/apps/backend/configs/README.md
+@@ -15,8 +15,8 @@ and the nightly comparison. It changes nothing live: the live rules stay in
+ 
+ - `experiments`: named switches (see `RULE_EXPERIMENTS` in
+   `src/simulator/ruleOverrides.ts`): `orbTrendGate`, `volByTimeOfDay`, `orbLite`,
+-  `sidewaysAllSetups`.
++  `sidewaysAllSetups`, `scoring`.
+ - `overrides`: numeric thresholds from the allowlist (`orb.*`, `breakout.*`,
+-  `pullback.*`, `filters.*`, `stop.*`, `targets.*`, `regime.minNiftyMovePct`, ...).
++  `pullback.*`, `filters.*`, `stop.*`, `targets.*`, `scoring.*`, `regime.minNiftyMovePct`, ...).
+ - Keep 2-4 configs at a time, and decide them before looking at results: with
+   many configs one always wins by luck.
+diff --git a/apps/backend/configs/scoring.json b/apps/backend/configs/scoring.json
+new file mode 100644
+index 0000000..2b0c74c
+--- /dev/null
++++ b/apps/backend/configs/scoring.json
+@@ -0,0 +1,5 @@
++{
++  "name": "scoring",
++  "description": "Confirmations cost penalty points instead of blocking: skip at 40, half size from 20, trend signals grouped and capped at 25. Safety, setup and risk rules stay pass/fail.",
++  "experiments": ["scoring"]
++}
+diff --git a/apps/backend/src/analytics/ruleGlossary.ts b/apps/backend/src/analytics/ruleGlossary.ts
+index f727e9b..244ba58 100644
+--- a/apps/backend/src/analytics/ruleGlossary.ts
++++ b/apps/backend/src/analytics/ruleGlossary.ts
+@@ -55,6 +55,11 @@ export const RULE_LABELS: Readonly<Record<string, string>> = {
+   F6: 'Already holding a stock in this sector',
+   F7: 'Cooling down after a stop-out',
+   F8: 'Signal candle is a spike',
++  // Penalty scoring
++  REGIME_FIT: 'Nifty not trending in the trade direction',
++  C6_VOL: 'Trigger candle volume too low',
++  SCORE: 'Too many warning signs',
++  SCORE_SHADOW: 'Score (information only)',
+   // Stop and targets (layers 5-6)
+   S1: 'Stop attached',
+   S2: 'Stop could not be placed beyond the structure',
+diff --git a/apps/backend/src/analytics/timeline.spec.ts b/apps/backend/src/analytics/timeline.spec.ts
+index 6753d10..5448af9 100644
+--- a/apps/backend/src/analytics/timeline.spec.ts
++++ b/apps/backend/src/analytics/timeline.spec.ts
+@@ -449,3 +449,37 @@ describe('rule glossary', () => {
+     expect(ruleLabel('Z9')).toBe('Z9');
+   });
+ });
++
++describe('penalty score (shadow mode) in the timeline', () => {
++  const shadow = {
++    id: 'SCORE_SHADOW',
++    passed: true,
++    required: false,
++    detail: 'ORB BUY: 15 points',
++  };
++
++  it('shows the score and keeps scored checks apart from unscored ones', () => {
++    const plain = evaluation('10:00:01', { layer: 2, reason: 'no bias' });
++    const scored = evaluation('10:05:01', {
++      layer: 2,
++      reason: 'no bias',
++      results: [shadow],
++    });
++    const rows = buildTimeline(
++      day({
++        evaluations: [plain, scored],
++        signals: [],
++        risk: [],
++        orders: [],
++        positions: [],
++        stopMoves: [],
++        news: [],
++      }),
++    ).events.filter((e) => e.kind === 'checks');
++    expect(rows).toHaveLength(2);
++    expect(rows[0].details.join()).not.toContain('Score');
++    expect(rows[1].details).toContain(
++      'Score (information only) (ORB BUY: 15 points)',
++    );
++  });
++});
+diff --git a/apps/backend/src/analytics/timeline.ts b/apps/backend/src/analytics/timeline.ts
+index 67130f2..0a9794b 100644
+--- a/apps/backend/src/analytics/timeline.ts
++++ b/apps/backend/src/analytics/timeline.ts
+@@ -291,7 +291,7 @@ function summarise(e: EvaluationRow): {
+     };
+   }
+   if (e.layer === 4 || e.layer === 5 || e.layer === 6) {
+-    const relevant = failed.filter((r) => /^[FST]\d/.test(r.id));
++    const relevant = failed.filter((r) => /^([FST]\d|SCORE$)/.test(r.id));
+     return {
+       key: `L${e.layer}:${relevant.map((r) => r.id).join(',')}`,
+       title: relevant.length
+@@ -314,6 +314,12 @@ function summarise(e: EvaluationRow): {
+   };
+ }
+ 
++/** Shadow mode: what penalty scoring would have decided for this check. */
++const shadowLine = (e: EvaluationRow): string[] =>
++  e.results
++    .filter((r) => r.id === 'SCORE_SHADOW')
++    .map((r) => describeRule(r.id, r.detail));
++
+ function funnelOf(input: TimelineInput): Record<FunnelKey, number> {
+   const funnel = Object.fromEntries(
+     FUNNEL_STAGES.map(([key]) => [key, 0]),
+@@ -431,13 +437,19 @@ export function buildTimeline(input: TimelineInput): StockTimeline {
+         details: [
+           describeRule(rule.id, rule.detail),
+           'every other rule of this setup passed',
++          ...shadowLine(e),
+         ],
+         tone: 'warn',
+         marker: 'near_miss',
+       });
+       continue;
+     }
+-    const { key, title, details } = summarise(e);
++    const summary = summarise(e);
++    const { title } = summary;
++    // Checks where a scored setup fired stay separate from those without one.
++    const shadow = shadowLine(e);
++    const key = shadow.length ? `${summary.key}:scored` : summary.key;
++    const details = [...summary.details, ...shadow];
+     if (run && run.key === key) {
+       run.count = (run.count ?? 1) + 1;
+       run.until = at;
+diff --git a/apps/backend/src/config/rules.ts b/apps/backend/src/config/rules.ts
+index c8b691d..1d81337 100644
+--- a/apps/backend/src/config/rules.ts
++++ b/apps/backend/src/config/rules.ts
+@@ -129,6 +129,40 @@ export const rules = deepFreeze({
+     /** Sessions a slot needs for the time-of-day ratio; fewer falls back to rolling. */
+     minProfileSessions: 5,
+   },
++  /**
++   * Penalty scoring: confirmations cost points instead of blocking the trade.
++   * - 'OFF': not computed.
++   * - 'SHADOW' (live): computed and stored next to each check (SCORE_SHADOW);
++   *   decides nothing.
++   * - 'ON' (experiment scoring): decides the confirmations. Gates, a setup's
++   *   defining event, stops, room, news, sector, cooldown and all of risk.ts
++   *   stay pass/fail.
++   * The points and limits are starting guesses, not tuned values.
++   */
++  scoring: {
++    mode: 'SHADOW' as 'OFF' | 'SHADOW' | 'ON',
++    /** Total points at or above this skip the trade. */
++    skipAt: 40,
++    /** From this total on (below skipAt) a trade is borderline: reduced size. */
++    halfSizeFrom: 20,
++    borderlineSizeMult: 0.5,
++    /** Trend group: one weak trend shows up in all of these, so it is capped. */
++    regimePts: 15,
++    noDirectionPts: 15,
++    vwapEmaPts: 10,
++    trendCap: 25,
++    /** Volume group. "Very low" is below this fraction of what the rule asks. */
++    volumePts: 15,
++    veryLowVolumePts: 25,
++    veryLowVolumeFrac: 0.5,
++    pullbackVolumePts: 10,
++    volumeCap: 25,
++    /** Extended group: RSI, distance from VWAP, distance past the range. */
++    extendedPts: 10,
++    extendedCap: 20,
++    dayTypePts: 10,
++    weakCandlePts: 10,
++  },
+ });
+ 
+ export type RulesConfig = typeof rules;
+diff --git a/apps/backend/src/signal-engine/evaluate.ts b/apps/backend/src/signal-engine/evaluate.ts
+index a2e2a8a..22dfe14 100644
+--- a/apps/backend/src/signal-engine/evaluate.ts
++++ b/apps/backend/src/signal-engine/evaluate.ts
+@@ -18,6 +18,7 @@ import {
+   intersectBias,
+   regimeResult,
+ } from './layers/regime';
++import { evaluateScored, shadowScore } from './evaluateScored';
+ import { runFilters } from './layers/filters';
+ import { computeStop } from './layers/stop';
+ import { computeTargets } from './layers/targets';
+@@ -67,10 +68,40 @@ export interface EvaluationResult {
+  * state -> L0 gates -> L1 regime -> L2 bias -> L3 setups -> L5 stop ->
+  * L6 targets -> L4 filters, and returns the `rule.evaluated` record plus the
+  * signal if every layer passed.
++ *
++ * `scoring.mode` picks the variant: 'ON' uses the penalty-scored rule set;
++ * 'SHADOW' decides with the rules below and only records the score.
+  */
+ export function evaluateStock(
+   input: EvaluationInput,
+   config: RulesConfig = rules,
++): EvaluationResult {
++  if (config.scoring.mode === 'ON') return evaluateScored(input, config);
++  const result = evaluateStrict(input, config);
++  if (config.scoring.mode === 'OFF') return result;
++  const shadow = shadowScore(input, config);
++  if (!shadow) return result;
++  return {
++    ...result,
++    evaluation: {
++      ...result.evaluation,
++      results: [...result.evaluation.results, shadow],
++    },
++    ...(result.signal
++      ? {
++          signal: {
++            ...result.signal,
++            rules: [...result.signal.rules, shadow],
++          },
++        }
++      : {}),
++  };
++}
++
++/** Every required rule must pass (the live rules). */
++function evaluateStrict(
++  input: EvaluationInput,
++  config: RulesConfig,
+ ): EvaluationResult {
+   const { snapshot } = input;
+   const results: RuleResult[] = [];
+diff --git a/apps/backend/src/signal-engine/evaluateScored.ts b/apps/backend/src/signal-engine/evaluateScored.ts
+new file mode 100644
+index 0000000..2388608
+--- /dev/null
++++ b/apps/backend/src/signal-engine/evaluateScored.ts
+@@ -0,0 +1,332 @@
++import type { RulesConfig } from '../config/rules';
++import { directionOf } from '../shared/direction';
++import type { Side } from '../types/core';
++import type { RuleLayer, RuleResult, SetupName, Signal } from '../types/signal';
++import type {
++  Allowed,
++  SetupCandidate,
++  SetupEvaluation,
++  StockContext,
++} from './context';
++import type { EvaluationInput, EvaluationResult } from './evaluate';
++import { runFilters } from './layers/filters';
++import { evaluateGates } from './layers/gates';
++import { allowedDirections, regimeResult } from './layers/regime';
++import { computeStop } from './layers/stop';
++import { computeTargets } from './layers/targets';
++import { failedRequired, fmt, rule } from './rule';
++import { scorePenalties, soften } from './scoring';
++import { evaluateBreakout } from './setups/breakout';
++import { evaluateOrb } from './setups/orb';
++import { evaluatePullback } from './setups/pullback';
++import { roundToTick } from './tick';
++import { volumeRatio } from './volumeRatio';
++
++const FIVE_MINUTES_MS = 5 * 60_000;
++
++/** A setup that fired, taken through stop, targets, filters and the score. */
++interface Assessed {
++  layer: RuleLayer;
++  penalty: number;
++  /** Why it was refused; undefined when it may trade. */
++  reason?: string;
++  signal?: Signal;
++  rank?: number;
++}
++
++const ids = (results: readonly RuleResult[]) =>
++  failedRequired(results)
++    .map((r) => r.id)
++    .join(',');
++
++/**
++ * The rule set with penalty scoring on (config `scoring.mode: 'ON'`).
++ *
++ * Same layers as `evaluateStock`, with three differences:
++ * - the confirmations in SCORED_RULES cost points instead of blocking;
++ * - a sideways Nifty and a stock without a direction are penalties, so every
++ *   setup and both allowed sides are tried. A trade against the Nifty trend or
++ *   against the stock's own direction is still never taken;
++ * - every setup that fires is assessed, and the one with the fewest penalty
++ *   points trades: full size when clean, reduced size when borderline.
++ */
++export function evaluateScored(
++  input: EvaluationInput,
++  config: RulesConfig,
++): EvaluationResult {
++  const { snapshot, levels, regime } = input;
++  const results: RuleResult[] = [];
++  const setupTried: SetupName[] = [];
++
++  const skip = (layer: RuleLayer, reason: string): EvaluationResult => ({
++    evaluation: {
++      symbol: input.symbol,
++      ts: snapshot.ts,
++      layer,
++      ...(regime ? { regime } : {}),
++      bias: input.bias,
++      setupTried,
++      results,
++      outcome: 'SKIPPED',
++      reason,
++    },
++  });
++
++  if (snapshot.dirty) return skip(0, 'dirty snapshot, evaluation skipped');
++  if (input.machineState !== 'IDLE') {
++    return skip(0, `symbol state ${input.machineState}`);
++  }
++  if (!levels) return skip(0, 'levels missing');
++
++  const gates = evaluateGates({ ...input.gates, now: snapshot.ts }, config);
++  results.push(...gates.results);
++  if (!gates.ok) return skip(0, `gates failed: ${ids(gates.results)}`);
++
++  if (!regime) {
++    results.push(rule('R1', false, 'Nifty regime not available yet'));
++    return skip(1, 'Nifty regime unavailable');
++  }
++  // Sideways is a penalty here, so it does not limit which setups may run.
++  const allowed: Allowed = allowedDirections(regime, input.newsScore, {
++    ...config,
++    regime: { ...config.regime, sidewaysSetups: 'ALL' },
++  });
++  results.push(regimeResult(regime, allowed));
++
++  const sides = (['BUY', 'SELL'] as const).filter(
++    (side) =>
++      (side === 'BUY' ? allowed.long : allowed.short) &&
++      (input.bias === 'NONE' || input.bias === directionOf(side).bias),
++  );
++  results.push(
++    rule(
++      'BIAS',
++      sides.length > 0,
++      `bias ${input.bias}; sides to check: ${sides.join(', ') || 'none'}`,
++    ),
++  );
++  if (sides.length === 0) {
++    return skip(2, `bias ${input.bias} not tradable in ${regime}`);
++  }
++
++  const ctx: StockContext = {
++    symbol: input.symbol,
++    now: snapshot.ts,
++    candle: snapshot,
++    window: input.window,
++    levels,
++    tickSize: input.tickSize,
++    newsScore: input.newsScore,
++    bias: input.bias,
++    regime,
++    allowed,
++  };
++  const setups: Array<[SetupName, (side: Side) => SetupEvaluation]> = [
++    [
++      'LEVEL_BREAKOUT',
++      (side) => evaluateBreakout(ctx, side, { lunch: gates.lunch }, config),
++    ],
++    ['ORB', (side) => evaluateOrb(ctx, side, config)],
++    ['VWAP_PULLBACK', (side) => evaluatePullback(ctx, side, config)],
++  ];
++
++  const assess = (
++    candidate: SetupCandidate,
++    setupResults: readonly RuleResult[],
++  ): Assessed => {
++    const { side } = candidate;
++    const dir = directionOf(side);
++    const own: RuleResult[] = soften(
++      [
++        rule(
++          'REGIME_FIT',
++          regime === (side === 'BUY' ? 'TREND_UP' : 'TREND_DOWN'),
++          `Nifty ${regime} for a ${side}`,
++        ),
++      ],
++      config,
++    );
++    const finish = (
++      layer: RuleLayer,
++      reason: string | undefined,
++      extra: Partial<Assessed> = {},
++    ): Assessed => {
++      const score = scorePenalties([...setupResults, ...own], config);
++      const size = Math.min(allowed.sizeMultiplier, score.sizeMultiplier);
++      const verdict = reason
++        ? `not traded: ${reason}`
++        : score.passed
++        ? `trade at size x${fmt(size)}`
++        : 'skip';
++      own.push({
++        ...rule(
++          'SCORE',
++          score.passed,
++          `${candidate.setup} ${side}: ${fmt(score.total)} points (skip at ${
++            config.scoring.skipAt
++          }): ${score.breakdown}; ${verdict}`,
++        ),
++        penalty: score.total,
++      });
++      results.push(...own);
++      return {
++        layer,
++        penalty: score.total,
++        ...(reason
++          ? { reason }
++          : score.passed
++          ? {}
++          : { reason: 'too many warning signs' }),
++        ...extra,
++      };
++    };
++
++    const entry = roundToTick(candidate.entry, input.tickSize);
++    const stop = computeStop(
++      dir,
++      entry,
++      candidate.structureStop,
++      snapshot.atr14,
++      input.tickSize,
++      candidate.stopBuffer === undefined
++        ? {}
++        : { buffer: candidate.stopBuffer },
++      config,
++    );
++    own.push(...stop.results);
++    if (!stop.ok) return finish(5, `stop rejected: ${ids(stop.results)}`);
++
++    const targets = computeTargets(
++      dir,
++      entry,
++      stop.risk,
++      levels.zones,
++      snapshot.atr14,
++      input.tickSize,
++      config,
++    );
++    own.push(...targets.results);
++
++    const filters = soften(
++      runFilters(
++        {
++          ctx,
++          dir,
++          entry,
++          risk: stop.risk,
++          sector: input.sector,
++          openSectors: input.openSectors,
++          candlesSinceStopOut: input.candlesSinceStopOut,
++        },
++        config,
++      ),
++      config,
++    );
++    own.push(...filters);
++    if (failedRequired(filters).length > 0) {
++      return finish(4, `filters failed: ${ids(filters)}`);
++    }
++
++    const outcome = finish(4, undefined);
++    if (outcome.reason) return outcome;
++    const score = scorePenalties([...setupResults, ...own], config);
++    const roomR = dir.distance(targets.t2, entry) / stop.risk;
++    return {
++      ...outcome,
++      // Cleaner candidates rank first among otherwise equal ones.
++      rank:
++        volumeRatio(snapshot, config).value *
++        roomR *
++        (1 + Math.abs(input.newsScore)) *
++        (1 - Math.min(outcome.penalty, 100) / 100),
++      signal: {
++        id: '',
++        symbol: input.symbol,
++        side,
++        setup: candidate.setup,
++        entryType: candidate.entryType,
++        entry,
++        stopLoss: stop.stop,
++        riskPerShare: stop.risk,
++        t1: targets.t1,
++        t2: targets.t2,
++        // Never larger than the regime or news exception allows.
++        sizeMultiplier: Math.min(allowed.sizeMultiplier, score.sizeMultiplier),
++        validUntil: new Date(
++          snapshot.ts.getTime() + candidate.validCandles * FIVE_MINUTES_MS,
++        ),
++        newsScore: input.newsScore,
++        regime,
++        rules: [...gates.results, ...results.slice(shared, shared + 2)]
++          .concat(setupResults)
++          .concat(own),
++        rulesVersion: `${config.version}+scoring`,
++        createdAt: input.createdAt,
++      },
++    };
++  };
++  // R1 and BIAS sit right after the gates.
++  const shared = gates.results.length;
++
++  const assessed: Assessed[] = [];
++  for (const [name, evaluate] of setups) {
++    if (gates.lunch && name !== 'VWAP_PULLBACK') continue;
++    setupTried.push(name);
++    for (const side of sides) {
++      const evaluation = evaluate(side);
++      results.push(...evaluation.results);
++      if (evaluation.candidate) {
++        assessed.push(assess(evaluation.candidate, evaluation.results));
++      }
++    }
++  }
++  if (assessed.length === 0) return skip(3, 'no setup fired');
++
++  // Fewest penalty points first; ties keep the setup priority order.
++  const byPenalty = [...assessed].sort((a, b) => a.penalty - b.penalty);
++  const best = byPenalty.find((a) => a.signal !== undefined);
++  if (!best?.signal) {
++    return skip(byPenalty[0].layer, byPenalty[0].reason ?? 'not tradable');
++  }
++  return {
++    evaluation: {
++      symbol: input.symbol,
++      ts: snapshot.ts,
++      layer: 4,
++      regime,
++      bias: input.bias,
++      setupTried,
++      results,
++      outcome: 'SIGNAL',
++    },
++    signal: { ...best.signal, id: input.newId() },
++    score: best.rank ?? 0,
++  };
++}
++
++/**
++ * Shadow mode: what scoring would have decided for this check, as one
++ * informational row. Undefined when no setup fired. Never affects a decision.
++ */
++export function shadowScore(
++  input: EvaluationInput,
++  config: RulesConfig,
++): RuleResult | undefined {
++  const { evaluation, signal } = evaluateScored(
++    { ...input, newId: () => 'shadow' },
++    { ...config, scoring: { ...config.scoring, mode: 'ON' } },
++  );
++  const rows = (signal?.rules ?? evaluation.results).filter(
++    (r) => r.id === 'SCORE',
++  );
++  if (rows.length === 0) return undefined;
++  const best = rows.reduce((a, b) =>
++    (b.penalty ?? 0) < (a.penalty ?? 0) ? b : a,
++  );
++  return {
++    ...best,
++    id: 'SCORE_SHADOW',
++    passed: signal !== undefined,
++    required: false,
++  };
++}
+diff --git a/apps/backend/src/signal-engine/ruleGroups.ts b/apps/backend/src/signal-engine/ruleGroups.ts
+index 0d75511..7bfb8cb 100644
+--- a/apps/backend/src/signal-engine/ruleGroups.ts
++++ b/apps/backend/src/signal-engine/ruleGroups.ts
+@@ -8,6 +8,7 @@ export const SETUP_OF: ReadonlyArray<readonly [RegExp, string]> = [
+   [/^B(\d|_)/, 'LEVEL_BREAKOUT'],
+   [/^C(\d|_)/, 'VWAP_PULLBACK'],
+   [/^F\d/, 'FILTERS'],
++  [/^SCORE$/, 'FILTERS'],
+ ];
+ 
+ /** Preconditions that only say "not this setup's time": not a near miss. */
+diff --git a/apps/backend/src/signal-engine/scoring.spec.ts b/apps/backend/src/signal-engine/scoring.spec.ts
+new file mode 100644
+index 0000000..526ecb2
+--- /dev/null
++++ b/apps/backend/src/signal-engine/scoring.spec.ts
+@@ -0,0 +1,297 @@
++import {
++  breakoutInput,
++  exampleOneInput,
++  mirrorInput,
++  orbInput,
++  requireLevels,
++} from '../../test/factories/signals';
++import { rules, type RulesConfig } from '../config/rules';
++import type { RuleResult } from '../types/signal';
++import { evaluateStock, type EvaluationInput } from './evaluate';
++import { SCORED_RULES, scorePenalties, soften } from './scoring';
++
++const withMode = (
++  mode: 'OFF' | 'SHADOW' | 'ON',
++  changes: Partial<RulesConfig['scoring']> = {},
++): RulesConfig => ({
++  ...rules,
++  scoring: { ...rules.scoring, ...changes, mode },
++});
++const ON = withMode('ON');
++const OFF = withMode('OFF');
++
++const failed = (id: string): RuleResult => ({
++  id,
++  passed: false,
++  required: true,
++  detail: '',
++});
++const scoreOf = (...ids: string[]) =>
++  scorePenalties(soften(ids.map(failed), ON), ON);
++
++/** The same input with fields of the evaluated candle changed. */
++const withCandle = (
++  input: EvaluationInput,
++  fields: Partial<EvaluationInput['snapshot']>,
++): EvaluationInput => {
++  const snapshot = { ...input.snapshot, ...fields };
++  return {
++    ...input,
++    snapshot,
++    window: [...input.window.slice(0, -1), snapshot],
++  };
++};
++const rowsOf = (results: readonly RuleResult[], id: string) =>
++  results.filter((r) => r.id === id);
++
++describe('scorePenalties', () => {
++  it('no warning signs: 0 points, full size', () => {
++    expect(scorePenalties([], ON)).toMatchObject({
++      total: 0,
++      passed: true,
++      sizeMultiplier: 1,
++    });
++  });
++
++  it('counts one weak trend once: the trend group is capped', () => {
++    const s = scoreOf('REGIME_FIT', 'A1', 'A5');
++    expect(s.total).toBe(rules.scoring.trendCap);
++    expect(s.breakdown).toContain('capped');
++    expect(s.passed).toBe(true);
++  });
++
++  it('caps every capped group and adds different groups together', () => {
++    expect(scoreOf('A4', 'C4', 'B5').total).toBe(rules.scoring.volumeCap);
++    expect(scoreOf('A6', 'F1', 'F3').total).toBe(rules.scoring.extendedCap);
++    expect(scoreOf('A4', 'A_DAYTYPE').total).toBe(25);
++  });
++
++  it('boundaries: half size from halfSizeFrom, skip at skipAt', () => {
++    const at = (total: number) =>
++      scorePenalties([{ ...failed('B6'), penalty: total }], ON);
++    expect(at(19)).toMatchObject({ passed: true, sizeMultiplier: 1 });
++    expect(at(20)).toMatchObject({ passed: true, sizeMultiplier: 0.5 });
++    expect(at(39)).toMatchObject({ passed: true, sizeMultiplier: 0.5 });
++    expect(at(40).passed).toBe(false);
++  });
++});
++
++describe('soften', () => {
++  it('leaves results alone unless scoring is on', () => {
++    const results = [failed('A4')];
++    expect(soften(results, OFF)).toBe(results);
++    expect(soften(results, withMode('SHADOW'))).toBe(results);
++  });
++
++  it('never softens a safety, defining-event, stop or room rule', () => {
++    for (const id of [
++      ...['G1', 'G2', 'G3', 'G4', 'G6', 'G7', 'G8', 'R1', 'BIAS'],
++      ...['A_WINDOW', 'A_GAP', 'A2', 'A3', 'B_WINDOW', 'B_LUNCH'],
++      ...['B2', 'B3', 'B4', 'C_WINDOW', 'C1_TREND', 'C2', 'C3', 'C5', 'C6'],
++      ...['F2', 'F4', 'F6', 'F7', 'F8', 'S1', 'S2', 'S4'],
++    ]) {
++      expect(SCORED_RULES[id]).toBeUndefined();
++      expect(soften([failed(id)], ON)[0]).toEqual(failed(id));
++    }
++  });
++});
++
++describe('evaluateStock with scoring ON', () => {
++  it.each([
++    ['ORB', orbInput()],
++    ['LEVEL_BREAKOUT', breakoutInput()],
++    ['VWAP_PULLBACK', exampleOneInput()],
++  ])('a clean %s trades exactly as under the live rules', (setup, input) => {
++    const live = evaluateStock(input, OFF).signal;
++    const scored = evaluateStock(input, ON).signal;
++    expect(live?.setup).toBe(setup);
++    expect(scored).toMatchObject({
++      setup,
++      side: live?.side,
++      entry: live?.entry,
++      stopLoss: live?.stopLoss,
++      t1: live?.t1,
++      t2: live?.t2,
++      sizeMultiplier: 1,
++      rulesVersion: 'v1+scoring',
++    });
++  });
++
++  it('one small weakness (low volume) still trades at full size', () => {
++    const input = withCandle(orbInput(), { volRatio: 1.0 });
++    expect(evaluateStock(input, OFF).signal).toBeUndefined();
++    const { signal } = evaluateStock(input, ON);
++    expect(signal).toMatchObject({ setup: 'ORB', sizeMultiplier: 1 });
++    expect(signal?.rules.find((r) => r.id === 'SCORE')).toMatchObject({
++      passed: true,
++      penalty: 15,
++      detail: expect.stringContaining('volume 15 (low volume 15)'),
++    });
++  });
++
++  it('very low volume costs more: borderline, half size', () => {
++    // Asks for 1.5: 0.75 is the boundary (not very low), 0.74 is below it.
++    const at = (volRatio: number) =>
++      evaluateStock(withCandle(orbInput(), { volRatio }), ON).signal;
++    expect(at(0.75)?.sizeMultiplier).toBe(1);
++    expect(at(0.74)?.sizeMultiplier).toBe(0.5);
++  });
++
++  it('candidate A: sideways Nifty and low volume, 30 points, half size', () => {
++    const { signal } = evaluateStock(
++      withCandle(orbInput({ regime: 'SIDEWAYS' }), { volRatio: 0.9 }),
++      ON,
++    );
++    expect(signal?.sizeMultiplier).toBe(0.5);
++    expect(signal?.rules.find((r) => r.id === 'SCORE')?.penalty).toBe(30);
++  });
++
++  it('candidate B: weaknesses in several groups, skipped with a breakdown', () => {
++    const base = orbInput({ regime: 'SIDEWAYS', bias: 'NONE' });
++    const { signal, evaluation } = evaluateStock(
++      withCandle(
++        {
++          ...base,
++          levels: { ...requireLevels(base), dayType: 'RANGE_LIKELY' },
++        },
++        { volRatio: 0.9 },
++      ),
++      ON,
++    );
++    expect(signal).toBeUndefined();
++    expect(evaluation).toMatchObject({
++      outcome: 'SKIPPED',
++      layer: 4,
++      reason: 'too many warning signs',
++    });
++    const [score] = rowsOf(evaluation.results, 'SCORE');
++    // trend 25 (15 + 15 capped) + volume 15 + day type 10
++    expect(score).toMatchObject({ passed: false, penalty: 50 });
++    expect(score.detail).toContain('capped');
++  });
++
++  it('a sideways day never trades above the sideways size', () => {
++    const { signal } = evaluateStock(orbInput({ regime: 'SIDEWAYS' }), ON);
++    expect(signal?.rules.find((r) => r.id === 'SCORE')?.penalty).toBe(15);
++    expect(signal?.sizeMultiplier).toBe(rules.regime.sidewaysSizeMult);
++  });
++
++  it('never trades against the Nifty trend or the stock direction', () => {
++    for (const input of [
++      orbInput({ regime: 'TREND_DOWN' }),
++      orbInput({ regime: 'TREND_DOWN', bias: 'NONE' }),
++      orbInput({ regime: 'SIDEWAYS', bias: 'SHORT' }),
++    ]) {
++      expect(evaluateStock(input, ON).signal).toBeUndefined();
++    }
++  });
++
++  it('keeps the hard rules hard', () => {
++    const base = orbInput();
++    const gates = (g: Partial<EvaluationInput['gates']>) => ({
++      ...base,
++      gates: { ...base.gates, ...g },
++    });
++    const blocked: Array<[string, EvaluationInput]> = [
++      ['kill switch', gates({ killSwitch: true })],
++      ['feed', gates({ feed: undefined })],
++      ['trade limit', gates({ tradesToday: 5 })],
++      ['shock pause', gates({ niftyShockActive: true })],
++      ['no break', withCandle(base, { close: 501.9 })],
++      ['news against', { ...base, newsScore: -0.3 }],
++      ['stop-out cooldown', { ...base, candlesSinceStopOut: 1 }],
++      [
++        'sector already held',
++        { ...base, sector: 'IT', openSectors: new Set(['IT']) },
++      ],
++      [
++        'no room to the next level',
++        { ...base, levels: { ...requireLevels(base), zones: [488, 506] } },
++      ],
++      ['stop too wide', withCandle(base, { atr14: 1 })],
++    ];
++    for (const [why, input] of blocked) {
++      expect([why, evaluateStock(input, ON).signal]).toEqual([why, undefined]);
++    }
++  });
++
++  it('scores the pullback trigger volume, but the trigger candle is required', () => {
++    const quiet = withCandle(exampleOneInput(), { volRatio: 1.0 });
++    expect(evaluateStock(quiet, OFF).signal).toBeUndefined();
++    const { signal } = evaluateStock(quiet, ON);
++    expect(signal?.setup).toBe('VWAP_PULLBACK');
++    expect(signal?.rules.find((r) => r.id === 'C6_VOL')?.penalty).toBe(15);
++
++    const red = withCandle(exampleOneInput(), { close: 498.95 });
++    expect(evaluateStock(red, ON).signal).toBeUndefined();
++  });
++
++  it('is symmetric for shorts and deterministic', () => {
++    const input = withCandle(orbInput({ regime: 'SIDEWAYS', bias: 'NONE' }), {
++      volRatio: 1.6,
++    });
++    const long = evaluateStock(input, ON);
++    const short = evaluateStock(mirrorInput(input), ON);
++    expect(long.signal?.side).toBe('BUY');
++    expect(short.signal?.side).toBe('SELL');
++    expect(short.signal?.sizeMultiplier).toBe(long.signal?.sizeMultiplier);
++    expect(evaluateStock(input, ON)).toEqual(long);
++  });
++});
++
++describe('scoring in SHADOW mode (live)', () => {
++  const inputs: EvaluationInput[] = [];
++  for (const base of [orbInput(), breakoutInput(), exampleOneInput()]) {
++    for (const regime of ['TREND_UP', 'TREND_DOWN', 'SIDEWAYS'] as const) {
++      for (const bias of ['LONG', 'SHORT', 'NONE'] as const) {
++        for (const volRatio of [0.3, 1.0, 2.0]) {
++          inputs.push(withCandle({ ...base, regime, bias }, { volRatio }));
++        }
++      }
++    }
++  }
++
++  it('never changes a decision: only adds the SCORE_SHADOW row', () => {
++    let shadows = 0;
++    const strip = (r: ReturnType<typeof evaluateStock>) => ({
++      ...r,
++      evaluation: {
++        ...r.evaluation,
++        results: r.evaluation.results.filter((x) => x.id !== 'SCORE_SHADOW'),
++      },
++      ...(r.signal
++        ? {
++            signal: {
++              ...r.signal,
++              rules: r.signal.rules.filter((x) => x.id !== 'SCORE_SHADOW'),
++            },
++          }
++        : {}),
++    });
++    for (const input of inputs) {
++      const shadow = evaluateStock(input);
++      shadows += rowsOf(shadow.evaluation.results, 'SCORE_SHADOW').length;
++      expect(strip(shadow)).toEqual(evaluateStock(input, OFF));
++    }
++    expect(shadows).toBeGreaterThan(10);
++  });
++
++  it('records what scoring would have done, without taking a signal id', () => {
++    const newId = jest.fn(() => 'sig-1');
++    const input = {
++      ...withCandle(orbInput(), { volRatio: 1.0 }),
++      newId,
++    };
++    const { evaluation, signal } = evaluateStock(input);
++    expect(signal).toBeUndefined();
++    expect(newId).not.toHaveBeenCalled();
++    expect(rowsOf(evaluation.results, 'SCORE_SHADOW')).toEqual([
++      expect.objectContaining({
++        passed: true,
++        required: false,
++        penalty: 15,
++        detail: expect.stringContaining('trade at size x1'),
++      }),
++    ]);
++  });
++});
+diff --git a/apps/backend/src/signal-engine/scoring.ts b/apps/backend/src/signal-engine/scoring.ts
+new file mode 100644
+index 0000000..f3116d6
+--- /dev/null
++++ b/apps/backend/src/signal-engine/scoring.ts
+@@ -0,0 +1,160 @@
++import type { RulesConfig } from '../config/rules';
++import type { RuleResult } from '../types/signal';
++import { fmt } from './rule';
++
++/**
++ * Penalty scoring (config `scoring`): confirmations add penalty points instead
++ * of blocking the trade. Only the rules listed here are ever scored. Every
++ * other rule stays pass/fail: gates, a setup's defining event, stops, room,
++ * news, sector, cooldown, and everything in the risk manager.
++ */
++export type PenaltyGroup =
++  | 'TREND'
++  | 'VOLUME'
++  | 'EXTENDED'
++  | 'DAY_TYPE'
++  | 'CANDLE';
++
++type PointsKey =
++  | 'regimePts'
++  | 'noDirectionPts'
++  | 'vwapEmaPts'
++  | 'dayTypePts'
++  | 'volumePts'
++  | 'pullbackVolumePts'
++  | 'extendedPts'
++  | 'weakCandlePts';
++
++interface ScoredRule {
++  group: PenaltyGroup;
++  points: PointsKey;
++  label: string;
++}
++
++const NO_DIRECTION: ScoredRule = {
++  group: 'TREND',
++  points: 'noDirectionPts',
++  label: 'stock has no direction',
++};
++const VOLUME: ScoredRule = {
++  group: 'VOLUME',
++  points: 'volumePts',
++  label: 'low volume',
++};
++
++/** The rules that become penalties, by rule id. */
++export const SCORED_RULES: Readonly<Record<string, ScoredRule>> = {
++  REGIME_FIT: {
++    group: 'TREND',
++    points: 'regimePts',
++    label: 'Nifty not trending this way',
++  },
++  A1: NO_DIRECTION,
++  B1: NO_DIRECTION,
++  C1: NO_DIRECTION,
++  A5: { group: 'TREND', points: 'vwapEmaPts', label: 'wrong side of VWAP' },
++  B7: { group: 'TREND', points: 'vwapEmaPts', label: 'VWAP/EMAs not aligned' },
++  A_DAYTYPE: {
++    group: 'DAY_TYPE',
++    points: 'dayTypePts',
++    label: 'CPR says range day',
++  },
++  A4: VOLUME,
++  B5: VOLUME,
++  C6_VOL: VOLUME,
++  C4: {
++    group: 'VOLUME',
++    points: 'pullbackVolumePts',
++    label: 'pullback volume high',
++  },
++  A6: { group: 'EXTENDED', points: 'extendedPts', label: 'far past the range' },
++  C7: { group: 'EXTENDED', points: 'extendedPts', label: 'RSI out of range' },
++  F1: { group: 'EXTENDED', points: 'extendedPts', label: 'RSI stretched' },
++  F3: { group: 'EXTENDED', points: 'extendedPts', label: 'far from VWAP' },
++  B6: { group: 'CANDLE', points: 'weakCandlePts', label: 'small candle body' },
++};
++
++export const scoringOn = (config: RulesConfig): boolean =>
++  config.scoring.mode === 'ON';
++
++/**
++ * With scoring on, turns failed scored rules into penalties: no longer
++ * required, with their points attached. Otherwise returns `results` unchanged.
++ * `veryLowVolume` lists volume rules that failed by a wide margin.
++ */
++export function soften(
++  results: RuleResult[],
++  config: RulesConfig,
++  veryLowVolume: readonly string[] = [],
++): RuleResult[] {
++  if (!scoringOn(config)) return results;
++  return results.map((r) => {
++    const scored = SCORED_RULES[r.id];
++    if (!scored) return r;
++    if (r.passed) return { ...r, required: false };
++    const points = veryLowVolume.includes(r.id)
++      ? config.scoring.veryLowVolumePts
++      : config.scoring[scored.points];
++    return { ...r, required: false, penalty: points };
++  });
++}
++
++/** True when volume is below `veryLowVolumeFrac` of what the rule asks for. */
++export const isVeryLowVolume = (
++  value: number,
++  needed: number,
++  config: RulesConfig,
++): boolean => !(value >= config.scoring.veryLowVolumeFrac * needed);
++
++export interface PenaltyScore {
++  total: number;
++  /** Total below `skipAt`. */
++  passed: boolean;
++  /** 1 for a clean candidate, `borderlineSizeMult` for a borderline one. */
++  sizeMultiplier: number;
++  /** e.g. "trend 25 (sideways 15 + no direction 15, capped); volume 15 (...)". */
++  breakdown: string;
++}
++
++const groupCap = (group: PenaltyGroup, config: RulesConfig): number => {
++  const s = config.scoring;
++  if (group === 'TREND') return s.trendCap;
++  if (group === 'VOLUME') return s.volumeCap;
++  if (group === 'EXTENDED') return s.extendedCap;
++  return Number.POSITIVE_INFINITY;
++};
++
++/** Adds up one candidate's penalties, each group limited to its cap. */
++export function scorePenalties(
++  results: readonly RuleResult[],
++  config: RulesConfig,
++): PenaltyScore {
++  const groups = new Map<PenaltyGroup, Array<[string, number]>>();
++  for (const r of results) {
++    const scored = SCORED_RULES[r.id];
++    if (!scored || !r.penalty) continue;
++    groups.set(scored.group, [
++      ...(groups.get(scored.group) ?? []),
++      [scored.label, r.penalty],
++    ]);
++  }
++  let total = 0;
++  const parts: string[] = [];
++  for (const [group, items] of groups) {
++    const sum = items.reduce((n, [, points]) => n + points, 0);
++    const counted = Math.min(sum, groupCap(group, config));
++    total += counted;
++    parts.push(
++      `${group.toLowerCase().replace('_', ' ')} ${fmt(counted)} (${items
++        .map(([label, points]) => `${label} ${fmt(points)}`)
++        .join(' + ')}${counted < sum ? ', capped' : ''})`,
++    );
++  }
++  const s = config.scoring;
++  return {
++    total,
++    passed: total < s.skipAt,
++    sizeMultiplier: total >= s.halfSizeFrom ? s.borderlineSizeMult : 1,
++    breakdown: parts.join('; ') || 'no warning signs',
++  };
++}
+diff --git a/apps/backend/src/signal-engine/setups/breakout.ts b/apps/backend/src/signal-engine/setups/breakout.ts
+index 20cb5b0..bbd9b02 100644
+--- a/apps/backend/src/signal-engine/setups/breakout.ts
++++ b/apps/backend/src/signal-engine/setups/breakout.ts
+@@ -4,6 +4,7 @@ import type { Side } from '../../types/core';
+ import type { RuleResult } from '../../types/signal';
+ import type { SetupEvaluation, StockContext } from '../context';
+ import { failedRequired, fmt, rule } from '../rule';
++import { isVeryLowVolume, soften } from '../scoring';
+ import { roundToTick } from '../tick';
+ import { directionOf, type Direction } from '../../shared/direction';
+ import { volumeRatio } from '../volumeRatio';
+@@ -77,8 +78,7 @@ export function evaluateBreakout(
+   const closedBeyond = earlier.some((x) => dir.beyond(x.close, level));
+   const triggerPrice = dir.shift(level, config.breakout.closeBeyondAtr * atr5);
+ 
+-  const results: RuleResult[] = [
+-    ...preconditions,
++  const checks: RuleResult[] = [
+     rule('B1', ctx.bias === dir.bias, `bias ${ctx.bias}, need ${dir.bias}`),
+     rule('B2', true, `key level ${fmt(level)}`),
+     rule(
+@@ -111,6 +111,20 @@ export function evaluateBreakout(
+       )}`,
+     ),
+   ];
++  const results = [
++    ...preconditions,
++    ...soften(
++      checks,
++      config,
++      isVeryLowVolume(
++        volumeRatio(c, config).value,
++        config.breakout.minVolRatio,
++        config,
++      )
++        ? ['B5']
++        : [],
++    ),
++  ];
+   if (failedRequired(results).length > 0) {
+     return { setup: 'LEVEL_BREAKOUT', eligible: true, results };
+   }
+diff --git a/apps/backend/src/signal-engine/setups/orb.ts b/apps/backend/src/signal-engine/setups/orb.ts
+index d02fe56..66f6f3d 100644
+--- a/apps/backend/src/signal-engine/setups/orb.ts
++++ b/apps/backend/src/signal-engine/setups/orb.ts
+@@ -4,6 +4,7 @@ import type { Side } from '../../types/core';
+ import type { RuleResult } from '../../types/signal';
+ import type { SetupEvaluation, StockContext } from '../context';
+ import { failedRequired, fmt, rule } from '../rule';
++import { isVeryLowVolume, soften } from '../scoring';
+ import { roundToTick } from '../tick';
+ import { directionOf } from '../../shared/direction';
+ import { volumeRatio } from '../volumeRatio';
+@@ -23,30 +24,35 @@ export function evaluateOrb(
+   const { levels } = ctx;
+   const minutes = istMinutesOfDay(ctx.now);
+ 
+-  const preconditions: RuleResult[] = [
+-    rule(
+-      'A_WINDOW',
+-      minutes >= parseHhmm(config.time.orbStart) &&
+-        minutes <= parseHhmm(config.time.orbEnd),
+-      `ORB window ${config.time.orbStart}-${config.time.orbEnd}`,
+-    ),
+-    rule(
+-      'A_DAYTYPE',
+-      config.orb.dayTypeGate === 'OFF' ||
+-        levels.dayType !== 'RANGE_LIKELY' ||
+-        (config.orb.dayTypeGate === 'CPR_OR_TREND' &&
+-          ctx.regime === (side === 'BUY' ? 'TREND_UP' : 'TREND_DOWN')),
+-      config.orb.dayTypeGate === 'CPR_OR_TREND'
+-        ? `day type ${levels.dayType}, regime ${ctx.regime}`
+-        : `day type ${levels.dayType}`,
+-    ),
+-    rule(
+-      'A_GAP',
+-      levels.gapPct !== undefined &&
+-        Math.abs(levels.gapPct) <= config.orb.maxGapPct,
+-      `gap ${fmt(levels.gapPct ?? Number.NaN)}% (max ${config.orb.maxGapPct}%)`,
+-    ),
+-  ];
++  const preconditions: RuleResult[] = soften(
++    [
++      rule(
++        'A_WINDOW',
++        minutes >= parseHhmm(config.time.orbStart) &&
++          minutes <= parseHhmm(config.time.orbEnd),
++        `ORB window ${config.time.orbStart}-${config.time.orbEnd}`,
++      ),
++      rule(
++        'A_DAYTYPE',
++        config.orb.dayTypeGate === 'OFF' ||
++          levels.dayType !== 'RANGE_LIKELY' ||
++          (config.orb.dayTypeGate === 'CPR_OR_TREND' &&
++            ctx.regime === (side === 'BUY' ? 'TREND_UP' : 'TREND_DOWN')),
++        config.orb.dayTypeGate === 'CPR_OR_TREND'
++          ? `day type ${levels.dayType}, regime ${ctx.regime}`
++          : `day type ${levels.dayType}`,
++      ),
++      rule(
++        'A_GAP',
++        levels.gapPct !== undefined &&
++          Math.abs(levels.gapPct) <= config.orb.maxGapPct,
++        `gap ${fmt(levels.gapPct ?? Number.NaN)}% (max ${
++          config.orb.maxGapPct
++        }%)`,
++      ),
++    ],
++    config,
++  );
+   if (failedRequired(preconditions).length > 0) {
+     return { setup: 'ORB', eligible: false, results: preconditions };
+   }
+@@ -69,8 +75,7 @@ export function evaluateOrb(
+   const minSize = config.orb.minOrAtrFrac * levels.atrDaily;
+   const maxSize = config.orb.maxOrAtrFrac * levels.atrDaily;
+ 
+-  const results: RuleResult[] = [
+-    ...preconditions,
++  const checks: RuleResult[] = [
+     rule(
+       'A1',
+       !config.orb.requireBias || ctx.bias === dir.bias,
+@@ -110,6 +115,14 @@ export function evaluateOrb(
+       )}`,
+     ),
+   ];
++  const results = [
++    ...preconditions,
++    ...soften(
++      checks,
++      config,
++      isVeryLowVolume(vol.value, config.orb.minVolRatio, config) ? ['A4'] : [],
++    ),
++  ];
+   if (failedRequired(results).length > 0) {
+     return { setup: 'ORB', eligible: true, results };
+   }
+diff --git a/apps/backend/src/signal-engine/setups/pullback.ts b/apps/backend/src/signal-engine/setups/pullback.ts
+index fa9afd5..7301127 100644
+--- a/apps/backend/src/signal-engine/setups/pullback.ts
++++ b/apps/backend/src/signal-engine/setups/pullback.ts
+@@ -5,6 +5,7 @@ import type { Side } from '../../types/core';
+ import type { RuleResult } from '../../types/signal';
+ import type { SetupEvaluation, StockContext } from '../context';
+ import { failedRequired, fmt, rule } from '../rule';
++import { isVeryLowVolume, scoringOn, soften } from '../scoring';
+ import { roundToTick } from '../tick';
+ import { directionOf, mirrorRsi, type Direction } from '../../shared/direction';
+ import { volumeRatio } from '../volumeRatio';
+@@ -96,7 +97,11 @@ export function evaluatePullback(
+     results.push(
+       rule('C3', false, `pullback has ${pullback.length} candles, need 2`),
+     );
+-    return { setup: 'VWAP_PULLBACK', eligible: true, results };
++    return {
++      setup: 'VWAP_PULLBACK',
++      eligible: true,
++      results: soften(results, config),
++    };
+   }
+ 
+   const pullbackExtreme = dir.worst(...pullback.map((x) => dir.adverse(x)));
+@@ -140,7 +145,9 @@ export function evaluatePullback(
+   const volOk = trigVol.value >= p.triggerVolRatio;
+   const mark = (ok: boolean) => (ok ? 'ok' : 'FAIL');
+   const prevWord = dir.side === 'BUY' ? 'high' : 'low';
+-  const triggered = candleWay && pastPrev && volOk;
++  // With scoring on, the trigger is the candle itself; its volume is scored.
++  const volScored = scoringOn(config);
++  const triggered = candleWay && pastPrev && (volOk || volScored);
+   const rsi = mirrorRsi(c.rsi14, dir);
+   results.push(
+     rule(
+@@ -163,15 +170,31 @@ export function evaluatePullback(
+         p.rsiMax
+       }]`,
+     ),
++    ...(volScored
++      ? [
++          rule(
++            'C6_VOL',
++            volOk,
++            `trigger volume ratio ${fmt(trigVol.value)} >= ${
++              p.triggerVolRatio
++            }`,
++          ),
++        ]
++      : []),
++  );
++  const scored = soften(
++    results,
++    config,
++    isVeryLowVolume(trigVol.value, p.triggerVolRatio, config) ? ['C6_VOL'] : [],
+   );
+-  if (failedRequired(results).length > 0) {
+-    return { setup: 'VWAP_PULLBACK', eligible: true, results };
++  if (failedRequired(scored).length > 0) {
++    return { setup: 'VWAP_PULLBACK', eligible: true, results: scored };
+   }
+ 
+   return {
+     setup: 'VWAP_PULLBACK',
+     eligible: true,
+-    results,
++    results: scored,
+     candidate: {
+       setup: 'VWAP_PULLBACK',
+       side: dir.side,
+diff --git a/apps/backend/src/simulator/ruleOverrides.spec.ts b/apps/backend/src/simulator/ruleOverrides.spec.ts
+index e7283ae..2951098 100644
+--- a/apps/backend/src/simulator/ruleOverrides.spec.ts
++++ b/apps/backend/src/simulator/ruleOverrides.spec.ts
+@@ -66,7 +66,7 @@ describe('applyRuleOverrides', () => {
+     const keys = overridableRules().map((r) => r.key);
+     for (const key of keys) {
+       expect(key).toMatch(
+-        /^(orb|breakout|pullback|filters|cpr|stop|targets)\.|^regime\.minNiftyMovePct$/,
++        /^(orb|breakout|pullback|filters|cpr|stop|targets|scoring)\.|^regime\.minNiftyMovePct$/,
+       );
+     }
+     expect(keys).toContain('pullback.triggerVolRatio');
+@@ -109,6 +109,11 @@ describe('rule experiments', () => {
+     expect(rules.regime.sidewaysSetups).toBe('PULLBACK_ONLY');
+   });
+ 
++  it('scoring decides only in a run; live it is information only', () => {
++    expect(applyRuleExperiments(['scoring']).config.scoring.mode).toBe('ON');
++    expect(rules.scoring.mode).toBe('SHADOW');
++  });
++
+   it('rejects unknown experiments and non-string names', () => {
+     expect(() => applyRuleExperiments(['nope'])).toThrow(RuleOverrideError);
+     expect(() => applyRuleExperiments([42])).toThrow(/Unknown experiment/);
+diff --git a/apps/backend/src/simulator/ruleOverrides.ts b/apps/backend/src/simulator/ruleOverrides.ts
+index 5ec7e10..66041c1 100644
+--- a/apps/backend/src/simulator/ruleOverrides.ts
++++ b/apps/backend/src/simulator/ruleOverrides.ts
+@@ -13,6 +13,7 @@ const ALLOWED_SECTIONS = [
+   'cpr',
+   'stop',
+   'targets',
++  'scoring',
+ ] as const;
+ const ALLOWED_KEYS = new Set(['regime.minNiftyMovePct']);
+ 
+@@ -110,6 +111,11 @@ export const RULE_EXPERIMENTS = {
+       'In a SIDEWAYS regime allow ORB and level breakouts too (not only pullbacks), at the sideways half size',
+     changes: [{ key: 'regime.sidewaysSetups', value: 'ALL' }],
+   },
++  scoring: {
++    description:
++      'Confirmations cost penalty points instead of blocking; trend signals are grouped and capped, and size follows the score',
++    changes: [{ key: 'scoring.mode', value: 'ON' }],
++  },
+ } as const satisfies Record<
+   string,
+   {
+diff --git a/apps/backend/src/simulator/runConfigs.spec.ts b/apps/backend/src/simulator/runConfigs.spec.ts
+index ec961d0..2352832 100644
+--- a/apps/backend/src/simulator/runConfigs.spec.ts
++++ b/apps/backend/src/simulator/runConfigs.spec.ts
+@@ -75,6 +75,7 @@ describe('run configs (configs/*.json)', () => {
+     expect(shipped.map((c) => c.name).sort()).toEqual([
+       'combined',
+       'orb-lite',
++      'scoring',
+       'sideways-breakouts',
+       'volume-time-of-day',
+     ]);
+diff --git a/apps/backend/src/types/signal.ts b/apps/backend/src/types/signal.ts
+index 69ae3a9..479d22f 100644
+--- a/apps/backend/src/types/signal.ts
++++ b/apps/backend/src/types/signal.ts
+@@ -10,6 +10,8 @@ export interface RuleResult {
+   id: string;
+   passed: boolean;
+   required: boolean;
++  /** Penalty points (scoring): set on failed scored rules and on SCORE rows. */
++  penalty?: number;
+   detail: string;
+ }
+ 
+diff --git a/docs/rules.md b/docs/rules.md
+index 51cc333..50fd516 100644
+--- a/docs/rules.md
++++ b/docs/rules.md
+@@ -645,6 +645,8 @@ export const rules = {
+ };
+ ```
+ 
++Penalty scoring (`scoring`, recorded but not deciding by default) is described in the [user manual](user-manual.md#penalty-scoring).
++
+ Every signal stores `rules.version` so results of different versions can be compared in the dashboard.
+ 
+ ---
+diff --git a/docs/user-manual.md b/docs/user-manual.md
+index 9fa8324..5e85ebc 100644
+--- a/docs/user-manual.md
++++ b/docs/user-manual.md
+@@ -427,6 +427,7 @@ The report shows the funnel (where trades stop), the rules that block most, and
+ | `volByTimeOfDay`    | The volume rules (A4, B5, C4, C6) compare each candle with the usual volume of its time slot (the median of the last 10 sessions, e.g. all 11:40 candles) instead of the previous 20 candles, which read low all morning because volume falls from the open to about 13:00 (`volume.basis: 'TIME_OF_DAY'`). A slot with fewer than 5 sessions falls back to the 20-candle ratio. |
+ | `orbLite`           | ORB as commonly traded: no stock-direction match (A1) and no CPR day-type gate. A stock without a direction may trade the side its price breaks out of the opening range, if the Nifty regime allows that side; a stock whose own direction points the other way is still skipped (`orb.requireBias: false`, `orb.dayTypeGate: 'OFF'`).                                          |
+ | `sidewaysAllSetups` | On a SIDEWAYS Nifty, ORB and level breakouts may run too, not only pullbacks, still at the sideways half size (`regime.sidewaysSetups: 'ALL'`). ORB-lite needs this to run on sideways days.                                                                                                                                                                                     |
++| `scoring`           | Confirmations cost penalty points instead of blocking the trade; see [Penalty scoring](#penalty-scoring) (`scoring.mode: 'ON'`).                                                                                                                                                                                                                                                 |
+ 
+ Experiments are off in `config/rules.ts`.
+ 
+@@ -434,16 +435,47 @@ Experiments are off in `config/rules.ts`.
+ 
+ **History for the time-of-day baseline.** Each morning the day's picks get 10 earlier sessions of 5m/15m candles (one Kite request per stock, as before). After the close, stocks recorded in the last week are topped up the same way, so earlier days can be replayed with `volByTimeOfDay`. Until a stock has 5 stored sessions, its time-of-day ratio is `n/a` and the rule falls back to the 20-candle ratio. A SIDEWAYS regime still allows only the pullback setup.
+ 
++### Penalty scoring
++
++Under the live rules every confirmation must pass, so one weak point drops a trade. With scoring, each weak point adds penalty points instead:
++
++| Group    | Warning sign (rules)                                              | Points | Group limit |
++| -------- | ----------------------------------------------------------------- | ------ | ----------- |
++| Trend    | Nifty sideways, or trending against a high-impact news trade      | 15     | 25          |
++|          | Stock has no direction (A1, B1, C1)                               | 15     |             |
++|          | Wrong side of VWAP, or VWAP/EMAs not aligned (A5, B7)             | 10     |             |
++| Volume   | Breakout or trigger volume below the rule (A4, B5, C6)            | 15     | 25          |
++|          | The same, below half of what the rule asks                        | 25     |             |
++|          | Pullback volume high (C4)                                         | 10     |             |
++| Extended | RSI stretched, far from VWAP, far past the range (A6, C7, F1, F3) | 10     | 20          |
++| Day type | CPR says range day (A_DAYTYPE)                                    | 10     |             |
++| Candle   | Small breakout candle body (B6)                                   | 10     |             |
++
++- **Total:** below 20 trades at full size, 20 to 39 at half size, 40 or more is skipped. The size is never larger than the regime allows, so a sideways day stays at half size.
++- **Group limits** stop one fact from counting several times: a weak trend shows up in the Nifty, the stock direction and VWAP together, but costs at most 25.
++- **Always pass/fail:** all gates, the event that defines a setup (the close beyond the range or level; the trend, pullback and trigger candle), gap and range size, stop width, room to the next level, news, sector, cooldown, spike candles, and all of `risk.ts`. Trades against the Nifty trend (except on high-impact news) or against the stock's own direction are never taken.
++- With scoring on, all setups may run on a sideways day, for either side if the stock has no direction. If several fire, the one with the fewest points trades.
++
++`scoring.mode` in `config/rules.ts` is `SHADOW`: the live rules still decide, and each check where a setup fired under scoring also stores a `SCORE_SHADOW` row with the points and what scoring would have done. The Decision context panel shows it as "Score (information only)". `OFF` stops recording it. The points and limits are starting guesses: change them for a replay with `overrides`, for example `"scoring.skipAt": 35`.
++
++```sql
++SELECT ts AT TIME ZONE 'Asia/Kolkata' AS time, symbol, r->>'detail' AS score
++FROM rule_evaluations, jsonb_array_elements(results) r
++WHERE mode = 'paper' AND r->>'id' = 'SCORE_SHADOW'
++ORDER BY ts DESC LIMIT 50;
++```
++
+ ### Rule configurations (configs/\*.json)
+ 
+-A configuration is a file in `apps/backend/configs/`: a name, a description, experiments and numeric overrides. It changes nothing live, and `risk.ts` can never be overridden. Four ship with the code:
++A configuration is a file in `apps/backend/configs/`: a name, a description, experiments and numeric overrides. It changes nothing live, and `risk.ts` can never be overridden. Five ship with the code:
+ 
+ | Config               | Tests                                                                                                |
+ | -------------------- | ---------------------------------------------------------------------------------------------------- |
+ | `volume-time-of-day` | `volByTimeOfDay`                                                                                     |
+ | `sideways-breakouts` | `sidewaysAllSetups`                                                                                  |
+ | `orb-lite`           | `orbLite` + `sidewaysAllSetups` (compare with `sideways-breakouts` to see what ORB-lite itself adds) |
+-| `combined`           | all three                                                                                            |
++| `combined`           | the three above                                                                                      |
++| `scoring`            | `scoring` alone                                                                                      |
+ 
+ ```bash
+ npm run sim:compare -- --all-configs --date 2026-12-23
+-- 
+2.43.0
+

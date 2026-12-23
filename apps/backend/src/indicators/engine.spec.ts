@@ -10,6 +10,8 @@ import { RecordingLogger } from '../../test/mocks/memoryEventStore';
 import { MemorySnapshotStore } from '../../test/mocks/memorySnapshotStore';
 import { IndicatorEngine } from './engine';
 import { IndicatorSet } from './indicatorSet';
+import { VolumeProfile } from './volumeProfile';
+import { rules } from '../config/rules';
 
 const ist = (date: string, time: string) =>
   new Date(`${date}T${time}.000+05:30`);
@@ -116,7 +118,17 @@ describe('IndicatorEngine', () => {
     }
     await engine.settle();
 
-    const reference = new IndicatorSet('NSE:TCS', '5m');
+    // Same inputs: the seed days, and the volume baseline from earlier sessions.
+    const reference = new IndicatorSet(
+      'NSE:TCS',
+      '5m',
+      rules,
+      VolumeProfile.build(
+        history5,
+        TODAY,
+        marketConfig.indicators.volumeProfileSessions,
+      ),
+    );
     const expected = [...history5, ...live]
       .map((c) => reference.update(c))
       .slice(-30);
@@ -211,7 +223,17 @@ describe('IndicatorEngine', () => {
     expect(repaired.every((s) => !s.dirty)).toBe(true);
 
     // Rebuilt values equal a clean run over the seed days plus corrected candles.
-    const reference = new IndicatorSet('NSE:TCS', '5m');
+    // Same inputs: the seed days, and the volume baseline from earlier sessions.
+    const reference = new IndicatorSet(
+      'NSE:TCS',
+      '5m',
+      rules,
+      VolumeProfile.build(
+        history5,
+        TODAY,
+        marketConfig.indicators.volumeProfileSessions,
+      ),
+    );
     const expected = [...history5, ...live].map((c) => reference.update(c));
     const last = repaired[repaired.length - 1];
     expect(last.ema20).toBeCloseTo(expected[expected.length - 1].ema20, 9);

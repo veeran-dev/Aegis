@@ -14,8 +14,8 @@ const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
 /** Daily candles: enough for levels (EMA20, ATR) and the scanner averages. */
 const DAILY_LIMIT = 120;
-/** Calendar days of 5m/15m seed candles (the HistoryLoader keeps 2 trading days). */
-const INTRADAY_LOOKBACK_DAYS = 10;
+/** Calendar days of earlier 5m/15m candles: indicator seed and volume baseline. */
+const INTRADAY_LOOKBACK_DAYS = 21;
 /** A date/instrument needs at least this many ticks to be offered. */
 const MIN_TICKS = 500;
 

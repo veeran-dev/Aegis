@@ -1,0 +1,5 @@
+{
+  "name": "scoring",
+  "description": "Confirmations cost penalty points instead of blocking: skip at 40, half size from 20, trend signals grouped and capped at 25. Safety, setup and risk rules stay pass/fail.",
+  "experiments": ["scoring"]
+}

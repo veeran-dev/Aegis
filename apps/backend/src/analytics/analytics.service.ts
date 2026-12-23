@@ -15,7 +15,9 @@ import {
   maxDrawdown,
   summarize,
 } from './metrics';
-import { BreakdownQuery, EtlQuery, FilterQuery } from './query';
+import { BreakdownQuery, EtlQuery, FilterQuery, TimelineQuery } from './query';
+import { buildTimeline, type StockTimeline } from './timeline';
+import { TimelineRepository } from './timelineRepository';
 import { FactRepository } from './repository';
 
 const parse = <T>(
@@ -66,6 +68,14 @@ export class AnalyticsService implements OnApplicationShutdown {
   async breakdown(query: unknown) {
     const { by, ...filter } = parse(BreakdownQuery, query);
     return breakdown(await new FactRepository(this.db()).facts(filter), by);
+  }
+
+  /** One stock's day: picks, checks, signals, risk, fills, exits, news. */
+  async timeline(query: unknown): Promise<StockTimeline> {
+    const { mode, symbol, date } = parse(TimelineQuery, query);
+    return buildTimeline(
+      await new TimelineRepository(this.db()).load(mode, symbol, date),
+    );
   }
 
   trades(query: unknown) {

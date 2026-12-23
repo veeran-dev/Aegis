@@ -1,6 +1,6 @@
 import { rules, type RulesConfig } from '../../config/rules';
 import type { Regime } from '../../types/core';
-import type { Bias, RuleResult } from '../../types/signal';
+import type { Bias, RuleResult, SetupName } from '../../types/signal';
 import type { Allowed } from '../context';
 import { fmt, rule } from '../rule';
 
@@ -47,7 +47,9 @@ export function allowedDirections(
       : {
           long: true,
           short: true,
-          onlySetups: ['VWAP_PULLBACK'],
+          ...(config.regime.sidewaysSetups === 'ALL'
+            ? {}
+            : { onlySetups: ['VWAP_PULLBACK'] as SetupName[] }),
           sizeMultiplier: config.regime.sidewaysSizeMult,
         };
 

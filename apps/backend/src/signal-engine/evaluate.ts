@@ -1,3 +1,4 @@
+import { istMinutesOfDay, parseHhmm } from '../clock/ist';
 import { rules, type RulesConfig } from '../config/rules';
 import type { Regime } from '../types/core';
 import type { IndicatorSnapshot } from '../types/indicators';
@@ -17,6 +18,7 @@ import {
   intersectBias,
   regimeResult,
 } from './layers/regime';
+import { evaluateScored, shadowScore } from './evaluateScored';
 import { runFilters } from './layers/filters';
 import { computeStop } from './layers/stop';
 import { computeTargets } from './layers/targets';
@@ -27,6 +29,7 @@ import { evaluateOrb } from './setups/orb';
 import { evaluatePullback } from './setups/pullback';
 import type { SymbolState } from './stateMachine';
 import { roundToTick } from './tick';
+import { volumeRatio } from './volumeRatio';
 
 const FIVE_MINUTES_MS = 5 * 60_000;
 
@@ -56,7 +59,7 @@ export interface EvaluationInput {
 export interface EvaluationResult {
   evaluation: RuleEvaluation;
   signal?: Signal;
-  /** Ranking score: volRatio x roomToTargetR x (1 + |news|). */
+  /** Ranking score: volume ratio (per rules.volume.basis) x roomToTargetR x (1 + |news|). */
   score?: number;
 }
 
@@ -65,10 +68,40 @@ export interface EvaluationResult {
  * state -> L0 gates -> L1 regime -> L2 bias -> L3 setups -> L5 stop ->
  * L6 targets -> L4 filters, and returns the `rule.evaluated` record plus the
  * signal if every layer passed.
+ *
+ * `scoring.mode` picks the variant: 'ON' uses the penalty-scored rule set;
+ * 'SHADOW' decides with the rules below and only records the score.
  */
 export function evaluateStock(
   input: EvaluationInput,
   config: RulesConfig = rules,
+): EvaluationResult {
+  if (config.scoring.mode === 'ON') return evaluateScored(input, config);
+  const result = evaluateStrict(input, config);
+  if (config.scoring.mode === 'OFF') return result;
+  const shadow = shadowScore(input, config);
+  if (!shadow) return result;
+  return {
+    ...result,
+    evaluation: {
+      ...result.evaluation,
+      results: [...result.evaluation.results, shadow],
+    },
+    ...(result.signal
+      ? {
+          signal: {
+            ...result.signal,
+            rules: [...result.signal.rules, shadow],
+          },
+        }
+      : {}),
+  };
+}
+
+/** Every required rule must pass (the live rules). */
+function evaluateStrict(
+  input: EvaluationInput,
+  config: RulesConfig,
 ): EvaluationResult {
   const { snapshot } = input;
   const results: RuleResult[] = [];
@@ -123,13 +156,26 @@ export function evaluateStock(
   // Layer 2: stock bias intersected with the allowed directions.
   layer = 2;
   bias = intersectBias(input.bias, allowed);
+  // ORB-lite (orb.requireBias false): without a usable direction, ORB alone may
+  // still trade the side the price broke out of the opening range.
+  const orbLiteSide =
+    bias === 'NONE'
+      ? orbLiteSideOf(input, snapshot, levels, allowed, gates.lunch, config)
+      : undefined;
   results.push(
-    rule('BIAS', bias !== 'NONE', `bias ${input.bias} -> ${bias} after regime`),
+    rule(
+      'BIAS',
+      bias !== 'NONE' || orbLiteSide !== undefined,
+      orbLiteSide
+        ? `bias ${input.bias} -> ${bias} after regime; ORB-lite: ${orbLiteSide} from the opening-range break`
+        : `bias ${input.bias} -> ${bias} after regime`,
+    ),
   );
-  if (bias === 'NONE')
+  if (bias === 'NONE' && !orbLiteSide)
     return skip(`bias ${input.bias} not tradable in ${regime}`);
+  if (orbLiteSide) bias = orbLiteSide === 'BUY' ? 'LONG' : 'SHORT';
 
-  const side = bias === 'LONG' ? 'BUY' : 'SELL';
+  const side = orbLiteSide ?? (bias === 'LONG' ? 'BUY' : 'SELL');
   const dir = directionOf(side);
   const ctx: StockContext = {
     symbol: input.symbol,
@@ -164,7 +210,9 @@ export function evaluateStock(
   const permitted = order.filter(
     (setup) =>
       (!allowed.onlySetups || allowed.onlySetups.includes(setup.name)) &&
-      (!gates.lunch || setup.name === 'VWAP_PULLBACK'),
+      (!gates.lunch || setup.name === 'VWAP_PULLBACK') &&
+      // A direction taken from the breakout only qualifies the ORB.
+      (!orbLiteSide || setup.name === 'ORB'),
   );
   let candidate;
   for (const setup of permitted) {
@@ -269,6 +317,48 @@ export function evaluateStock(
       outcome: 'SIGNAL',
     },
     signal,
-    score: snapshot.volRatio * roomR * (1 + Math.abs(input.newsScore)),
+    score:
+      volumeRatio(snapshot, config).value *
+      roomR *
+      (1 + Math.abs(input.newsScore)),
   };
+}
+
+/**
+ * ORB-lite side: the side the candle closed beyond the opening range, when
+ * ORB-lite is on, ORB may run now (window, regime's setups, not lunch), the
+ * regime allows that side, and the stock's own direction does not point the
+ * other way. Otherwise undefined.
+ */
+function orbLiteSideOf(
+  input: EvaluationInput,
+  snapshot: IndicatorSnapshot,
+  levels: LevelsSnapshot,
+  allowed: Allowed,
+  lunch: boolean,
+  config: RulesConfig,
+): 'BUY' | 'SELL' | undefined {
+  if (config.orb.requireBias || lunch) return undefined;
+  if (allowed.onlySetups && !allowed.onlySetups.includes('ORB'))
+    return undefined;
+  const minutes = istMinutesOfDay(snapshot.ts);
+  if (
+    minutes < parseHhmm(config.time.orbStart) ||
+    minutes > parseHhmm(config.time.orbEnd)
+  ) {
+    return undefined;
+  }
+  const { orh, orl } = levels;
+  if (orh === undefined || orl === undefined) return undefined;
+  const side =
+    snapshot.close > orh ? 'BUY' : snapshot.close < orl ? 'SELL' : undefined;
+  if (!side) return undefined;
+  if (side === 'BUY' ? !allowed.long : !allowed.short) return undefined;
+  if (
+    input.bias !== 'NONE' &&
+    input.bias !== (side === 'BUY' ? 'LONG' : 'SHORT')
+  ) {
+    return undefined;
+  }
+  return side;
 }

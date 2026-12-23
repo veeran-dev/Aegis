@@ -1,0 +1,115 @@
+/**
+ * Plain-language names for signal rules and risk checks, for the dashboard.
+ * The stored `detail` keeps the numbers ("volume ratio 0.27 >= 1.8"); this
+ * says what the rule means. Unknown ids fall back to the id itself.
+ */
+export const RULE_LABELS: Readonly<Record<string, string>> = {
+  // Gates (layer 0)
+  G1: 'Kill switch is on',
+  G2: 'Market data feed not healthy',
+  G3: 'Before 09:30 (opening range still forming)',
+  G4: 'Past the cutoff for new entries',
+  G5: 'Lunch window: only pullbacks allowed',
+  G6: 'Daily trade limit reached',
+  G7: 'Scheduled event within 15 minutes',
+  G8: 'Nifty moved too fast (15-minute shock pause)',
+  // Regime and bias
+  R1: 'Nifty regime does not allow this direction',
+  BIAS: 'Stock direction (bias) after the Nifty regime',
+  // Opening range breakout
+  A_WINDOW: 'Outside the ORB window',
+  A_DAYTYPE: 'Day type: CPR says range day',
+  A_GAP: 'Gap too large for an ORB',
+  A1: 'Stock bias does not match the breakout side',
+  A2: 'Opening range too small or too large',
+  A3: 'No close beyond the opening range',
+  A4: 'Breakout volume too low',
+  A5: 'Close on the wrong side of VWAP',
+  A6: 'Too far past the range to chase',
+  // Level breakout
+  B_WINDOW: 'Outside the breakout window',
+  B_LUNCH: 'No breakouts in the lunch window',
+  B1: 'Stock bias does not match the breakout side',
+  B2: 'No key level to break',
+  B3: 'Level not tested earlier, or already broken',
+  B4: 'No close beyond the level',
+  B5: 'Breakout volume too low',
+  B6: 'Breakout candle body too small',
+  B7: 'Not aligned with VWAP and the EMAs',
+  // VWAP pullback
+  C_WINDOW: 'Outside the pullback window',
+  C1: 'Stock bias does not match the trend side',
+  C1_TREND: 'No steady trend (EMA9 vs EMA20)',
+  C2: 'No fresh high/low before the pullback',
+  C3: 'Pullback never formed (or missed the VWAP zone)',
+  C4: 'Pullback volume too high',
+  C5: 'Pullback went too far past VWAP',
+  C6: 'No trigger candle with volume',
+  C7: 'RSI out of range',
+  // Filters (layer 4)
+  F1: 'RSI too stretched',
+  F2: 'Not enough room to the next level',
+  F3: 'Too far from VWAP (late entry)',
+  F4: 'News against the trade',
+  F5: 'Spread and depth (checked by risk)',
+  F6: 'Already holding a stock in this sector',
+  F7: 'Cooling down after a stop-out',
+  F8: 'Signal candle is a spike',
+  // Penalty scoring
+  REGIME_FIT: 'Nifty not trending in the trade direction',
+  C6_VOL: 'Trigger candle volume too low',
+  SCORE: 'Too many warning signs',
+  SCORE_SHADOW: 'Score (information only)',
+  // Stop and targets (layers 5-6)
+  S1: 'Stop attached',
+  S2: 'Stop could not be placed beyond the structure',
+  S3: 'Stop widened to the minimum',
+  S4: 'Stop too wide for the setup (more than 1.5x ATR)',
+  S5: 'Stop distance (checked by risk)',
+  T1: 'First target',
+  T2: 'Second target',
+  T3: 'Next level too close for the second target',
+  // Risk manager checks
+  KILL_SWITCH: 'Kill switch is on',
+  FEED_HEALTH: 'Market data feed not healthy',
+  TIME_WINDOW: 'Outside trading hours for entries',
+  SIGNAL_FRESH: 'Signal too old',
+  STOP_LOSS_PRESENT: 'No stop on the signal',
+  DAILY_LOSS_LIMIT: 'Daily loss limit reached',
+  LOSS_STREAK: 'Too many losses in a row',
+  MAX_TRADES_DAY: 'Daily trade limit reached',
+  MAX_OPEN_POSITIONS: 'Too many open positions',
+  ONE_POSITION_PER_SYMBOL: 'Already in a position in this stock',
+  COOLDOWN: 'Cooling down after a stop-out',
+  ASM_GSM: 'Stock is on the ASM/GSM surveillance list',
+  HIGH_IMPACT_NEWS: 'High-impact news on this stock',
+  MIN_STOP_DISTANCE: 'Stop too close',
+  MAX_STOP_DISTANCE: 'Stop too far',
+  MIN_REWARD_RISK: 'Reward too small for the risk',
+  RISK_PER_TRADE: 'Risk per trade over the limit',
+  QTY_POSITIVE: 'Position size rounds to zero',
+  MAX_POSITION_VALUE: 'Position value over the limit',
+  MARGIN_AVAILABLE: 'Not enough margin',
+  COST_TO_RISK: 'Costs too high for the risk',
+  PRICE_SANITY: 'Price looks wrong',
+  SPREAD_CHECK: 'Bid-ask spread too wide',
+  DEPTH_CHECK: 'Not enough order book depth',
+  CIRCUIT_CHECK: 'Too close to the circuit limit',
+};
+
+export const SETUP_LABELS: Readonly<Record<string, string>> = {
+  ORB: 'Opening range breakout',
+  LEVEL_BREAKOUT: 'Level breakout',
+  VWAP_PULLBACK: 'VWAP pullback',
+};
+
+export const ruleLabel = (id: string): string => RULE_LABELS[id] ?? id;
+
+export const setupLabel = (setup: string): string =>
+  SETUP_LABELS[setup] ?? setup;
+
+/** "Breakout volume too low (volume ratio 0.27 >= 1.8)". */
+export function describeRule(id: string, detail?: string): string {
+  const label = ruleLabel(id);
+  return detail && detail !== label ? `${label} (${detail})` : label;
+}

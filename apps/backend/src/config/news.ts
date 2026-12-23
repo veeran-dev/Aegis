@@ -3,6 +3,14 @@ import { deepFreeze } from './deepFreeze';
 export const newsConfig = deepFreeze({
   pollIntervalMs: 150_000,
   fetchTimeoutMs: 15_000,
+  /**
+   * Where announcements come from. 'NSE_RSS' (archive host, no cookies) is the
+   * default: www.nseindia.com's API answers many connections with 403 or
+   * times out. 'NSE_API' is kept for connections it does serve.
+   */
+  source: 'NSE_RSS' as 'NSE_RSS' | 'NSE_API',
+  /** Consecutive failed polls before the feed is reported down (about 7.5 min). */
+  outageAfterFailures: 3,
   llm: {
     /** Overridable with ANTHROPIC_MODEL. */
     model: 'claude-haiku-4-5',

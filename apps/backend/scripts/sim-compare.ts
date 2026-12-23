@@ -1,55 +1,45 @@
 import 'dotenv/config';
 import { writeFileSync } from 'node:fs';
 import { Pool } from 'pg';
-import { instrumentConfig } from '../src/config/instruments';
-import type { RulesConfig } from '../src/config/rules';
-import { createAppLogger } from '../src/logger/appLogger';
-import {
-  dayResult,
-  formatTotals,
-  totals,
-  type DayResult,
-} from '../src/simulator/compare';
-import { listSimDays, loadSimDay } from '../src/simulator/dbDayLoader';
-import { funnelBreak } from '../src/simulator/observer';
+import { formatTotals, totals, type DayResult } from '../src/simulator/compare';
+import { compareRuleSets, type RuleSet } from '../src/simulator/compareRunner';
 import {
   buildRunRules,
   RULE_EXPERIMENTS,
-  type RuleOverride,
 } from '../src/simulator/ruleOverrides';
-import { SimRunner } from '../src/simulator/simRunner';
+import {
+  listRunConfigs,
+  loadAllRunConfigs,
+  loadRunConfig,
+} from '../src/simulator/runConfigs';
 
-// Compares the live rules (baseline) with rule experiments over recorded days.
-// Each day runs once per rule set through the full simulated pipeline, all in
-// memory; the database is opened read-only and nothing is written.
+// Compares the live rules (baseline) with rule configurations over recorded
+// days. Each day runs once per rule set through the full simulated pipeline,
+// all in memory; the database is opened read-only and nothing is written.
 //
-//   npm run sim:compare -- --experiment orbTrendGate
-//   npm run sim:compare -- --experiment orbTrendGate --from 2026-12-17 --to 2026-12-22
-//   npm run sim:compare -- --experiment orbTrendGate --symbol NSE:HAL --symbol NSE:TMCV
-//   ... [--date 2026-12-22] [--set orb.minVolRatio=1.2] [--out compare.json]
+//   npm run sim:compare -- --all-configs                         every configs/*.json
+//   npm run sim:compare -- --config orb-lite --config sideways-breakouts
+//   npm run sim:compare -- --experiment orbTrendGate [--set orb.minVolRatio=1.2]
+//   ... [--date YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD] [--symbol NSE:X] [--out file.json]
 
 const USAGE =
-  'usage: npm run sim:compare -- --experiment NAME [--experiment NAME] ' +
-  '[--from YYYY-MM-DD] [--to YYYY-MM-DD] [--date YYYY-MM-DD] [--symbol NSE:X] ' +
-  '[--set key=number] [--out file.json]';
-
-interface RuleSet {
-  label: string;
-  config?: RulesConfig;
-  applied: RuleOverride[];
-}
+  'usage: npm run sim:compare -- (--all-configs | --config NAME ... | --experiment NAME ...) ' +
+  '[--set key=number] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--date YYYY-MM-DD] ' +
+  '[--symbol NSE:X] [--out file.json]';
 
 function parseArgs(argv: string[]): Map<string, string[]> {
   const args = new Map<string, string[]>();
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
-    const value = argv[i + 1];
-    if (
-      !key.startsWith('--') ||
-      value === undefined ||
-      value.startsWith('--')
-    ) {
+    if (!key.startsWith('--'))
       throw new Error(`${USAGE}\nUnexpected argument: ${key}`);
+    if (key === '--all-configs') {
+      args.set('all-configs', ['yes']);
+      continue;
+    }
+    const value = argv[i + 1];
+    if (value === undefined || value.startsWith('--')) {
+      throw new Error(`${USAGE}\nMissing value for ${key}`);
     }
     args.set(key.slice(2), [...(args.get(key.slice(2)) ?? []), value]);
     i += 1;
@@ -60,48 +50,36 @@ function parseArgs(argv: string[]): Map<string, string[]> {
 const isDate = (value: string): boolean => /^\d{4}-\d{2}-\d{2}$/.test(value);
 
 function ruleSets(args: Map<string, string[]>): RuleSet[] {
+  const sets: RuleSet[] = [{ label: 'baseline (live rules)', applied: [] }];
+  const configs = args.has('all-configs')
+    ? loadAllRunConfigs()
+    : (args.get('config') ?? []).map((name) => loadRunConfig(name));
+  for (const c of configs)
+    sets.push({ label: c.name, config: c.config, applied: c.applied });
+
   const experiments = args.get('experiment') ?? [];
-  if (experiments.length === 0) {
-    throw new Error(
-      `${USAGE}\nKnown experiments: ${Object.keys(RULE_EXPERIMENTS).join(
-        ', ',
-      )}`,
-    );
-  }
   const overrides: Record<string, number> = {};
   for (const pair of args.get('set') ?? []) {
     const [key, value] = pair.split('=');
     overrides[key] = Number(value);
   }
-  const sets: RuleSet[] = [{ label: 'baseline (live rules)', applied: [] }];
   const add = (label: string, names: string[]) => {
     const { config, applied } = buildRunRules(names, overrides);
-    sets.push({ label, config, applied });
+    const changes = applied.map((a) => `${a.key}=${a.to}`).join(',');
+    sets.push({ label: label || changes, config, applied });
   };
   for (const name of experiments) add(name, [name]);
   if (experiments.length > 1) add(experiments.join('+'), experiments);
-  return sets;
-}
+  if (experiments.length === 0 && Object.keys(overrides).length > 0)
+    add('', []);
 
-/** Warnings and errors of a run are counted, not printed, to keep output readable. */
-function quietLogger(problems: string[]) {
-  return createAppLogger({
-    level: 'warn',
-    mode: 'replay',
-    destination: {
-      write: (chunk: string) => {
-        for (const line of chunk.split('\n')) {
-          if (!line.trim()) continue;
-          try {
-            const { msg } = JSON.parse(line) as { msg?: string };
-            problems.push(String(msg ?? line));
-          } catch {
-            problems.push(line);
-          }
-        }
-      },
-    },
-  });
+  if (sets.length === 1) {
+    throw new Error(
+      `${USAGE}\nConfigs: ${listRunConfigs().join(', ') || 'none'}\n` +
+        `Experiments: ${Object.keys(RULE_EXPERIMENTS).join(', ')}`,
+    );
+  }
+  return sets;
 }
 
 async function main(): Promise<void> {
@@ -109,13 +87,11 @@ async function main(): Promise<void> {
   const sets = ruleSets(args);
   const from = args.get('from')?.[0];
   const to = args.get('to')?.[0];
-  const only = args.get('date') ?? [];
-  for (const value of [from, to, ...only]) {
-    if (value !== undefined && !isDate(value)) {
+  const dates = args.get('date') ?? [];
+  for (const value of [from, to, ...dates]) {
+    if (value !== undefined && !isDate(value))
       throw new Error(`${USAGE}\nInvalid date ${value}`);
-    }
   }
-  const wanted = new Set(args.get('symbol') ?? []);
 
   const connectionString = process.env.DATABASE_URL;
   if (!connectionString) throw new Error('DATABASE_URL is not set');
@@ -126,63 +102,27 @@ async function main(): Promise<void> {
     options: '-c default_transaction_read_only=on',
   });
 
-  const results = new Map<string, DayResult[]>(sets.map((s) => [s.label, []]));
-  const problems: string[] = [];
+  let results = new Map<string, DayResult[]>();
+  let problems: string[] = [];
   try {
-    const days = (await listSimDays(pool))
-      .filter((d) => (from ? d.date >= from : true))
-      .filter((d) => (to ? d.date <= to : true))
-      .filter((d) => (only.length > 0 ? only.includes(d.date) : true))
-      .sort((a, b) => a.date.localeCompare(b.date));
-    if (days.length === 0) throw new Error('No recorded days match.');
-
-    for (const day of days) {
-      const stocks = day.instruments
-        .map((i) => i.symbol)
-        .filter((s) => s !== instrumentConfig.indexSymbol)
-        .filter((s) => wanted.size === 0 || wanted.has(s));
-      if (stocks.length === 0) continue;
-      if (
-        !day.instruments.some((i) => i.symbol === instrumentConfig.indexSymbol)
-      ) {
-        process.stdout.write(
-          `${day.date}: skipped, no ${instrumentConfig.indexSymbol} ticks (regime needs them)\n`,
-        );
-        continue;
-      }
-      const data = await loadSimDay(pool, day.date, stocks);
+    for (const set of sets.slice(1)) {
       process.stdout.write(
-        `${day.date}: ${stocks.length} stocks, ${data.ticks.length} ticks\n`,
+        `${set.label}: ${
+          set.applied.map((a) => `${a.key} ${a.from} -> ${a.to}`).join(', ') ||
+          'no changes'
+        }\n`,
       );
-      for (const set of sets) {
-        const runner = new SimRunner({
-          data,
-          speed: 'max',
-          ...(set.config
-            ? { rulesConfig: set.config, whatIf: set.applied }
-            : {}),
-          createLogger: () => quietLogger(problems),
-          wait: async () => undefined,
-          yieldToHost: () => new Promise((done) => setImmediate(done)),
-        });
-        const report = await runner.run();
-        const result = dayResult(
-          day.date,
-          stocks.length,
-          report,
-          funnelBreak(report.funnel),
-        );
-        results.get(set.label)?.push(result);
-        process.stdout.write(
-          `  ${set.label.padEnd(26)} signals ${result.signals}, trades ${
-            result.trades.length
-          }, ` +
-            `net ₹${result.trades
-              .reduce((sum, t) => sum + t.netPnl, 0)
-              .toFixed(2)}\n`,
-        );
-      }
     }
+    const outcome = await compareRuleSets(pool, sets, {
+      ...(from ? { from } : {}),
+      ...(to ? { to } : {}),
+      dates,
+      symbols: new Set(args.get('symbol') ?? []),
+      onProgress: (line) => process.stdout.write(`${line}\n`),
+    });
+    if (outcome.days.length === 0) throw new Error('No recorded days match.');
+    results = outcome.results;
+    problems = outcome.problems;
   } finally {
     await pool.end();
   }

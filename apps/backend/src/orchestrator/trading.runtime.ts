@@ -31,6 +31,7 @@ import { MarketDataCollector } from '../market-data/market-data-collector.servic
 import { MarketDataService } from '../market-data/market-data.service';
 import { AnthropicClient } from '../news/anthropicClient';
 import { NseAnnouncementSource } from '../news/nseSource';
+import { NseRssAnnouncementSource } from '../news/nseRssSource';
 import { PgScoreStore } from '../news/pgScoreStore';
 import { newsConfig } from '../config/news';
 import { DomainWriter } from '../logger/domainWriter';
@@ -48,6 +49,9 @@ import {
   type UniverseProvider,
 } from '../scanner/universe';
 import { PgSelectionStore } from '../scanner/selectionStore';
+import { simulatorConfig } from '../config/simulator';
+import { runNightlyComparison } from '../simulator/nightly';
+import { loadAllRunConfigs } from '../simulator/runConfigs';
 
 export interface TradingHealth {
   enabled: boolean;
@@ -78,6 +82,7 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
   private unsubscribe?: () => void;
   private logger?: AppLogger;
   private domainWriter?: DomainWriter;
+  private shuttingDown = false;
 
   constructor(
     private readonly collector: MarketDataCollector,
@@ -126,7 +131,18 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
       domainWriter.settle(),
     );
     const system = createTradingSystem({
+      recentlyRecorded: async () =>
+        (
+          await pool.query<{ instrument: string }>(
+            `SELECT DISTINCT instrument FROM market_ticks
+             WHERE received_at >= now() - interval '8 days' ORDER BY 1`,
+          )
+        ).rows.map((r) => r.instrument),
       clock,
+      afterClose: async (tradeDate) => {
+        if (!simulatorConfig.nightly.enabled || this.shuttingDown) return;
+        await this.nightlyComparison(pool, tradeDate, logger);
+      },
       onDayEnded: async () => {
         await domainWriter.settle();
         await this.analytics.runDay(istDate(clock.now()), env.mode);
@@ -151,7 +167,10 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
       newId: uuidv7,
       news: env.anthropicApiKey
         ? {
-            source: new NseAnnouncementSource(),
+            source:
+              newsConfig.source === 'NSE_API'
+                ? new NseAnnouncementSource()
+                : new NseRssAnnouncementSource(),
             llm: new AnthropicClient(
               env.anthropicApiKey,
               env.anthropicModel ?? newsConfig.llm.model,
@@ -226,7 +245,39 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
     };
   }
 
+  /** Replays the day for every configs/*.json; results in config_scorecards. */
+  private async nightlyComparison(
+    pool: Pool,
+    tradeDate: string,
+    logger: AppLogger,
+  ): Promise<void> {
+    const configs = loadAllRunConfigs();
+    if (configs.length === 0) return;
+    const started = performance.now();
+    logger.info('Nightly comparison started', {
+      tradeDate,
+      configs: configs.map((c) => c.name),
+    });
+    const rows = await runNightlyComparison({
+      readPool: pool,
+      writePool: pool,
+      date: tradeDate,
+      configs,
+    });
+    logger.info('Nightly comparison finished', {
+      tradeDate,
+      seconds: Math.round((performance.now() - started) / 1000),
+      results: rows.map((r) => ({
+        config: r.config,
+        trades: r.totals.trades,
+        netR: r.totals.totalR,
+        netPnl: r.totals.netPnl,
+      })),
+    });
+  }
+
   async onApplicationShutdown(): Promise<void> {
+    this.shuttingDown = true;
     this.unsubscribe?.();
     await this.system?.endDay();
     await this.domainWriter?.settle();

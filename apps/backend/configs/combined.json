@@ -1,0 +1,5 @@
+{
+  "name": "combined",
+  "description": "volume-time-of-day + orb-lite together.",
+  "experiments": ["volByTimeOfDay", "orbLite", "sidewaysAllSetups"]
+}

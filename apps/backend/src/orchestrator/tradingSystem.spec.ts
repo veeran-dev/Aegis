@@ -3,6 +3,8 @@ import { SimClock } from '../clock/simClock';
 import { istTime } from '../../test/factories/risk';
 import { kiteTickEvent } from '../../test/factories/tick';
 import { MemoryDailyStateStore } from '../../test/mocks/memoryDailyStateStore';
+import { announcement, llmJson } from '../../test/factories/news';
+import { MemoryScoreStore } from '../../test/mocks/memoryScoreStore';
 import { RecordingLogger } from '../../test/mocks/memoryEventStore';
 import { MemoryLevelsStore } from '../../test/mocks/memoryLevelsStore';
 import { MemorySnapshotStore } from '../../test/mocks/memorySnapshotStore';
@@ -25,6 +27,7 @@ function setup(
   at = '08:50:00',
   instruments?: Parameters<typeof createTradingSystem>[0]['instruments'],
   referenceData?: ReferenceData,
+  extra: Partial<Parameters<typeof createTradingSystem>[0]> = {},
 ) {
   const clock = new SimClock(istTime(at));
   const logger = new RecordingLogger();
@@ -45,6 +48,7 @@ function setup(
     circuits,
     sleep: async () => undefined,
     newId: () => `id-${(id += 1)}`,
+    ...extra,
   });
   return { clock, logger, system, candles };
 }
@@ -204,6 +208,83 @@ describe('createTradingSystem', () => {
     stopping.clock.advanceBy(2 * 60 * 60_000); // 11:00, e.g. Ctrl+C for a fix
     await stopping.system.endDay();
     expect(midSweep).not.toHaveBeenCalled();
+  });
+
+  it('after the close, tops up history for recently recorded stocks (for replays)', async () => {
+    const requested: string[] = [];
+    const history = {
+      bars: async (symbol: string) => {
+        requested.push(symbol);
+        return [];
+      },
+      minuteBars: async () => [],
+    };
+    const recentlyRecorded = async () => ['NSE:INFY'];
+    const closing = setup('09:00:00', undefined, undefined, {
+      history,
+      recentlyRecorded,
+    });
+    await closing.system.startDay();
+    expect(requested).not.toContain('NSE:INFY');
+    clock15m(closing.clock);
+    await closing.system.settle();
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(requested).toContain('NSE:INFY');
+    expect(
+      closing.logger.lines.find(
+        (l) => l.message === 'History topped up for replays',
+      )?.fields,
+    ).toMatchObject({ symbols: 1 });
+
+    const stopping = setup('09:00:00', undefined, undefined, {
+      history: {
+        ...history,
+        bars: async (symbol: string) => (requested.push(`mid:${symbol}`), []),
+      },
+      recentlyRecorded,
+    });
+    await stopping.system.startDay();
+    stopping.clock.advanceBy(2 * 60 * 60_000);
+    await stopping.system.endDay();
+    expect(requested).not.toContain('mid:NSE:INFY');
+  });
+
+  it('runs the after-close task once after a full session, never on a mid-session stop', async () => {
+    const ran: string[] = [];
+    const afterClose = async (date: string) => {
+      ran.push(date);
+    };
+    const closing = setup('09:00:00', undefined, undefined, { afterClose });
+    await closing.system.startDay();
+    clock15m(closing.clock);
+    await closing.system.settle();
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(ran).toEqual(['2026-12-17']);
+
+    const stopping = setup('09:00:00', undefined, undefined, { afterClose });
+    await stopping.system.startDay();
+    stopping.clock.advanceBy(2 * 60 * 60_000);
+    await stopping.system.endDay();
+    expect(ran).toEqual(['2026-12-17']);
+  });
+
+  it('a failing after-close task is logged, not thrown', async () => {
+    const closing = setup('09:00:00', undefined, undefined, {
+      afterClose: async () => {
+        throw new Error('replay broke');
+      },
+    });
+    await closing.system.startDay();
+    clock15m(closing.clock);
+    await closing.system.settle();
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(
+      closing.logger.lines.find((l) => l.message === 'After-close task failed')
+        ?.fields,
+    ).toMatchObject({ reason: 'replay broke' });
   });
 
   it('refuses live mode without an explicit broker', () => {
@@ -425,6 +506,44 @@ describe('startDay stock selection', () => {
     for (const symbol of system.picks) {
       expect(system.signals.stateOf(symbol)?.state).toBe('IDLE');
     }
+  });
+
+  it('scores RSS news for a scanner pick that is not in the configured watchlist', async () => {
+    const store = new MemoryScoreStore();
+    const named = {
+      load: async () => ({
+        ...(await universe().load()),
+        names: { 'NSE:LT': 'Larsen & Toubro Ltd.' },
+      }),
+    };
+    const { system } = dayHarness('08:50:00', {
+      universe: named,
+      news: {
+        // The RSS gives the company name, not the symbol.
+        source: {
+          fetch: async () => [
+            {
+              ...announcement(),
+              id: 'rss-lt',
+              symbol: '',
+              companyName: 'Larsen & Toubro Limited',
+              publishedAt: istTime('08:45:00'),
+            },
+          ],
+        },
+        llm: { complete: async () => llmJson() },
+        store,
+      },
+    });
+
+    await system.startDay();
+    await new Promise((done) => setImmediate(done));
+    await system.settle();
+
+    expect(system.picks).toContain('NSE:LT');
+    expect(store.saved.map((i) => [i.announcement.id, i.score.symbol])).toEqual(
+      [['rss-lt', 'NSE:LT']],
+    );
   });
 
   it('gives the engine the universe sectors for every pick', async () => {

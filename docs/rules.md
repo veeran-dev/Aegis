@@ -645,6 +645,8 @@ export const rules = {
 };
 ```
 
+Penalty scoring (`scoring`, recorded but not deciding by default) is described in the [user manual](user-manual.md#penalty-scoring).
+
 Every signal stores `rules.version` so results of different versions can be compared in the dashboard.
 
 ---

@@ -76,7 +76,7 @@ const DAYS = [
 ];
 
 describe('HistoryLoader', () => {
-  it('stores daily candles and only the previous two trading days of 5m and 15m', async () => {
+  it('stores daily candles and the previous trading days of 5m and 15m', async () => {
     const { loader, repository } = setup(fakeSource([...DAYS, '2026-12-17']));
 
     const results = await loader.ensure(['NSE:TCS']);
@@ -85,11 +85,12 @@ describe('HistoryLoader', () => {
     const daily = await repository.readDaily('NSE:TCS', '2026-12-17', 60);
     expect(daily.map((d) => d.tradeDate)).toEqual(DAYS); // today excluded
     const five = repository.all('5m');
+    // All six earlier sessions: within the 10 kept for the volume baseline.
     expect(
       new Set(five.map((c) => c.start.toISOString().slice(0, 10))),
-    ).toEqual(new Set(['2026-12-15', '2026-12-16']));
-    expect(five).toHaveLength(150);
-    expect(repository.all('15m')).toHaveLength(50);
+    ).toEqual(new Set(DAYS));
+    expect(five).toHaveLength(6 * 75);
+    expect(repository.all('15m')).toHaveLength(6 * 25);
     expect(five.every((c) => c.source === 'backfill' && !c.dirty)).toBe(true);
     expect(five[0].end.getTime() - five[0].start.getTime()).toBe(5 * 60_000);
   });
@@ -100,7 +101,30 @@ describe('HistoryLoader', () => {
     await loader.ensure(['NSE:TCS']);
     await loader.ensure(['NSE:TCS']);
 
-    expect(repository.all('5m')).toHaveLength(150);
+    expect(repository.all('5m')).toHaveLength(6 * 75);
+  });
+
+  it('keeps at most the volume-baseline sessions (10), never today', async () => {
+    const many = [
+      '2026-11-30',
+      '2026-12-01',
+      '2026-12-02',
+      '2026-12-03',
+      '2026-12-04',
+      '2026-12-07',
+      '2026-12-08',
+      ...DAYS,
+    ];
+    const { loader, repository } = setup(fakeSource([...many, '2026-12-17']));
+
+    await loader.ensure(['NSE:TCS']);
+
+    const days = [
+      ...new Set(
+        repository.all('5m').map((c) => c.start.toISOString().slice(0, 10)),
+      ),
+    ].sort();
+    expect(days).toEqual(many.slice(-10));
   });
 
   it('alerts for a failing symbol and still loads the others', async () => {

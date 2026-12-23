@@ -10,6 +10,8 @@ export interface RuleResult {
   id: string;
   passed: boolean;
   required: boolean;
+  /** Penalty points (scoring): set on failed scored rules and on SCORE rows. */
+  penalty?: number;
   detail: string;
 }
 

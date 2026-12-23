@@ -314,6 +314,20 @@ Look at the backend logs too. Lines are structured JSON and always carry the mod
 
 ## 7. Reading the results
 
+### Why a stock did or did not trade (Market Desk)
+
+On the Market Desk (`apps/frontend`, `npm run dev`, then `http://127.0.0.1:5173`), select a stock. Under its chart, **Decision context** tells that stock's day:
+
+- **Funnel:** how many 5-minute checks got past each stage (gates, regime, direction, setup, signal, risk, entry, exit). The stage where the count drops to 0 is highlighted: "Stopped at: Setup fired" means no setup ever fired.
+- **Timeline:** why it was picked, regime and direction changes, each check's conclusion in plain words ("No setup: Level breakout – breakout volume too low"), near misses, signals, risk decisions (each failed check named), entries, stop moves, exits with P&L and R, and news. Identical checks in a row merge into one line ("09:30–09:40 … ×3"); click it for the latest values.
+- **Near miss:** a setup whose rules were all checked and exactly one failed. A setup that stopped early (outside its window, CPR day type, no pullback yet) is shown as a check, never as a near miss.
+- **Chart markers:** direction change, near miss, signal (red when risk rejected it), entry, exit, stop moved and news, plus the opening-range box, the lunch band, and entry/stop/target lines while a position is open. Click a marker to find its row, or a row to highlight its marker.
+- **Other days:** pick a date to read an earlier day's timeline. The chart shows today only, so its markers appear only for today.
+
+It refreshes every 30 seconds and only reads the database (`GET /api/analytics/timeline?symbol=NSE:TMCV&date=YYYY-MM-DD`).
+
+### Trading analytics
+
 Open **`http://127.0.0.1:3000/chart/dashboard.html`**.
 
 - **Filters:** mode (use `paper`), date range, symbol, setup. Press _Apply_.
@@ -372,13 +386,16 @@ Full detail and worked examples: [rules.md](rules.md).
 
 ## 10. News scoring (optional)
 
-With `ANTHROPIC_API_KEY` set, the system polls NSE corporate announcements every ~2.5 minutes (08:30–15:30), skips routine filings and stocks outside your watchlist, and asks Claude to classify each announcement (category, sentiment, impact, confidence). Scores fade with a 90-minute half-life and feed the news filter and the exit-on-adverse-news rule.
+With `ANTHROPIC_API_KEY` set, the system polls NSE corporate announcements every ~2.5 minutes (08:30–15:30), skips routine filings and companies outside the day's universe (the Nifty 100, plus picks, open positions and `MARKET_DATA_WATCHLIST`), and asks Claude to classify each announcement (category, sentiment, impact, confidence). Scores fade with a 90-minute half-life and feed the scanner's news factor, the news filter, the high-impact-news risk check and the exit-on-adverse-news rule.
 
-- If Claude or NSE is unavailable, you get a neutral score and trading continues.
+- **Source:** NSE's announcements RSS on its archive host (`newsConfig.source: 'NSE_RSS'`, the default). It needs no cookies; the `www.nseindia.com` API (`'NSE_API'`) answers many connections with HTTP 403 or times out. The RSS names the company rather than the symbol, so announcements are matched by company name using the Nifty 100 file's names.
+- **Cost:** matching the whole universe means more announcements reach Claude than with the watchlist alone, typically a few dozen a day after routine filings are skipped.
+- **If the feed fails 3 polls in a row** (about 7.5 minutes; `outageAfterFailures`), an error alert says the news feed is down and that the news checks cannot block anything until it recovers; a second alert says when it is back. Trading continues on technicals alone in the meantime.
+- If Claude is unavailable, you get a neutral score and trading continues.
 - Scores and raw model output are saved (`news_scores`) for audit.
 - Without a key, news is neutral and a warning is logged at startup.
 - **Check quality:** `npm run news:eval` scores a small built-in test set with the real model and prints accuracy. The shipped 24 cases are starters; replace them with about 50 real, hand-labelled announcements in `src/news/evalSet.ts` before trusting the numbers. Each run costs one API call per case.
-- NSE sometimes blocks automated requests; expect warnings and neutral news in that case.
+- To check the feed from your machine: `curl -s -m 15 -A "Mozilla/5.0" https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml | head -c 500` should print RSS starting with `<rss`.
 
 ## 11. Replay: re-running a recorded day
 
@@ -404,11 +421,79 @@ The report shows the funnel (where trades stop), the rules that block most, and 
 
 `--set key=number` changes a numeric threshold for that run only. `--experiment name` switches on a named experiment:
 
-| Experiment     | What it changes                                                                                                                      |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `orbTrendGate` | ORB may run on a CPR "range-likely" day when Nifty's regime is a trend in the trade's direction (`orb.dayTypeGate: 'CPR_OR_TREND'`). |
+| Experiment          | What it changes                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `orbTrendGate`      | ORB may run on a CPR "range-likely" day when Nifty's regime is a trend in the trade's direction (`orb.dayTypeGate: 'CPR_OR_TREND'`).                                                                                                                                                                                                                                             |
+| `volByTimeOfDay`    | The volume rules (A4, B5, C4, C6) compare each candle with the usual volume of its time slot (the median of the last 10 sessions, e.g. all 11:40 candles) instead of the previous 20 candles, which read low all morning because volume falls from the open to about 13:00 (`volume.basis: 'TIME_OF_DAY'`). A slot with fewer than 5 sessions falls back to the 20-candle ratio. |
+| `orbLite`           | ORB as commonly traded: no stock-direction match (A1) and no CPR day-type gate. A stock without a direction may trade the side its price breaks out of the opening range, if the Nifty regime allows that side; a stock whose own direction points the other way is still skipped (`orb.requireBias: false`, `orb.dayTypeGate: 'OFF'`).                                          |
+| `sidewaysAllSetups` | On a SIDEWAYS Nifty, ORB and level breakouts may run too, not only pullbacks, still at the sideways half size (`regime.sidewaysSetups: 'ALL'`). ORB-lite needs this to run on sideways days.                                                                                                                                                                                     |
+| `scoring`           | Confirmations cost penalty points instead of blocking the trade; see [Penalty scoring](#penalty-scoring) (`scoring.mode: 'ON'`).                                                                                                                                                                                                                                                 |
 
-Experiments are off in `config/rules.ts`. A SIDEWAYS regime still allows only the pullback setup.
+Experiments are off in `config/rules.ts`.
+
+**Volume ratios in rule details.** Every volume rule shows both measures, for example `volume ratio 0.71 >= 1.2 [0.71x last 20 candles; 1.50x usual for 11:40 (10 sessions)]`: the first number is the one the rule used. C6 (pullback trigger) lists its three parts, for example `candle red: ok; close 5342.5 below previous low 5341: FAIL; volume ratio 1.41 >= 1.2: ok`.
+
+**History for the time-of-day baseline.** Each morning the day's picks get 10 earlier sessions of 5m/15m candles (one Kite request per stock, as before). After the close, stocks recorded in the last week are topped up the same way, so earlier days can be replayed with `volByTimeOfDay`. Until a stock has 5 stored sessions, its time-of-day ratio is `n/a` and the rule falls back to the 20-candle ratio. A SIDEWAYS regime still allows only the pullback setup.
+
+### Penalty scoring
+
+Under the live rules every confirmation must pass, so one weak point drops a trade. With scoring, each weak point adds penalty points instead:
+
+| Group    | Warning sign (rules)                                              | Points | Group limit |
+| -------- | ----------------------------------------------------------------- | ------ | ----------- |
+| Trend    | Nifty sideways, or trending against a high-impact news trade      | 15     | 25          |
+|          | Stock has no direction (A1, B1, C1)                               | 15     |             |
+|          | Wrong side of VWAP, or VWAP/EMAs not aligned (A5, B7)             | 10     |             |
+| Volume   | Breakout or trigger volume below the rule (A4, B5, C6)            | 15     | 25          |
+|          | The same, below half of what the rule asks                        | 25     |             |
+|          | Pullback volume high (C4)                                         | 10     |             |
+| Extended | RSI stretched, far from VWAP, far past the range (A6, C7, F1, F3) | 10     | 20          |
+| Day type | CPR says range day (A_DAYTYPE)                                    | 10     |             |
+| Candle   | Small breakout candle body (B6)                                   | 10     |             |
+
+- **Total:** below 20 trades at full size, 20 to 39 at half size, 40 or more is skipped. The size is never larger than the regime allows, so a sideways day stays at half size.
+- **Group limits** stop one fact from counting several times: a weak trend shows up in the Nifty, the stock direction and VWAP together, but costs at most 25.
+- **Always pass/fail:** all gates, the event that defines a setup (the close beyond the range or level; the trend, pullback and trigger candle), gap and range size, stop width, room to the next level, news, sector, cooldown, spike candles, and all of `risk.ts`. Trades against the Nifty trend (except on high-impact news) or against the stock's own direction are never taken.
+- With scoring on, all setups may run on a sideways day, for either side if the stock has no direction. If several fire, the one with the fewest points trades.
+
+`scoring.mode` in `config/rules.ts` is `SHADOW`: the live rules still decide, and each check where a setup fired under scoring also stores a `SCORE_SHADOW` row with the points and what scoring would have done. The Decision context panel shows it as "Score (information only)". `OFF` stops recording it. The points and limits are starting guesses: change them for a replay with `overrides`, for example `"scoring.skipAt": 35`.
+
+```sql
+SELECT ts AT TIME ZONE 'Asia/Kolkata' AS time, symbol, r->>'detail' AS score
+FROM rule_evaluations, jsonb_array_elements(results) r
+WHERE mode = 'paper' AND r->>'id' = 'SCORE_SHADOW'
+ORDER BY ts DESC LIMIT 50;
+```
+
+### Rule configurations (configs/\*.json)
+
+A configuration is a file in `apps/backend/configs/`: a name, a description, experiments and numeric overrides. It changes nothing live, and `risk.ts` can never be overridden. Five ship with the code:
+
+| Config               | Tests                                                                                                |
+| -------------------- | ---------------------------------------------------------------------------------------------------- |
+| `volume-time-of-day` | `volByTimeOfDay`                                                                                     |
+| `sideways-breakouts` | `sidewaysAllSetups`                                                                                  |
+| `orb-lite`           | `orbLite` + `sidewaysAllSetups` (compare with `sideways-breakouts` to see what ORB-lite itself adds) |
+| `combined`           | the three above                                                                                      |
+| `scoring`            | `scoring` alone                                                                                      |
+
+```bash
+npm run sim:compare -- --all-configs --date 2026-12-23
+npm run sim:compare -- --config orb-lite --config sideways-breakouts --from 2026-12-21
+```
+
+Keep 2–4 configs at a time and decide them before looking at results: with many configs, one always wins by luck. Choose on some days, confirm on later ones.
+
+### Nightly comparison and running scorecard
+
+After each full session (not after a mid-session stop) the app replays the day for the live rules and every config, in the background, and stores one row per config in `config_scorecards` (`simulatorConfig.nightly.enabled`). The log says "Nightly comparison finished" with each config's trades and net R. Stopping the app cancels it; run it by hand with `npm run sim:nightly [-- --date YYYY-MM-DD]`, for example for an earlier day or after editing a config.
+
+```bash
+npm run sim:scorecard                       # every stored day
+npm run sim:scorecard -- --from 2026-12-21
+```
+
+It prints a day-by-config matrix of trades and net R, then the totals per config (trades, win %, gross, charges, net ₹, net R, worst drawdown). Keep a config only if it beats the baseline on net R over many days, including range days, and then run it in paper mode before anything else.
 
 ### Comparing an experiment over many days
 
@@ -435,6 +520,8 @@ Run npm commands in `apps/backend`.
 | `npm run replay -- ...`                   | Replay a recorded day (section 11)     |
 | `npm run sim -- ...`                      | Simulate a recorded day (section 11)   |
 | `npm run sim:compare -- ...`              | Compare rules over days (section 11)   |
+| `npm run sim:nightly -- ...`              | Replay a day for every config (11)     |
+| `npm run sim:scorecard -- ...`            | Running totals per config (11)         |
 | `npm run scanner:scorecard -- ...`        | Check the scanner's picks (5.5)        |
 | `npm run news:eval`                       | Measure news-scoring accuracy          |
 
@@ -445,6 +532,7 @@ Run npm commands in `apps/backend`.
 | `GET /market-data/status`, `/candles`, `/ltp`, `/stream` | Market data                                            |
 | `GET /api/analytics/summary                              | equity                                                 | breakdown | trades` | Analytics JSON |
 | `POST /api/analytics/etl?date=&mode=`                    | Rebuild one day                                        |
+| `GET /api/analytics/timeline?symbol=&date=`              | One stock's decision timeline (Market Desk)            |
 | `GET /chart/index.html`, `/chart/dashboard.html`         | Chart and dashboard                                    |
 | `GET /fundamental-analysis/:symbol`                      | Separate fundamentals report (needs `DALALOS_API_KEY`) |
 
@@ -452,25 +540,25 @@ Key database tables: `market_ticks`, `candles`, `indicator_snapshots`, `levels_d
 
 ## 13. Troubleshooting
 
-| Symptom                                                   | Likely cause and fix                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/health` shows `enabled: false`                          | `TRADING_ENABLED` is not `true` in `.env`. Fix and restart                                                                                                                                                                                                                                                                                                                                                                                          |
-| `running: false` after login                              | The day starts only when the feed first reports `connected`. Check `/market-data/status`; check logs for "Trading day failed to start"                                                                                                                                                                                                                                                                                                              |
-| Trading day fails with `column "short_id" does not exist` | Apply pending migrations with `npm run migrate` from `apps/backend`; migration 008 adds the persisted broker-tag mapping. The next feed connection retries day startup. A restart loses the in-memory paper order book                                                                                                                                                                                                                              |
-| "History load failed" for a symbol                        | The log and alert include Kite's error message and error type when supplied. Check the historical data subscription, session and connection; do not assume the symbol is invalid                                                                                                                                                                                                                                                                    |
-| "Announcement fetch failed"                               | NSE polling failed, not trading startup or the LLM call. `NSE session request` identifies the homepage cookie request; `NSE announcements request` identifies the API request. Each times out after `newsConfig.fetchTimeoutMs` (15 seconds); polling retries on the next 150-second interval without blocking trading. Check NSE reachability from the backend host and any HTTP errors. Missing news does not mean no adverse announcements exist |
-| ASM/GSM `asOf 1970-01-01` or no ALL-scope event warning   | Reference data still contains placeholders. Maintain `data-ref/asm-gsm.json` from official surveillance lists and `data-ref/events.json` from verified calendars; do not invent dates or events just to silence warnings                                                                                                                                                                                                                            |
-| Kite stream heartbeat timed out                           | No WebSocket message arrived for over 30 seconds. The stream reconnects automatically; check the connection and market-data status if it repeats. This is separate from database migration failures                                                                                                                                                                                                                                                 |
-| Backend fails at start with "Invalid environment"         | A required variable is missing or invalid (for example `DATABASE_URL`). The message names the variable, never its value                                                                                                                                                                                                                                                                                                                             |
-| "Only TRADING_MODE=paper is supported"                    | You set another mode. Use `paper`                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| Signals appear but are all rejected for the circuit check | Circuit limits did not load (Kite quote error or not logged in). Look for "Circuit limits could not be loaded"; log in again and restart                                                                                                                                                                                                                                                                                                            |
-| No signals at all                                         | Usual and normal: the rules are strict. Check that `NSE:NIFTY 50` is in the watchlist, history loaded, and `rule_evaluations` shows why candles were skipped                                                                                                                                                                                                                                                                                        |
-| `feed.live` is false                                      | A symbol is stale or Kite disconnected. Check the market-data status; the system repairs gaps from Kite history                                                                                                                                                                                                                                                                                                                                     |
-| "Not flat after square-off" alert                         | A position did not close in the simulated broker. Check `positions` and the logs                                                                                                                                                                                                                                                                                                                                                                    |
-| Dashboard empty                                           | No closed trades yet, or the ETL did not run. Pick the date and press _Rebuild day_                                                                                                                                                                                                                                                                                                                                                                 |
-| EADDRINUSE: port 3000 in use                              | Another copy of the backend is running. Stop it first                                                                                                                                                                                                                                                                                                                                                                                               |
-| Kite login fails                                          | Check API key/secret and the redirect URL in the Kite developer console                                                                                                                                                                                                                                                                                                                                                                             |
-| Database connection errors                                | `docker ps`; restart with `docker compose -f infra/docker/compose.yaml up -d database`                                                                                                                                                                                                                                                                                                                                                              |
+| Symptom                                                   | Likely cause and fix                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `/health` shows `enabled: false`                          | `TRADING_ENABLED` is not `true` in `.env`. Fix and restart                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `running: false` after login                              | The day starts only when the feed first reports `connected`. Check `/market-data/status`; check logs for "Trading day failed to start"                                                                                                                                                                                                                                                                                                                       |
+| Trading day fails with `column "short_id" does not exist` | Apply pending migrations with `npm run migrate` from `apps/backend`; migration 008 adds the persisted broker-tag mapping. The next feed connection retries day startup. A restart loses the in-memory paper order book                                                                                                                                                                                                                                       |
+| "History load failed" for a symbol                        | The log and alert include Kite's error message and error type when supplied. Check the historical data subscription, session and connection; do not assume the symbol is invalid                                                                                                                                                                                                                                                                             |
+| "Announcement fetch failed"                               | NSE polling failed, not trading startup or the LLM call. With the default RSS source the reason starts `NSE announcements RSS`; with `NSE_API`, `NSE session request` (homepage cookie) or `NSE announcements request` (API). Each times out after `newsConfig.fetchTimeoutMs` (15 seconds) and retries on the next 150-second poll. After 3 failures in a row a "News feed down" alert is raised. Missing news does not mean no adverse announcements exist |
+| ASM/GSM `asOf 1970-01-01` or no ALL-scope event warning   | Reference data still contains placeholders. Maintain `data-ref/asm-gsm.json` from official surveillance lists and `data-ref/events.json` from verified calendars; do not invent dates or events just to silence warnings                                                                                                                                                                                                                                     |
+| Kite stream heartbeat timed out                           | No WebSocket message arrived for over 30 seconds. The stream reconnects automatically; check the connection and market-data status if it repeats. This is separate from database migration failures                                                                                                                                                                                                                                                          |
+| Backend fails at start with "Invalid environment"         | A required variable is missing or invalid (for example `DATABASE_URL`). The message names the variable, never its value                                                                                                                                                                                                                                                                                                                                      |
+| "Only TRADING_MODE=paper is supported"                    | You set another mode. Use `paper`                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Signals appear but are all rejected for the circuit check | Circuit limits did not load (Kite quote error or not logged in). Look for "Circuit limits could not be loaded"; log in again and restart                                                                                                                                                                                                                                                                                                                     |
+| No signals at all                                         | Usual and normal: the rules are strict. Check that `NSE:NIFTY 50` is in the watchlist, history loaded, and `rule_evaluations` shows why candles were skipped                                                                                                                                                                                                                                                                                                 |
+| `feed.live` is false                                      | A symbol is stale or Kite disconnected. Check the market-data status; the system repairs gaps from Kite history                                                                                                                                                                                                                                                                                                                                              |
+| "Not flat after square-off" alert                         | A position did not close in the simulated broker. Check `positions` and the logs                                                                                                                                                                                                                                                                                                                                                                             |
+| Dashboard empty                                           | No closed trades yet, or the ETL did not run. Pick the date and press _Rebuild day_                                                                                                                                                                                                                                                                                                                                                                          |
+| EADDRINUSE: port 3000 in use                              | Another copy of the backend is running. Stop it first                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Kite login fails                                          | Check API key/secret and the redirect URL in the Kite developer console                                                                                                                                                                                                                                                                                                                                                                                      |
+| Database connection errors                                | `docker ps`; restart with `docker compose -f infra/docker/compose.yaml up -d database`                                                                                                                                                                                                                                                                                                                                                                       |
 
 ## 14. Known limitations
 

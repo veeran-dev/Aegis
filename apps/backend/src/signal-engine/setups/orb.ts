@@ -4,8 +4,10 @@ import type { Side } from '../../types/core';
 import type { RuleResult } from '../../types/signal';
 import type { SetupEvaluation, StockContext } from '../context';
 import { failedRequired, fmt, rule } from '../rule';
+import { isVeryLowVolume, soften } from '../scoring';
 import { roundToTick } from '../tick';
 import { directionOf } from '../../shared/direction';
+import { volumeRatio } from '../volumeRatio';
 
 /**
  * Setup A: Opening Range Breakout (rules section 6.1, rules A1-A6).
@@ -18,32 +20,39 @@ export function evaluateOrb(
 ): SetupEvaluation {
   const dir = directionOf(side);
   const c = ctx.candle;
+  const vol = volumeRatio(c, config);
   const { levels } = ctx;
   const minutes = istMinutesOfDay(ctx.now);
 
-  const preconditions: RuleResult[] = [
-    rule(
-      'A_WINDOW',
-      minutes >= parseHhmm(config.time.orbStart) &&
-        minutes <= parseHhmm(config.time.orbEnd),
-      `ORB window ${config.time.orbStart}-${config.time.orbEnd}`,
-    ),
-    rule(
-      'A_DAYTYPE',
-      levels.dayType !== 'RANGE_LIKELY' ||
-        (config.orb.dayTypeGate === 'CPR_OR_TREND' &&
-          ctx.regime === (side === 'BUY' ? 'TREND_UP' : 'TREND_DOWN')),
-      config.orb.dayTypeGate === 'CPR_OR_TREND'
-        ? `day type ${levels.dayType}, regime ${ctx.regime}`
-        : `day type ${levels.dayType}`,
-    ),
-    rule(
-      'A_GAP',
-      levels.gapPct !== undefined &&
-        Math.abs(levels.gapPct) <= config.orb.maxGapPct,
-      `gap ${fmt(levels.gapPct ?? Number.NaN)}% (max ${config.orb.maxGapPct}%)`,
-    ),
-  ];
+  const preconditions: RuleResult[] = soften(
+    [
+      rule(
+        'A_WINDOW',
+        minutes >= parseHhmm(config.time.orbStart) &&
+          minutes <= parseHhmm(config.time.orbEnd),
+        `ORB window ${config.time.orbStart}-${config.time.orbEnd}`,
+      ),
+      rule(
+        'A_DAYTYPE',
+        config.orb.dayTypeGate === 'OFF' ||
+          levels.dayType !== 'RANGE_LIKELY' ||
+          (config.orb.dayTypeGate === 'CPR_OR_TREND' &&
+            ctx.regime === (side === 'BUY' ? 'TREND_UP' : 'TREND_DOWN')),
+        config.orb.dayTypeGate === 'CPR_OR_TREND'
+          ? `day type ${levels.dayType}, regime ${ctx.regime}`
+          : `day type ${levels.dayType}`,
+      ),
+      rule(
+        'A_GAP',
+        levels.gapPct !== undefined &&
+          Math.abs(levels.gapPct) <= config.orb.maxGapPct,
+        `gap ${fmt(levels.gapPct ?? Number.NaN)}% (max ${
+          config.orb.maxGapPct
+        }%)`,
+      ),
+    ],
+    config,
+  );
   if (failedRequired(preconditions).length > 0) {
     return { setup: 'ORB', eligible: false, results: preconditions };
   }
@@ -66,9 +75,14 @@ export function evaluateOrb(
   const minSize = config.orb.minOrAtrFrac * levels.atrDaily;
   const maxSize = config.orb.maxOrAtrFrac * levels.atrDaily;
 
-  const results: RuleResult[] = [
-    ...preconditions,
-    rule('A1', ctx.bias === dir.bias, `bias ${ctx.bias}, need ${dir.bias}`),
+  const checks: RuleResult[] = [
+    rule(
+      'A1',
+      !config.orb.requireBias || ctx.bias === dir.bias,
+      config.orb.requireBias
+        ? `bias ${ctx.bias}, need ${dir.bias}`
+        : `bias ${ctx.bias}; not required (ORB-lite)`,
+    ),
     rule(
       'A2',
       orSize >= minSize && orSize <= maxSize,
@@ -83,8 +97,10 @@ export function evaluateOrb(
     ),
     rule(
       'A4',
-      c.volRatio >= config.orb.minVolRatio,
-      `volume ratio ${fmt(c.volRatio)} >= ${config.orb.minVolRatio}`,
+      vol.value >= config.orb.minVolRatio,
+      `volume ratio ${fmt(vol.value)} >= ${config.orb.minVolRatio} [${
+        vol.detail
+      }]`,
     ),
     rule(
       'A5',
@@ -97,6 +113,14 @@ export function evaluateOrb(
       `chase ${fmt(dir.distance(c.close, breakLevel))} <= ${fmt(
         config.orb.maxChaseAtr * c.atr14,
       )}`,
+    ),
+  ];
+  const results = [
+    ...preconditions,
+    ...soften(
+      checks,
+      config,
+      isVeryLowVolume(vol.value, config.orb.minVolRatio, config) ? ['A4'] : [],
     ),
   ];
   if (failedRequired(results).length > 0) {

@@ -4,8 +4,10 @@ import type { Side } from '../../types/core';
 import type { RuleResult } from '../../types/signal';
 import type { SetupEvaluation, StockContext } from '../context';
 import { failedRequired, fmt, rule } from '../rule';
+import { isVeryLowVolume, soften } from '../scoring';
 import { roundToTick } from '../tick';
 import { directionOf, type Direction } from '../../shared/direction';
+import { volumeRatio } from '../volumeRatio';
 
 /** Absorbs floating-point noise when a price sits exactly on a boundary. */
 const EPSILON = 1e-9;
@@ -76,8 +78,7 @@ export function evaluateBreakout(
   const closedBeyond = earlier.some((x) => dir.beyond(x.close, level));
   const triggerPrice = dir.shift(level, config.breakout.closeBeyondAtr * atr5);
 
-  const results: RuleResult[] = [
-    ...preconditions,
+  const checks: RuleResult[] = [
     rule('B1', ctx.bias === dir.bias, `bias ${ctx.bias}, need ${dir.bias}`),
     rule('B2', true, `key level ${fmt(level)}`),
     rule(
@@ -92,8 +93,10 @@ export function evaluateBreakout(
     ),
     rule(
       'B5',
-      c.volRatio >= config.breakout.minVolRatio,
-      `volume ratio ${fmt(c.volRatio)} >= ${config.breakout.minVolRatio}`,
+      volumeRatio(c, config).value >= config.breakout.minVolRatio,
+      `volume ratio ${fmt(volumeRatio(c, config).value)} >= ${
+        config.breakout.minVolRatio
+      } [${volumeRatio(c, config).detail}]`,
     ),
     rule(
       'B6',
@@ -106,6 +109,20 @@ export function evaluateBreakout(
       `close vs VWAP ${fmt(c.vwap)}, EMA9 ${fmt(c.ema9)} vs EMA20 ${fmt(
         c.ema20,
       )}`,
+    ),
+  ];
+  const results = [
+    ...preconditions,
+    ...soften(
+      checks,
+      config,
+      isVeryLowVolume(
+        volumeRatio(c, config).value,
+        config.breakout.minVolRatio,
+        config,
+      )
+        ? ['B5']
+        : [],
     ),
   ];
   if (failedRequired(results).length > 0) {

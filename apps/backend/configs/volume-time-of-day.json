@@ -1,0 +1,5 @@
+{
+  "name": "volume-time-of-day",
+  "description": "Volume rules compare each candle with the usual volume of its time slot (10-session median) instead of the previous 20 candles.",
+  "experiments": ["volByTimeOfDay"]
+}
