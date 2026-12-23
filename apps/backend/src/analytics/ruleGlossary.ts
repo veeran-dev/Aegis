@@ -80,6 +80,7 @@ export const RULE_LABELS: Readonly<Record<string, string>> = {
   MAX_TRADES_DAY: 'Daily trade limit reached',
   MAX_OPEN_POSITIONS: 'Too many open positions',
   ONE_POSITION_PER_SYMBOL: 'Already in a position in this stock',
+  SECTOR_LIMIT: 'Another stock in this sector is open or waiting to fill',
   COOLDOWN: 'Cooling down after a stop-out',
   ASM_GSM: 'Stock is on the ASM/GSM surveillance list',
   HIGH_IMPACT_NEWS: 'High-impact news on this stock',

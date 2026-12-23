@@ -1,0 +1,2025 @@
+diff --git a/apps/backend/src/analytics/analytics.spec.ts b/apps/backend/src/analytics/analytics.spec.ts
+index 9002ad0..7929e26 100644
+--- a/apps/backend/src/analytics/analytics.spec.ts
++++ b/apps/backend/src/analytics/analytics.spec.ts
+@@ -84,7 +84,9 @@ describe('computeCosts', () => {
+   });
+ 
+   it('picks the rates in force on the date and fails before any exist', () => {
+-    expect(ratesFor('2026-12-17').effectiveFrom).toBe('2024-10-01');
++    expect(ratesFor('2026-02-28').effectiveFrom).toBe('2024-10-01');
++    expect(ratesFor('2026-03-01').effectiveFrom).toBe('2026-03-01');
++    expect(ratesFor('2026-03-01').exchangeTxnPct).toBe(0.0000307);
+     expect(() => ratesFor('2020-01-01')).toThrow('No cost rates');
+   });
+ });
+diff --git a/apps/backend/src/analytics/ruleGlossary.ts b/apps/backend/src/analytics/ruleGlossary.ts
+index 244ba58..0668bb5 100644
+--- a/apps/backend/src/analytics/ruleGlossary.ts
++++ b/apps/backend/src/analytics/ruleGlossary.ts
+@@ -80,6 +80,7 @@ export const RULE_LABELS: Readonly<Record<string, string>> = {
+   MAX_TRADES_DAY: 'Daily trade limit reached',
+   MAX_OPEN_POSITIONS: 'Too many open positions',
+   ONE_POSITION_PER_SYMBOL: 'Already in a position in this stock',
++  SECTOR_LIMIT: 'Another stock in this sector is open or waiting to fill',
+   COOLDOWN: 'Cooling down after a stop-out',
+   ASM_GSM: 'Stock is on the ASM/GSM surveillance list',
+   HIGH_IMPACT_NEWS: 'High-impact news on this stock',
+diff --git a/apps/backend/src/config/costs.ts b/apps/backend/src/config/costs.ts
+index 2d086ca..bffbadf 100644
+--- a/apps/backend/src/config/costs.ts
++++ b/apps/backend/src/config/costs.ts
+@@ -30,6 +30,17 @@ export const costRates: readonly CostRates[] = deepFreeze([
+     stampDutyBuyPct: 0.00003,
+     gstPct: 0.18,
+   },
++  {
++    // NSE circular FA73061: Rs 307 per crore per side (incl. IPFT) from 1 March 2026.
++    effectiveFrom: '2026-03-01',
++    brokeragePct: 0.0003,
++    brokerageCap: 20,
++    sttSellPct: 0.00025,
++    exchangeTxnPct: 0.0000307,
++    sebiFeePerCrore: 10,
++    stampDutyBuyPct: 0.00003,
++    gstPct: 0.18,
++  },
+ ]);
+ 
+ export const analyticsConfig = deepFreeze({
+diff --git a/apps/backend/src/config/execution.ts b/apps/backend/src/config/execution.ts
+index ef16a6e..7c313a1 100644
+--- a/apps/backend/src/config/execution.ts
++++ b/apps/backend/src/config/execution.ts
+@@ -39,10 +39,15 @@ export const executionConfig = deepFreeze({
+   /** Positions must be flat this many minutes after the square-off time. */
+   flatDeadlineMinutes: 5,
+   /**
+-   * The stop moves to entry plus this fraction of the price after T1, to cover
+-   * round-trip charges ("breakeven + costs", rules M3).
++   * After T1 the stop moves to entry plus the actual round-trip charges of the
++   * shares left, plus this fraction of the price for slippage (rules M3).
+    */
+-  breakevenCostPct: 0.0006,
++  breakevenSlippagePct: 0.0005,
++  /**
++   * With a very close T1 that could land at or beyond the current price, so
++   * the breakeven stop is never further than this fraction of the way to T1.
++   */
++  breakevenMaxT1Frac: 0.5,
+   paper: {
+     /** Adverse fill slippage for market and stop-market orders, in ticks. */
+     slippageTicks: 1,
+diff --git a/apps/backend/src/config/scanner.ts b/apps/backend/src/config/scanner.ts
+index ef2d60d..30cf961 100644
+--- a/apps/backend/src/config/scanner.ts
++++ b/apps/backend/src/config/scanner.ts
+@@ -46,9 +46,32 @@ export const scannerConfig = deepFreeze({
+     minPrice: 100,
+     /** Average daily range below this (percent of close) moves too little intraday. */
+     minAvgRangePct: 1.0,
++    /**
++     * The average daily range must be at least this many times the smallest
++     * target the risk limits allow (about 1.07%), or the stock rarely moves
++     * enough to cover its charges. Works next to minAvgRangePct.
++     */
++    minRangeToTarget: 2,
++    /**
++     * Stored and exchange previous close may differ by this much (percent);
++     * more means the history is not adjusted for a split or bonus.
++     */
++    maxPrevCloseMismatchPct: 5,
+     /** A bigger pre-open gap is an event move; ORB also skips gaps above 2%. */
+     maxAbsGapPct: 5,
+   },
++  corporateActions: {
++    fetchTimeoutMs: 15_000,
++    /** Ex-dates that change the share price basis (dividends do not count). */
++    purposes: [
++      'split',
++      'sub-division',
++      'consolidation',
++      'bonus',
++      'demerger',
++      'rights',
++    ],
++  },
+   /** Score weights; they sum to 1 (README.md section 6.3). */
+   weights: {
+     relVolume: 0.35,
+diff --git a/apps/backend/src/execution/executor.spec.ts b/apps/backend/src/execution/executor.spec.ts
+index 1a870cb..90df30b 100644
+--- a/apps/backend/src/execution/executor.spec.ts
++++ b/apps/backend/src/execution/executor.spec.ts
+@@ -165,7 +165,7 @@ describe('Executor: the full trade (paper)', () => {
+     await h.price(503.6);
+     expect(modify).toHaveBeenCalledWith(
+       expect.any(String),
+-      expect.objectContaining({ triggerPrice: 501, marketProtection: 2 }),
++      expect.objectContaining({ triggerPrice: 501.5, marketProtection: 2 }),
+     );
+     expect(
+       (await h.bookOf()).find((order) => parseTag(order.tag)?.kind === 'T'),
+@@ -310,11 +310,11 @@ describe('Executor: the full trade (paper)', () => {
+     expect(h.executor.stateOf('sig-1')).toMatchObject({
+       state: 'OPEN_HALF_BE',
+       openQty: 25,
+-      stop: 501,
++      stop: 501.5,
+     });
+     expect(await h.live('S')).toMatchObject({
+       quantity: 25,
+-      triggerPrice: 501,
++      triggerPrice: 501.5,
+     });
+     expect((await h.paper.getPositions())[0].netQty).toBe(25);
+ 
+diff --git a/apps/backend/src/execution/executor.ts b/apps/backend/src/execution/executor.ts
+index aa848bc..85458a5 100644
+--- a/apps/backend/src/execution/executor.ts
++++ b/apps/backend/src/execution/executor.ts
+@@ -7,6 +7,9 @@ import {
+ } from '../config/execution';
+ import { rules } from '../config/rules';
+ import type { AppLogger } from '../logger/appLogger';
++import { istDate } from '../clock/ist';
++import type { CostRates } from '../config/costs';
++import { ratesFor } from '../shared/charges';
+ import { directionOf } from '../shared/direction';
+ import { roundToTick } from '../signal-engine/tick';
+ import type { AlertLevel } from '../types/core';
+@@ -332,6 +335,7 @@ export class Executor {
+         signal,
+         decision.quantity,
+         this.deps.tickSizes.tickSize(signal.symbol),
++        ratesFor(istDate(this.deps.clock.now())),
+       ),
+       positionId: this.deps.newId(),
+       openedAt: undefined,
+@@ -1142,6 +1146,7 @@ export class Executor {
+       position,
+       openQty,
+       this.deps.tickSizes.tickSize(position.symbol),
++      ratesFor(istDate(this.deps.clock.now())),
+     );
+     return {
+       ctx,
+@@ -1172,6 +1177,7 @@ function newPositionFromSaved(
+   position: Position,
+   openQty: number,
+   tickSize: number,
++  costRates: CostRates,
+ ): PositionCtx {
+   const risk = Math.abs(position.entryPrice - position.stopLoss);
+   return {
+@@ -1188,6 +1194,7 @@ function newPositionFromSaved(
+     t2: position.t2,
+     riskPerShare: risk,
+     tickSize,
++    costRates,
+     entryWorking: false,
+     t1Done: position.state === 'OPEN_HALF_BE',
+     exiting: undefined,
+diff --git a/apps/backend/src/execution/positionMachine.spec.ts b/apps/backend/src/execution/positionMachine.spec.ts
+index e99537d..fef07b7 100644
+--- a/apps/backend/src/execution/positionMachine.spec.ts
++++ b/apps/backend/src/execution/positionMachine.spec.ts
+@@ -1,5 +1,6 @@
+ import * as fc from 'fast-check';
+ import { riskSignal } from '../../test/factories/risk';
++import { computeCharges, ratesFor } from '../shared/charges';
+ import {
+   newPosition,
+   pnlOf,
+@@ -10,6 +11,8 @@ import {
+   type PositionEvent,
+ } from './positionMachine';
+ 
++const RATES = ratesFor('2026-12-17');
++
+ /** Example 1: BUY 50 @ 500.65, stop 497.70, T1 503.60, T2 505.50. */
+ const signal = riskSignal({
+   entry: 500.65,
+@@ -46,7 +49,7 @@ function run(initial: PositionCtx, events: PositionEvent[]) {
+ 
+ /** A position whose entry order filled completely (and is therefore finished). */
+ const filled = (qty = 50) =>
+-  run(newPosition(signal, qty, 0.05), [
++  run(newPosition(signal, qty, 0.05, RATES), [
+     { type: 'ENTRY_FILL', qty, price: 500.65 },
+     { type: 'ENTRY_CLOSED' },
+   ]);
+@@ -58,7 +61,7 @@ const afterT1 = () =>
+ 
+ describe('entry', () => {
+   it('a new position waits for the entry fill', () => {
+-    const ctx = newPosition(signal, 50, 0.05);
++    const ctx = newPosition(signal, 50, 0.05, RATES);
+ 
+     expect(ctx).toMatchObject({
+       state: 'ENTRY_PENDING',
+@@ -69,7 +72,7 @@ describe('entry', () => {
+   });
+ 
+   it('the first fill opens the position and places the protective stop for the filled quantity', () => {
+-    const { ctx, actions } = run(newPosition(signal, 50, 0.05), [
++    const { ctx, actions } = run(newPosition(signal, 50, 0.05, RATES), [
+       { type: 'ENTRY_FILL', qty: 50, price: 500.65 },
+     ]);
+ 
+@@ -83,7 +86,7 @@ describe('entry', () => {
+   });
+ 
+   it('partial fills grow the stop to cover every filled share and average the price', () => {
+-    const { ctx, actions } = run(newPosition(signal, 50, 0.05), [
++    const { ctx, actions } = run(newPosition(signal, 50, 0.05, RATES), [
+       { type: 'ENTRY_FILL', qty: 20, price: 500.6 },
+       { type: 'ENTRY_FILL', qty: 30, price: 500.7 },
+     ]);
+@@ -96,7 +99,7 @@ describe('entry', () => {
+   });
+ 
+   it('an entry that closes without any fill cancels the position', () => {
+-    const { ctx } = run(newPosition(signal, 50, 0.05), [
++    const { ctx } = run(newPosition(signal, 50, 0.05, RATES), [
+       { type: 'ENTRY_CLOSED' },
+     ]);
+ 
+@@ -104,7 +107,7 @@ describe('entry', () => {
+   });
+ 
+   it('an entry that closes after a partial fill keeps the filled part open', () => {
+-    const { ctx } = run(newPosition(signal, 50, 0.05), [
++    const { ctx } = run(newPosition(signal, 50, 0.05, RATES), [
+       { type: 'ENTRY_FILL', qty: 20, price: 500.6 },
+       { type: 'ENTRY_CLOSED' },
+     ]);
+@@ -133,16 +136,41 @@ describe('targets (M3, M4)', () => {
+       state: 'OPEN_HALF_BE',
+       openQty: 25,
+       t1Done: true,
+-      stop: 500.95,
++      stop: 501.45,
+     });
+     expect(actions.at(-1)).toEqual({
+       type: 'MODIFY_STOP',
+       qty: 25,
+-      trigger: 500.95,
++      trigger: 501.45,
+     });
+     expect(ctx.realizedPnl).toBeCloseTo(25 * (503.7 - 500.65), 8);
+   });
+ 
++  it('the breakeven stop covers the actual charges of the shares left, and slippage', () => {
++    const { ctx } = afterT1();
++    const value = 25 * 500.65;
++    const charges = computeCharges(value, value, RATES).total;
++    const locked = 25 * (ctx.stop - 500.65);
++    expect(locked).toBeGreaterThan(charges);
++    expect(locked - charges).toBeCloseTo(value * 0.0005, 0);
++  });
++
++  it('the breakeven stop stays halfway to a very close T1, never at the price', () => {
++    const tight = riskSignal({
++      entry: 500,
++      stopLoss: 499.4,
++      riskPerShare: 0.6,
++      t1: 500.6,
++      t2: 501.2,
++    });
++    const { ctx } = run(newPosition(tight, 50, 0.05, RATES), [
++      { type: 'ENTRY_FILL', qty: 50, price: 500 },
++      { type: 'TICK', price: 500.6 },
++      { type: 'EXIT_FILL', qty: 25, price: 500.6, reason: 'T1' },
++    ]);
++    expect(ctx.stop).toBe(500.3);
++  });
++
+   it('asks for the T1 exit only once', () => {
+     const { actions } = run(filled().ctx, [
+       { type: 'TICK', price: 503.6 },
+@@ -153,13 +181,13 @@ describe('targets (M3, M4)', () => {
+   });
+ 
+   it('one share cannot be split: the partial is skipped but breakeven is still set', () => {
+-    const one = run(newPosition(signal, 1, 0.05), [
++    const one = run(newPosition(signal, 1, 0.05, RATES), [
+       { type: 'ENTRY_FILL', qty: 1, price: 500.65 },
+     ]);
+ 
+     const { ctx, actions } = run(one.ctx, [{ type: 'TICK', price: 503.7 }]);
+ 
+-    expect(actions).toEqual([{ type: 'MODIFY_STOP', qty: 1, trigger: 500.95 }]);
++    expect(actions).toEqual([{ type: 'MODIFY_STOP', qty: 1, trigger: 501.45 }]);
+     expect(ctx.state).toBe('OPEN_HALF_BE');
+   });
+ 
+@@ -205,7 +233,7 @@ describe('stop (M1)', () => {
+   });
+ 
+   it('cancels a still-working entry order when the stop closes the position', () => {
+-    const partial = run(newPosition(signal, 50, 0.05), [
++    const partial = run(newPosition(signal, 50, 0.05, RATES), [
+       { type: 'ENTRY_FILL', qty: 20, price: 500.65 },
+     ]).ctx;
+ 
+@@ -256,7 +284,7 @@ describe('hard exits (M2, kill switch)', () => {
+   });
+ 
+   it('a hard exit while the entry is still pending only cancels the entry', () => {
+-    const { ctx, actions } = run(newPosition(signal, 50, 0.05), [
++    const { ctx, actions } = run(newPosition(signal, 50, 0.05, RATES), [
+       { type: 'KILL_SWITCH' },
+     ]);
+ 
+@@ -265,7 +293,7 @@ describe('hard exits (M2, kill switch)', () => {
+   });
+ 
+   it('a late fill after a hard exit was requested is placed with a stop and closed at once', () => {
+-    const { actions } = run(newPosition(signal, 50, 0.05), [
++    const { actions } = run(newPosition(signal, 50, 0.05, RATES), [
+       { type: 'KILL_SWITCH' },
+       { type: 'ENTRY_FILL', qty: 10, price: 500.65 },
+     ]);
+@@ -278,7 +306,7 @@ describe('hard exits (M2, kill switch)', () => {
+   });
+ 
+   it('also cancels a partially filled entry that is still working', () => {
+-    const partial = run(newPosition(signal, 50, 0.05), [
++    const partial = run(newPosition(signal, 50, 0.05, RATES), [
+       { type: 'ENTRY_FILL', qty: 20, price: 500.65 },
+     ]).ctx;
+ 
+@@ -388,6 +416,7 @@ describe('adverse news (M7)', () => {
+         }),
+         10,
+         0.05,
++        RATES,
+       ),
+       [{ type: 'ENTRY_FILL', qty: 10, price: 500 }],
+     ).ctx;
+@@ -401,7 +430,7 @@ describe('adverse news (M7)', () => {
+ 
+ describe('trailing and stall (M8, M9, M10)', () => {
+   it('M8 trails to the highest of the last-2-candle low and EMA9 minus buffers, only upwards', () => {
+-    // after T1 the stop is 500.95. lows [501.6, 502.1] - 0.30 buffer = 501.30; ema9 503 - 0.6 = 502.40
++    // after T1 the stop is 501.45. lows [501.6, 502.1] - 0.30 buffer = 501.30; ema9 503 - 0.6 = 502.40
+     const { ctx, actions } = run(afterT1().ctx, [
+       {
+         type: 'CANDLE',
+@@ -444,9 +473,9 @@ describe('trailing and stall (M8, M9, M10)', () => {
+       },
+     ]);
+ 
+-    expect(ctx.stop).toBe(500.95);
++    expect(ctx.stop).toBe(501.45);
+     expect(
+-      actions.filter((a) => a.type === 'MODIFY_STOP' && a.trigger > 500.95),
++      actions.filter((a) => a.type === 'MODIFY_STOP' && a.trigger > 501.45),
+     ).toEqual([]);
+   });
+ 
+@@ -530,7 +559,7 @@ describe('trailing and stall (M8, M9, M10)', () => {
+       },
+     ]);
+ 
+-    expect(ctx.stop).toBe(500.95);
++    expect(ctx.stop).toBe(501.45);
+     expect(ctx.stall).toBeUndefined();
+   });
+ });
+@@ -547,7 +576,7 @@ describe('short positions mirror long ones', () => {
+   });
+ 
+   it('T1, breakeven, and stop fills are mirrored', () => {
+-    const { ctx, actions } = run(newPosition(shortSignal, 50, 0.05), [
++    const { ctx, actions } = run(newPosition(shortSignal, 50, 0.05, RATES), [
+       { type: 'ENTRY_FILL', qty: 50, price: mirror(500.65) },
+       { type: 'TICK', price: mirror(503.7) },
+       { type: 'EXIT_FILL', qty: 25, price: mirror(503.7), reason: 'T1' },
+@@ -557,10 +586,10 @@ describe('short positions mirror long ones', () => {
+       [
+         { type: 'PLACE_STOP', qty: 50, trigger: mirror(497.7) },
+         { type: 'EXIT', qty: 25, reason: 'T1' },
+-        { type: 'MODIFY_STOP', qty: 25, trigger: mirror(500.95) + 0 },
++        { type: 'MODIFY_STOP', qty: 25, trigger: mirror(501.45) + 0 },
+       ].map((a) => ({
+         ...a,
+-        ...(a.type === 'MODIFY_STOP' ? { trigger: 499.05 } : {}),
++        ...(a.type === 'MODIFY_STOP' ? { trigger: 498.55 } : {}),
+       })),
+     );
+     expect(ctx.state).toBe('OPEN_HALF_BE');
+@@ -568,7 +597,7 @@ describe('short positions mirror long ones', () => {
+   });
+ 
+   it('computes unrealized profit with the sign of the side', () => {
+-    const { ctx } = run(newPosition(shortSignal, 10, 0.05), [
++    const { ctx } = run(newPosition(shortSignal, 10, 0.05, RATES), [
+       { type: 'ENTRY_FILL', qty: 10, price: 499.35 },
+       { type: 'TICK', price: 498.35 },
+     ]);
+@@ -656,7 +685,7 @@ describe('invariants over random event sequences (property based)', () => {
+                   t2: 494,
+                 },
+           );
+-          let ctx = step(newPosition(sig, 50, 0.05), {
++          let ctx = step(newPosition(sig, 50, 0.05, RATES), {
+             type: 'ENTRY_FILL',
+             qty: 50,
+             price: 500,
+diff --git a/apps/backend/src/execution/positionMachine.ts b/apps/backend/src/execution/positionMachine.ts
+index f08010f..3f768ce 100644
+--- a/apps/backend/src/execution/positionMachine.ts
++++ b/apps/backend/src/execution/positionMachine.ts
+@@ -1,5 +1,7 @@
++import type { CostRates } from '../config/costs';
+ import { executionConfig, type ExecutionConfig } from '../config/execution';
+ import { rules, type RulesConfig } from '../config/rules';
++import { computeCharges } from '../shared/charges';
+ import { directionOf, type Direction } from '../shared/direction';
+ import type { Side } from '../types/core';
+ import type { ExitReason, PositionState } from '../types/order';
+@@ -25,6 +27,8 @@ export interface PositionCtx {
+   /** Risk per share at entry; the unit of R for time-stop checks. */
+   riskPerShare: number;
+   tickSize: number;
++  /** Charge rates of the trade date, for the breakeven stop. */
++  costRates: CostRates;
+   /** The entry order is still live (and must be cancelled on an exit). */
+   entryWorking: boolean;
+   t1Done: boolean;
+@@ -83,6 +87,7 @@ export function newPosition(
+   signal: Signal,
+   quantity: number,
+   tickSize: number,
++  costRates: CostRates,
+ ): PositionCtx {
+   return {
+     signalId: signal.id,
+@@ -98,6 +103,7 @@ export function newPosition(
+     t2: signal.t2,
+     riskPerShare: signal.riskPerShare,
+     tickSize,
++    costRates,
+     entryWorking: true,
+     t1Done: false,
+     exiting: undefined,
+@@ -347,8 +353,14 @@ function moveToBreakeven(
+   dir: Direction,
+   execution: ExecutionConfig,
+ ): Step {
++  const value = ctx.openQty * ctx.entryPrice;
++  const charges = computeCharges(value, value, ctx.costRates).total;
++  const offset = Math.min(
++    charges / ctx.openQty + execution.breakevenSlippagePct * ctx.entryPrice,
++    execution.breakevenMaxT1Frac * dir.distance(ctx.t1, ctx.entryPrice),
++  );
+   const breakeven = roundToTick(
+-    dir.shift(ctx.entryPrice, ctx.entryPrice * execution.breakevenCostPct),
++    dir.shift(ctx.entryPrice, offset),
+     ctx.tickSize,
+   );
+   if (!dir.beyond(breakeven, ctx.stop)) {
+diff --git a/apps/backend/src/execution/reconcile.spec.ts b/apps/backend/src/execution/reconcile.spec.ts
+index ba71f3b..77fe3be 100644
+--- a/apps/backend/src/execution/reconcile.spec.ts
++++ b/apps/backend/src/execution/reconcile.spec.ts
+@@ -1,3 +1,4 @@
++import { ratesFor } from '../shared/charges';
+ import { riskSignal } from '../../test/factories/risk';
+ import type { BrokerOrder, BrokerPosition } from './broker';
+ import { newPosition, step, type PositionCtx } from './positionMachine';
+@@ -6,7 +7,7 @@ import { buildTag, shortId } from './orderTag';
+ 
+ const signal = riskSignal({ id: 'sig-1', symbol: 'NSE:TCS' });
+ const openPosition = (): PositionCtx =>
+-  step(newPosition(signal, 50, 0.05), {
++  step(newPosition(signal, 50, 0.05, ratesFor('2026-12-17')), {
+     type: 'ENTRY_FILL',
+     qty: 50,
+     price: 500.65,
+@@ -84,7 +85,7 @@ describe('planReconcile', () => {
+   });
+ 
+   it('ignores positions that are not open yet', () => {
+-    const pending = newPosition(signal, 50, 0.05);
++    const pending = newPosition(signal, 50, 0.05, ratesFor('2026-12-17'));
+ 
+     const plan = planReconcile([pending], [], []);
+ 
+diff --git a/apps/backend/src/news/nseRssSource.ts b/apps/backend/src/news/nseRssSource.ts
+index 35d92c1..96beb7f 100644
+--- a/apps/backend/src/news/nseRssSource.ts
++++ b/apps/backend/src/news/nseRssSource.ts
+@@ -1,3 +1,4 @@
++import { fetchRss, rssItems, rssTag } from '../shared/rss';
+ import { createHash } from 'node:crypto';
+ import { newsConfig } from '../config/news';
+ import type { Announcement } from '../types/news';
+@@ -12,36 +13,9 @@ import type { AnnouncementSource } from './ports';
+ export const NSE_ANNOUNCEMENTS_RSS =
+   'https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml';
+ 
+-const HEADERS = {
+-  'user-agent':
+-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
+-    '(KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+-  accept: 'application/rss+xml, application/xml;q=0.9, */*;q=0.8',
+-};
+-
+ /** "SBIPVTBNK  : SBI Funds ..." — some descriptions start with the symbol. */
+ const SYMBOL_PREFIX = /^([A-Z0-9&._-]{2,20})\s+:\s+/;
+ 
+-function decodeXml(text: string): string {
+-  return text
+-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+-    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) =>
+-      String.fromCodePoint(parseInt(hex, 16)),
+-    )
+-    .replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(Number(dec)))
+-    .replace(/&quot;/g, '"')
+-    .replace(/&apos;/g, "'")
+-    .replace(/&lt;/g, '<')
+-    .replace(/&gt;/g, '>')
+-    .replace(/&amp;/g, '&')
+-    .trim();
+-}
+-
+-function tag(item: string, name: string): string {
+-  const match = new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(item);
+-  return match ? decodeXml(match[1]) : '';
+-}
+-
+ /**
+  * Parses the RSS. Each item: title = company name, description = text then
+  * "|SUBJECT: <subject>", pubDate = "23-Dec-2026 08:27:04" (IST). Items that
+@@ -49,11 +23,10 @@ function tag(item: string, name: string): string {
+  */
+ export function parseNseRss(xml: string): Announcement[] {
+   const announcements: Announcement[] = [];
+-  for (const match of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
+-    const item = match[1];
+-    const companyName = tag(item, 'title');
+-    const description = tag(item, 'description');
+-    const pubDate = tag(item, 'pubDate');
++  for (const item of rssItems(xml)) {
++    const companyName = rssTag(item, 'title');
++    const description = rssTag(item, 'description');
++    const pubDate = rssTag(item, 'pubDate');
+     const publishedAt = parseNseTime(pubDate);
+     if (!companyName || !publishedAt) continue;
+ 
+@@ -87,34 +60,11 @@ export class NseRssAnnouncementSource implements AnnouncementSource {
+   constructor(private readonly url: string = NSE_ANNOUNCEMENTS_RSS) {}
+ 
+   async fetch(): Promise<Announcement[]> {
+-    let response: Response;
+-    try {
+-      response = await fetch(this.url, {
+-        headers: HEADERS,
+-        signal: AbortSignal.timeout(newsConfig.fetchTimeoutMs),
+-      });
+-    } catch (error) {
+-      const reason =
+-        typeof error === 'object' &&
+-        error !== null &&
+-        'name' in error &&
+-        error.name === 'TimeoutError'
+-          ? `timed out after ${newsConfig.fetchTimeoutMs}ms`
+-          : `failed: ${error instanceof Error ? error.message : String(error)}`;
+-      const failure = new Error(`NSE announcements RSS ${reason}`);
+-      Object.defineProperty(failure, 'cause', { value: error });
+-      throw failure;
+-    }
+-    if (!response.ok) {
+-      await response.body?.cancel();
+-      throw new Error(`NSE announcements RSS returned HTTP ${response.status}`);
+-    }
+-    const xml = await response.text();
+-    if (!xml.includes('<rss')) {
+-      throw new Error(
+-        'NSE announcements RSS returned something other than RSS',
+-      );
+-    }
++    const xml = await fetchRss(
++      this.url,
++      'NSE announcements RSS',
++      newsConfig.fetchTimeoutMs,
++    );
+     return parseNseRss(xml);
+   }
+ }
+diff --git a/apps/backend/src/orchestrator/trading.runtime.ts b/apps/backend/src/orchestrator/trading.runtime.ts
+index 1adc5d0..0a9518c 100644
+--- a/apps/backend/src/orchestrator/trading.runtime.ts
++++ b/apps/backend/src/orchestrator/trading.runtime.ts
+@@ -32,6 +32,7 @@ import { MarketDataService } from '../market-data/market-data.service';
+ import { AnthropicClient } from '../news/anthropicClient';
+ import { NseAnnouncementSource } from '../news/nseSource';
+ import { NseRssAnnouncementSource } from '../news/nseRssSource';
++import { NseCorporateActions } from '../scanner/nseCorporateActions';
+ import { PgScoreStore } from '../news/pgScoreStore';
+ import { newsConfig } from '../config/news';
+ import { DomainWriter } from '../logger/domainWriter';
+@@ -159,6 +160,7 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
+       tagStore: executionStore,
+       circuits: this.marketData,
+       preOpen: this.marketData,
++      corporateActions: new NseCorporateActions(),
+       universe: this.universe(clock),
+       selections: new PgSelectionStore(pool, env.mode),
+       feed: {
+diff --git a/apps/backend/src/orchestrator/tradingSystem.ts b/apps/backend/src/orchestrator/tradingSystem.ts
+index f3df45f..852fa86 100644
+--- a/apps/backend/src/orchestrator/tradingSystem.ts
++++ b/apps/backend/src/orchestrator/tradingSystem.ts
+@@ -62,7 +62,11 @@ import { scheduleDay } from './daySchedule';
+ import { checkReferenceData } from './referenceDataChecks';
+ import { Scanner } from '../scanner/scanner';
+ import type { ScannerConfig } from '../config/scanner';
+-import type { FeedControl, PreOpenSource } from '../scanner/ports';
++import type {
++  CorporateActionSource,
++  FeedControl,
++  PreOpenSource,
++} from '../scanner/ports';
+ import type { UniverseProvider } from '../scanner/universe';
+ import type { SelectionStore } from '../scanner/selectionStore';
+ 
+@@ -95,6 +99,8 @@ export interface TradingSystemDeps {
+   circuits: CircuitSource;
+   /** Pre-open prices for the scanner (Kite quotes); without it the scanner ranks without gaps. */
+   preOpen?: PreOpenSource;
++  /** Split and bonus ex-dates, so the scanner can skip those stocks. */
++  corporateActions?: CorporateActionSource;
+   /** Stocks the scanner searches each morning; without it the watchlist is traded. */
+   universe?: UniverseProvider;
+   /** Today's saved picks, so a restart resumes the same stocks. */
+@@ -262,6 +268,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+     restricted: new ConfigRestrictedList({
+       asmGsm: referenceData.asmGsm.symbols,
+     }),
++    sectorOf: (symbol) => daySectors.sectorOf(symbol),
+     store: deps.dailyStateStore,
+     logger,
+   });
+@@ -285,6 +292,11 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+     groups: referenceData.groups,
+     restricted: referenceData.asmGsm.symbols,
+     ...(deps.preOpen ? { preOpen: deps.preOpen } : {}),
++    tickSize: (symbol) => master.tickSize(symbol),
++    ...(deps.corporateActions
++      ? { corporateActions: deps.corporateActions }
++      : {}),
++    symbolForCompany: (name) => newsMapper.map('', name),
+     logger,
+     alert: (level, message) => alert.emit('system.alert', { level, message }),
+     ...(deps.scannerConfig ? { config: deps.scannerConfig } : {}),
+diff --git a/apps/backend/src/risk-manager/checks.spec.ts b/apps/backend/src/risk-manager/checks.spec.ts
+index 6af5777..54f64ab 100644
+--- a/apps/backend/src/risk-manager/checks.spec.ts
++++ b/apps/backend/src/risk-manager/checks.spec.ts
+@@ -28,6 +28,7 @@ import {
+   minRewardRisk,
+   minStopDistance,
+   onePositionPerSymbol,
++  oneSectorPosition,
+   priceSanity,
+   riskPerTrade,
+   signalFresh,
+@@ -157,6 +158,13 @@ describe('MAX_TRADES_DAY / MAX_OPEN_POSITIONS / ONE_POSITION_PER_SYMBOL', () =>
+     ).toBe(false);
+   });
+ 
++  it('SECTOR_LIMIT rejects while another stock of the sector is open or pending', () => {
++    expect(passes(oneSectorPosition)).toBe(true);
++    expect(
++      passes(oneSectorPosition, { market: { sectorHeldBy: 'NSE:INFY' } }),
++    ).toBe(false);
++  });
++
+   it('ONE_POSITION_PER_SYMBOL rejects an open or pending position in the same symbol', () => {
+     expect(
+       passes(onePositionPerSymbol, {
+diff --git a/apps/backend/src/risk-manager/checks.ts b/apps/backend/src/risk-manager/checks.ts
+index 69c3ef9..db95c20 100644
+--- a/apps/backend/src/risk-manager/checks.ts
++++ b/apps/backend/src/risk-manager/checks.ts
+@@ -1,11 +1,8 @@
+ import { istDate, istMinutesOfDay, parseHhmm } from '../clock/ist';
+ import type { RiskConfig } from '../config/risk';
+ import { rules } from '../config/rules';
+-import {
+-  computeCharges,
+-  MissingCostRatesError,
+-  ratesFor,
+-} from '../shared/charges';
++import { MissingCostRatesError, ratesFor } from '../shared/charges';
++import { costToRiskOf } from '../shared/tradeCost';
+ import type { AccountState, RiskCheckResult } from '../types/risk';
+ import type { Signal } from '../types/signal';
+ import type { MarketView } from './ports';
+@@ -84,6 +81,20 @@ export const onePositionPerSymbol: RiskCheck = ({ signal, account }) => {
+   );
+ };
+ 
++/**
++ * One bet per sector (F6), counting approved entries that have not filled yet.
++ * The signal engine applies F6 when it evaluates; two signals from the same
++ * candle are only seen one after the other here.
++ */
++export const oneSectorPosition: RiskCheck = ({ market }) =>
++  result(
++    'SECTOR_LIMIT',
++    market.sectorHeldBy === undefined,
++    market.sectorHeldBy
++      ? `${market.sectorHeldBy} is open or pending in the same sector`
++      : 'no other position in the sector',
++  );
++
+ export const lossStreak: RiskCheck = ({ account, cfg }) =>
+   result(
+     'LOSS_STREAK',
+@@ -150,40 +161,25 @@ export const minRewardRisk: RiskCheck = ({ signal, cfg, size }) => {
+ };
+ 
+ export const costToRisk: RiskCheck = ({ signal, market, cfg, size }) => {
+-  const { entry, stopLoss, t2, side } = signal;
+-  const risk = size.quantity * size.riskPerShare;
+-  if (
+-    ![entry, stopLoss, t2, size.quantity, risk].every(Number.isFinite) ||
+-    entry <= 0 ||
+-    stopLoss <= 0 ||
+-    t2 <= 0 ||
+-    size.quantity <= 0 ||
+-    risk <= 0
+-  ) {
+-    return result('COST_TO_RISK', false, 'invalid prices, quantity, or risk');
+-  }
+-  const entryValue = size.quantity * entry;
+-  const exitValue = size.quantity * Math.max(t2, stopLoss);
+-  const buyValue = side === 'BUY' ? entryValue : exitValue;
+-  const sellValue = side === 'BUY' ? exitValue : entryValue;
+-  let charges: number;
++  let cost;
+   try {
+-    charges = computeCharges(
+-      buyValue,
+-      sellValue,
++    cost = costToRiskOf(
++      { ...signal, quantity: size.quantity, riskPerShare: size.riskPerShare },
+       ratesFor(istDate(market.now)),
+-    ).total;
++    );
+   } catch (error) {
+     if (!(error instanceof MissingCostRatesError)) throw error;
+     return result('COST_TO_RISK', false, error.message);
+   }
+-  const ratio = charges / risk;
++  if (!cost) {
++    return result('COST_TO_RISK', false, 'invalid prices, quantity, or risk');
++  }
+   return result(
+     'COST_TO_RISK',
+-    Number.isFinite(ratio) && ratio <= cfg.maxCostToRiskR + EPSILON,
+-    `charges ₹${charges.toFixed(2)}, risk ₹${risk.toFixed(2)}, ${ratio.toFixed(
+-      4,
+-    )}R <= ${cfg.maxCostToRiskR}R`,
++    Number.isFinite(cost.ratio) && cost.ratio <= cfg.maxCostToRiskR + EPSILON,
++    `charges ₹${cost.charges.toFixed(2)}, risk ₹${cost.risk.toFixed(
++      2,
++    )}, ${cost.ratio.toFixed(4)}R <= ${cfg.maxCostToRiskR}R`,
+   );
+ };
+ 
+@@ -348,6 +344,7 @@ export const RISK_CHECKS: readonly RiskCheck[] = [
+   maxTradesPerDay,
+   maxOpenPositions,
+   onePositionPerSymbol,
++  oneSectorPosition,
+   lossStreak,
+   timeWindow,
+   stopLossPresent,
+diff --git a/apps/backend/src/risk-manager/ports.ts b/apps/backend/src/risk-manager/ports.ts
+index 8700fc4..a966883 100644
+--- a/apps/backend/src/risk-manager/ports.ts
++++ b/apps/backend/src/risk-manager/ports.ts
+@@ -42,6 +42,8 @@ export interface MarketView {
+   feed: FeedState | undefined;
+   quote: Quote | undefined;
+   restricted: boolean;
++  /** Another stock of the same sector that is open or has an entry pending. */
++  sectorHeldBy?: string;
+   /** HIGH-impact news for the symbol inside the lookback window. */
+   recentNews: readonly NewsFlag[];
+ }
+diff --git a/apps/backend/src/risk-manager/riskManager.spec.ts b/apps/backend/src/risk-manager/riskManager.spec.ts
+index 49803b0..6548453 100644
+--- a/apps/backend/src/risk-manager/riskManager.spec.ts
++++ b/apps/backend/src/risk-manager/riskManager.spec.ts
+@@ -11,7 +11,11 @@ import type { MarginProvider, Quote, QuoteProvider } from './ports';
+ import { RiskManager } from './riskManager';
+ 
+ function setup(
+-  options: { margin?: MarginProvider; restricted?: boolean } = {},
++  options: {
++    margin?: MarginProvider;
++    restricted?: boolean;
++    sectorOf?: (symbol: string) => string | undefined;
++  } = {},
+ ) {
+   const clock = new SimClock(istTime('10:29:50'));
+   const logger = new RecordingLogger();
+@@ -32,6 +36,7 @@ function setup(
+     restricted: { isRestricted: () => options.restricted ?? false },
+     store,
+     logger,
++    ...(options.sectorOf ? { sectorOf: options.sectorOf } : {}),
+   });
+   const signals = hub.forModule('signal-engine');
+   const exec = hub.forModule('execution');
+@@ -109,6 +114,31 @@ describe('RiskManager decisions', () => {
+     expect(h.ofType('risk.rejected')).toHaveLength(0);
+   });
+ 
++  it.each([
++    ['same sector', 'IT', false],
++    ['different sectors', 'BANK', true],
++    ['unknown sector', undefined, true],
++  ])(
++    'two signals in one candle, %s: the pending order counts',
++    async (_name, second, approved) => {
++      const h = await started({
++        sectorOf: (symbol) => (symbol === 'NSE:TCS' ? 'IT' : second),
++      });
++      const signals = ['NSE:TCS', 'NSE:INFY'].map((symbol, i) =>
++        riskSignal({ id: `sig-${i}`, symbol }),
++      );
++      for (const s of signals)
++        h.signals.emit('signal.created', s, { correlationId: s.id });
++      await h.manager.settle();
++
++      expect(h.ofType('risk.approved')).toHaveLength(approved ? 2 : 1);
++      const failed = h
++        .ofType('risk.rejected')
++        .flatMap((e) => e.payload.decision.checks.filter((c) => !c.passed));
++      expect(failed.map((c) => c.id)).toEqual(approved ? [] : ['SECTOR_LIMIT']);
++    },
++  );
++
+   it('rejects and lists every failed check', async () => {
+     const h = await started({ restricted: true });
+     h.feed.emit('feed.health', { state: 'DOWN', staleSymbols: ['NSE:TCS'] });
+diff --git a/apps/backend/src/risk-manager/riskManager.ts b/apps/backend/src/risk-manager/riskManager.ts
+index a974e6f..85bf5e4 100644
+--- a/apps/backend/src/risk-manager/riskManager.ts
++++ b/apps/backend/src/risk-manager/riskManager.ts
+@@ -28,6 +28,8 @@ export interface RiskManagerDeps {
+   quotes: QuoteProvider;
+   margin: MarginProvider;
+   restricted: RestrictedList;
++  /** Sector of a stock, when known; unknown sectors are not limited. */
++  sectorOf?: (symbol: string) => string | undefined;
+   store: DailyStateStore;
+   logger: AppLogger;
+   /** Read-only limits; defaults to `config/risk.ts` and is never modified. */
+@@ -183,6 +185,7 @@ export class RiskManager {
+       });
+     }
+ 
++    const sectorHeldBy = this.sectorHeldBy(signal.symbol);
+     const decision = decideRisk(
+       signal,
+       this.account.snapshot(),
+@@ -191,6 +194,7 @@ export class RiskManager {
+         feed: this.feed,
+         quote: this.deps.quotes.quote(signal.symbol),
+         restricted: this.deps.restricted.isRestricted(signal.symbol),
++        ...(sectorHeldBy ? { sectorHeldBy } : {}),
+         recentNews: this.account.recentNews(
+           signal.symbol,
+           now,
+@@ -229,6 +233,16 @@ export class RiskManager {
+     );
+   }
+ 
++  /** Another open or pending stock in the same sector, if any. */
++  private sectorHeldBy(symbol: string): string | undefined {
++    const sector = this.deps.sectorOf?.(symbol);
++    if (sector === undefined) return undefined;
++    const { openPositions, pending } = this.account.snapshot();
++    return [...openPositions, ...pending]
++      .map((held) => held.symbol)
++      .find((held) => held !== symbol && this.deps.sectorOf?.(held) === sector);
++  }
++
+   /** Holds a slot for an approved entry until it fills, expires or fails. */
+   private reserve(signal: Signal): void {
+     this.account.reserve(signal.id, signal.symbol, signal.validUntil);
+diff --git a/apps/backend/src/scanner/nseCorporateActions.spec.ts b/apps/backend/src/scanner/nseCorporateActions.spec.ts
+new file mode 100644
+index 0000000..c24e3f3
+--- /dev/null
++++ b/apps/backend/src/scanner/nseCorporateActions.spec.ts
+@@ -0,0 +1,61 @@
++import {
++  NSE_CORPORATE_ACTIONS_RSS,
++  NseCorporateActions,
++  parseCorporateActions,
++} from './nseCorporateActions';
++
++const item = (title: string, description: string) =>
++  `<item><title>${title}</title><description>${description}</description></item>`;
++const XML = `<rss><channel>${[
++  item(
++    'Bosch Limited - Ex-Date: 23-Dec-2026',
++    'SERIES:EQ |PURPOSE:BONUS 2:1 |FACE VALUE:2 |RECORD DATE:23-Dec-2026',
++  ),
++  item(
++    'Bajaj - Auto Limited - Ex-Date: 05-Jan-2027',
++    'SERIES:EQ |PURPOSE:INTERIM DIVIDEND |FACE VALUE:10',
++  ),
++  item('No Date Limited', 'SERIES:EQ |PURPOSE:BONUS 1:1'),
++  item('Bad Month Limited - Ex-Date: 01-Xyz-2026', 'PURPOSE:BONUS 1:1'),
++  item('No Purpose Limited - Ex-Date: 01-Jan-2027', 'SERIES:EQ'),
++].join('')}</channel></rss>`;
++
++describe('parseCorporateActions', () => {
++  it('reads company, ex-date and purpose, skipping broken items', () => {
++    expect(parseCorporateActions(XML)).toEqual([
++      {
++        companyName: 'Bosch Limited',
++        exDate: '2026-12-23',
++        purpose: 'BONUS 2:1',
++      },
++      {
++        companyName: 'Bajaj - Auto Limited',
++        exDate: '2027-01-05',
++        purpose: 'INTERIM DIVIDEND',
++      },
++    ]);
++  });
++});
++
++describe('NseCorporateActions', () => {
++  const realFetch = global.fetch;
++  afterEach(() => {
++    global.fetch = realFetch;
++  });
++
++  it('fetches the NSE feed', async () => {
++    const fetchMock = jest.fn().mockResolvedValue(new Response(XML));
++    global.fetch = fetchMock as unknown as typeof fetch;
++    await expect(new NseCorporateActions().fetch()).resolves.toHaveLength(2);
++    expect(fetchMock.mock.calls[0][0]).toBe(NSE_CORPORATE_ACTIONS_RSS);
++  });
++
++  it('fails loudly when NSE refuses', async () => {
++    global.fetch = jest.fn(
++      async () => new Response('', { status: 403 }),
++    ) as unknown as typeof fetch;
++    await expect(new NseCorporateActions().fetch()).rejects.toThrow(
++      'NSE corporate actions RSS',
++    );
++  });
++});
+diff --git a/apps/backend/src/scanner/nseCorporateActions.ts b/apps/backend/src/scanner/nseCorporateActions.ts
+new file mode 100644
+index 0000000..248f24e
+--- /dev/null
++++ b/apps/backend/src/scanner/nseCorporateActions.ts
+@@ -0,0 +1,49 @@
++import { scannerConfig } from '../config/scanner';
++import { fetchRss, rssItems, rssTag } from '../shared/rss';
++import type { CorporateAction, CorporateActionSource } from './ports';
++
++/** NSE's corporate-actions RSS (today's and upcoming ex-dates). */
++export const NSE_CORPORATE_ACTIONS_RSS =
++  'https://nsearchives.nseindia.com/content/RSS/Corporate_action.xml';
++
++const MONTHS = 'janfebmaraprmayjunjulaugsepoctnovdec';
++const TITLE = /^(.*?)\s*-\s*Ex-Date:\s*(\d{1,2})-([A-Za-z]{3})-(\d{4})\s*$/;
++
++/**
++ * Parses the RSS. Each item: title = "Bosch Limited - Ex-Date: 23-Dec-2026",
++ * description = "SERIES:EQ |PURPOSE:BONUS 2:1 |FACE VALUE:2 |...". Items that
++ * do not parse are skipped.
++ */
++export function parseCorporateActions(xml: string): CorporateAction[] {
++  const actions: CorporateAction[] = [];
++  for (const item of rssItems(xml)) {
++    const title = TITLE.exec(rssTag(item, 'title'));
++    const purpose = /(?:^|\|)\s*PURPOSE:([^|]*)/.exec(
++      rssTag(item, 'description'),
++    );
++    if (!title || !purpose) continue;
++    const month = MONTHS.indexOf(title[3].toLowerCase());
++    if (month < 0 || month % 3 !== 0) continue;
++    const mm = String(month / 3 + 1).padStart(2, '0');
++    actions.push({
++      companyName: title[1],
++      exDate: `${title[4]}-${mm}-${title[2].padStart(2, '0')}`,
++      purpose: purpose[1].trim(),
++    });
++  }
++  return actions;
++}
++
++export class NseCorporateActions implements CorporateActionSource {
++  constructor(private readonly url: string = NSE_CORPORATE_ACTIONS_RSS) {}
++
++  async fetch(): Promise<CorporateAction[]> {
++    return parseCorporateActions(
++      await fetchRss(
++        this.url,
++        'NSE corporate actions RSS',
++        scannerConfig.corporateActions.fetchTimeoutMs,
++      ),
++    );
++  }
++}
+diff --git a/apps/backend/src/scanner/ports.ts b/apps/backend/src/scanner/ports.ts
+index 95e3783..38ba349 100644
+--- a/apps/backend/src/scanner/ports.ts
++++ b/apps/backend/src/scanner/ports.ts
+@@ -16,6 +16,18 @@ export interface PreOpenSource {
+   ): Promise<Record<string, PreOpenQuote>>;
+ }
+ 
++/** A corporate action from the exchange, with its ex-date (IST, YYYY-MM-DD). */
++export interface CorporateAction {
++  companyName: string;
++  exDate: string;
++  /** e.g. "BONUS 2:1". */
++  purpose: string;
++}
++
++export interface CorporateActionSource {
++  fetch(): Promise<CorporateAction[]>;
++}
++
+ /** Fundamentals tier per stock; not wired yet, so stocks are UNSCORED. */
+ export interface FundamentalGate {
+   tierFor(symbol: string): Promise<FundamentalTier>;
+diff --git a/apps/backend/src/scanner/rank.spec.ts b/apps/backend/src/scanner/rank.spec.ts
+index e1ac44c..1ac5775 100644
+--- a/apps/backend/src/scanner/rank.spec.ts
++++ b/apps/backend/src/scanner/rank.spec.ts
+@@ -75,11 +75,42 @@ describe('buildCandidate', () => {
+       { daily: daily('X', { rangePct: 0.6 }) },
+       'average range 0.60% below 1%',
+     ],
++    [
++      'a split or bonus day',
++      { corporateAction: 'BONUS 2:1' },
++      'ex-date today: BONUS 2:1',
++    ],
++    [
++      'history not adjusted for a split',
++      { preOpen: { lastPrice: 50, prevClose: 50 } },
++      "stored close 1000 differs from the exchange's by 1900.0%: history not adjusted",
++    ],
++    [
++      'a price step wider than the spread limit',
++      { daily: daily('X', { close: 2735 }), tickSize: 5 },
++      'price step 0.183% above the 0.1% spread limit',
++    ],
++    [
++      'a range too small for the smallest target',
++      { minimumMove: { stopPct: 0.71, targetPct: 1.07 } },
++      'average range 2.00% below 2x the smallest target (1.07%)',
++    ],
+     ['event gap', { preOpen: { lastPrice: 1070 } }, 'gap 7.00% beyond 5%'],
+   ])('excludes a stock for %s', (_name, overrides, reason) => {
+     expect(buildCandidate(input('X', overrides)).excludedReason).toBe(reason);
+   });
+ 
++  it('keeps a stock exactly at the price-step, range and close limits', () => {
++    const c = buildCandidate(
++      input('X', {
++        tickSize: 1, // 0.1% of 1000
++        minimumMove: { stopPct: 0.66, targetPct: 0.99 },
++        preOpen: { lastPrice: 1000, prevClose: 1000 / 1.04 },
++      }),
++    );
++    expect(c.excludedReason).toBeUndefined();
++  });
++
+   it('keeps a stock with no pre-open quote (gap unknown)', () => {
+     const c = buildCandidate(input('X'));
+     expect(c.gapPct).toBeUndefined();
+diff --git a/apps/backend/src/scanner/rank.ts b/apps/backend/src/scanner/rank.ts
+index d661865..4da610c 100644
+--- a/apps/backend/src/scanner/rank.ts
++++ b/apps/backend/src/scanner/rank.ts
+@@ -1,6 +1,8 @@
+ import type { DailyCandle } from '../types/candle';
+ import type { FundamentalTier, ScanCandidate } from '../types/scanner';
++import { riskConfig } from '../config/risk';
+ import { scannerConfig, type ScannerConfig } from '../config/scanner';
++import type { MinimumMove } from '../shared/tradeCost';
+ import type { PreOpenQuote } from './ports';
+ 
+ export interface CandidateInput {
+@@ -13,6 +15,12 @@ export interface CandidateInput {
+   group?: string;
+   restricted: boolean;
+   fundamentalTier: FundamentalTier;
++  /** Price step, when the instrument list is available. */
++  tickSize?: number;
++  /** Price-changing corporate action with its ex-date today, if any. */
++  corporateAction?: string;
++  /** Smallest stop and target the risk limits allow, in percent of price. */
++  minimumMove?: MinimumMove;
+ }
+ 
+ const mean = (xs: readonly number[]) =>
+@@ -62,6 +70,17 @@ export function buildCandidate(
+   };
+ 
+   const { filters } = config;
++  const exchangeClose = input.preOpen?.prevClose;
++  const mismatchPct =
++    last && finite(exchangeClose) && exchangeClose > 0
++      ? Math.abs(last.close / exchangeClose - 1) * 100
++      : undefined;
++  // The spread is never smaller than one price step.
++  const tickPct =
++    finite(input.tickSize) && finite(prevClose)
++      ? (input.tickSize / prevClose) * 100
++      : undefined;
++  const maxSpreadPct = riskConfig.maxSpreadPct * 100;
+   const reason =
+     daily.length < config.minHistoryDays
+       ? `only ${daily.length} daily candles`
+@@ -75,6 +94,21 @@ export function buildCandidate(
+       ? `average range ${
+           finite(avgRangePct) ? avgRangePct.toFixed(2) : 'n/a'
+         }% below ${filters.minAvgRangePct}%`
++      : input.corporateAction
++      ? `ex-date today: ${input.corporateAction}`
++      : finite(mismatchPct) && mismatchPct > filters.maxPrevCloseMismatchPct
++      ? `stored close ${prevClose} differs from the exchange's by ${mismatchPct.toFixed(
++          1,
++        )}%: history not adjusted`
++      : finite(tickPct) && tickPct > maxSpreadPct
++      ? `price step ${tickPct.toFixed(
++          3,
++        )}% above the ${maxSpreadPct}% spread limit`
++      : input.minimumMove &&
++        avgRangePct < filters.minRangeToTarget * input.minimumMove.targetPct
++      ? `average range ${avgRangePct.toFixed(2)}% below ${
++          filters.minRangeToTarget
++        }x the smallest target (${input.minimumMove.targetPct.toFixed(2)}%)`
+       : finite(gapPct) && Math.abs(gapPct) > filters.maxAbsGapPct
+       ? `gap ${gapPct.toFixed(2)}% beyond ${filters.maxAbsGapPct}%`
+       : undefined;
+diff --git a/apps/backend/src/scanner/scanner.spec.ts b/apps/backend/src/scanner/scanner.spec.ts
+index 90140d2..96715c5 100644
+--- a/apps/backend/src/scanner/scanner.spec.ts
++++ b/apps/backend/src/scanner/scanner.spec.ts
+@@ -5,7 +5,7 @@ import { RecordingLogger } from '../../test/mocks/memoryEventStore';
+ import { istTime } from '../../test/factories/risk';
+ import type { DailyCandle } from '../types/candle';
+ import type { WatchlistSelection } from '../types/scanner';
+-import type { PreOpenSource } from './ports';
++import type { CorporateAction, PreOpenSource } from './ports';
+ import { Scanner, type ScannerDeps } from './scanner';
+ 
+ const history = (symbol: string, volume: number): DailyCandle[] =>
+@@ -13,8 +13,8 @@ const history = (symbol: string, volume: number): DailyCandle[] =>
+     symbol,
+     tradeDate: `2026-11-${String(i + 1).padStart(2, '0')}`,
+     open: 1000,
+-    high: 1010,
+-    low: 990,
++    high: 1015,
++    low: 985,
+     close: 1000,
+     volume: i === 19 ? volume : 1_000_000,
+   }));
+@@ -178,4 +178,78 @@ describe('Scanner', () => {
+     expect(selection?.candidates.every((c) => c.excludedReason)).toBe(true);
+     expect(alerts[0]).toContain('selected no stocks');
+   });
++
++  describe('split and bonus days', () => {
++    const NAMES: Record<string, string> = {
++      'A Limited': 'NSE:A',
++      'B Limited': 'NSE:B',
++    };
++    const source = (fetch: () => Promise<CorporateAction[]>) => ({
++      corporateActions: { fetch },
++      symbolForCompany: (name: string) => NAMES[name],
++    });
++
++    it('excludes a stock on its ex-date, but not dividends or other days', async () => {
++      const { scanner } = setup(
++        '09:20:00',
++        source(async () => [
++          {
++            companyName: 'A Limited',
++            exDate: '2026-12-17',
++            purpose: 'BONUS 2:1',
++          },
++          {
++            companyName: 'B Limited',
++            exDate: '2026-12-17',
++            purpose: 'INTERIM DIVIDEND - RS 2 PER SHARE',
++          },
++          {
++            companyName: 'B Limited',
++            exDate: '2026-12-18',
++            purpose: 'BONUS 1:1',
++          },
++          {
++            companyName: 'Unknown',
++            exDate: '2026-12-17',
++            purpose: 'BONUS 1:1',
++          },
++        ]),
++      );
++      const selection = await scanner.run('PRE_OPEN', universe);
++      expect(selection?.selected).toEqual(['NSE:B', 'NSE:C']);
++      expect(
++        selection?.candidates.find((c) => c.symbol === 'NSE:A')?.excludedReason,
++      ).toBe('ex-date today: BONUS 2:1');
++    });
++
++    it('still scans, with a warning, when the feed is unavailable', async () => {
++      const { scanner, alerts } = setup(
++        '09:20:00',
++        source(async () => {
++          throw new Error('HTTP 403');
++        }),
++      );
++      const selection = await scanner.run('PRE_OPEN', universe);
++      expect(selection?.selected).toEqual(['NSE:A', 'NSE:B']);
++      expect(alerts.join('\n')).toContain(
++        'Split and bonus days not checked today: HTTP 403',
++      );
++    });
++  });
++
++  it('excludes stocks whose average range cannot reach the smallest target', async () => {
++    const quiet = history('NSE:A', 3_000_000).map((c) => ({
++      ...c,
++      high: 1007.5,
++      low: 992.5,
++    }));
++    const { scanner } = setup('09:20:00', {
++      daily: { readDaily: async () => quiet },
++    });
++    const selection = await scanner.run('PRE_OPEN', universe);
++    expect(selection?.selected).toEqual([]);
++    expect(selection?.candidates[0].excludedReason).toMatch(
++      /^average range 1\.50% below 2x the smallest target \(1\.0\d%\)$/,
++    );
++  });
+ });
+diff --git a/apps/backend/src/scanner/scanner.ts b/apps/backend/src/scanner/scanner.ts
+index c47bd23..7209865 100644
+--- a/apps/backend/src/scanner/scanner.ts
++++ b/apps/backend/src/scanner/scanner.ts
+@@ -5,6 +5,8 @@ import { scannerConfig, type ScannerConfig } from '../config/scanner';
+ import type { AppLogger } from '../logger/appLogger';
+ import type { DailyCandleStore } from '../market-data/candleRepository';
+ import { sessionFor } from '../market-data/sessionBuckets';
++import { ratesFor } from '../shared/charges';
++import { minimumMove } from '../shared/tradeCost';
+ import type { DailyCandle } from '../types/candle';
+ import type { AlertLevel } from '../types/core';
+ import type {
+@@ -13,6 +15,7 @@ import type {
+   WatchlistSelection,
+ } from '../types/scanner';
+ import type {
++  CorporateActionSource,
+   FundamentalGate,
+   NewsScores,
+   PreOpenQuote,
+@@ -34,6 +37,11 @@ export interface ScannerDeps {
+   restricted: readonly string[];
+   preOpen?: PreOpenSource;
+   fundamentals?: FundamentalGate;
++  /** Price step of a stock; undefined when the instrument list is missing. */
++  tickSize?: (symbol: string) => number | undefined;
++  corporateActions?: CorporateActionSource;
++  /** Matches a company name to a stock of the universe. */
++  symbolForCompany?: (companyName: string) => string | undefined;
+   logger: AppLogger;
+   alert: (level: AlertLevel, message: string) => void;
+   config?: ScannerConfig;
+@@ -124,12 +132,17 @@ export class Scanner {
+         this.config.rangeLookbackDays,
+       );
+ 
++      const exToday = await this.exDatesToday(tradeDate);
++      const move = minimumMove(ratesFor(tradeDate));
++
+       this.warnUnknownSectorNames(universe.sectors);
+       const candidates = [];
+       for (const symbol of universe.symbols) {
+         const daily = await this.daily(symbol, tradeDate, limit);
+         const sector = this.deps.sectors[symbol] ?? universe.sectors?.[symbol];
+         const group = this.deps.groups?.[symbol];
++        const tickSize = this.deps.tickSize?.(symbol);
++        const corporateAction = exToday.get(symbol);
+         candidates.push(
+           buildCandidate(
+             {
+@@ -141,6 +154,9 @@ export class Scanner {
+               ...(group ? { group } : {}),
+               restricted: this.deps.restricted.includes(symbol),
+               fundamentalTier: await this.tier(symbol),
++              minimumMove: move,
++              ...(tickSize !== undefined ? { tickSize } : {}),
++              ...(corporateAction ? { corporateAction } : {}),
+             },
+             this.config,
+           ),
+@@ -205,6 +221,32 @@ export class Scanner {
+     this.deps.alert('warn', message);
+   }
+ 
++  /**
++   * Stocks whose split, bonus or similar takes effect today: their levels and
++   * price step are unreliable. Without the feed the scan goes on, with a warning.
++   */
++  private async exDatesToday(tradeDate: string): Promise<Map<string, string>> {
++    const found = new Map<string, string>();
++    const { corporateActions, symbolForCompany } = this.deps;
++    if (!corporateActions || !symbolForCompany) return found;
++    try {
++      const { purposes } = this.config.corporateActions;
++      for (const action of await corporateActions.fetch()) {
++        const purpose = action.purpose.toLowerCase();
++        if (action.exDate !== tradeDate) continue;
++        if (!purposes.some((p) => purpose.includes(p))) continue;
++        const symbol = symbolForCompany(action.companyName);
++        if (symbol) found.set(symbol, action.purpose);
++      }
++    } catch (error) {
++      const reason = error instanceof Error ? error.message : String(error);
++      const message = `Split and bonus days not checked today: ${reason}`;
++      this.deps.logger.warn(message);
++      this.deps.alert('warn', message);
++    }
++    return found;
++  }
++
+   private async quotes(
+     symbols: readonly string[],
+   ): Promise<Record<string, PreOpenQuote>> {
+diff --git a/apps/backend/src/shared/rss.ts b/apps/backend/src/shared/rss.ts
+new file mode 100644
+index 0000000..2ead89f
+--- /dev/null
++++ b/apps/backend/src/shared/rss.ts
+@@ -0,0 +1,70 @@
++/** Small helpers for NSE's RSS feeds (plain `<item>` lists, no namespaces). */
++
++/** Headers for the NSE archive host, which serves RSS without cookies. */
++export const NSE_RSS_HEADERS = {
++  'user-agent':
++    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
++    '(KHTML, like Gecko) Chrome/131.0 Safari/537.36',
++  accept: 'application/rss+xml, application/xml;q=0.9, */*;q=0.8',
++};
++
++function decodeXml(text: string): string {
++  return text
++    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
++    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) =>
++      String.fromCodePoint(parseInt(hex, 16)),
++    )
++    .replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(Number(dec)))
++    .replace(/&quot;/g, '"')
++    .replace(/&apos;/g, "'")
++    .replace(/&lt;/g, '<')
++    .replace(/&gt;/g, '>')
++    .replace(/&amp;/g, '&')
++    .trim();
++}
++
++/** Decoded text of the first `<name>` inside an item; '' when absent. */
++export function rssTag(item: string, name: string): string {
++  const match = new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(item);
++  return match ? decodeXml(match[1]) : '';
++}
++
++/** The inside of every `<item>`. */
++export function rssItems(xml: string): string[] {
++  return [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].map((m) => m[1]);
++}
++
++/** Downloads a feed. Throws a plain message naming `label` on any failure. */
++export async function fetchRss(
++  url: string,
++  label: string,
++  timeoutMs: number,
++): Promise<string> {
++  let response: Response;
++  try {
++    response = await fetch(url, {
++      headers: NSE_RSS_HEADERS,
++      signal: AbortSignal.timeout(timeoutMs),
++    });
++  } catch (error) {
++    const reason =
++      typeof error === 'object' &&
++      error !== null &&
++      'name' in error &&
++      error.name === 'TimeoutError'
++        ? `timed out after ${timeoutMs}ms`
++        : `failed: ${error instanceof Error ? error.message : String(error)}`;
++    const failure = new Error(`${label} ${reason}`);
++    Object.defineProperty(failure, 'cause', { value: error });
++    throw failure;
++  }
++  if (!response.ok) {
++    await response.body?.cancel();
++    throw new Error(`${label} returned HTTP ${response.status}`);
++  }
++  const xml = await response.text();
++  if (!xml.includes('<rss')) {
++    throw new Error(`${label} returned something other than RSS`);
++  }
++  return xml;
++}
+diff --git a/apps/backend/src/shared/tradeCost.spec.ts b/apps/backend/src/shared/tradeCost.spec.ts
+new file mode 100644
+index 0000000..041389f
+--- /dev/null
++++ b/apps/backend/src/shared/tradeCost.spec.ts
+@@ -0,0 +1,54 @@
++import { costRates } from '../config/costs';
++import { riskConfig } from '../config/risk';
++import { computeCharges, ratesFor } from './charges';
++import { costToRiskOf, minimumMove } from './tradeCost';
++
++const RATES = ratesFor('2026-12-17');
++const trade = {
++  side: 'BUY' as const,
++  entry: 1000,
++  stopLoss: 995,
++  t2: 1010,
++  quantity: 50,
++  riskPerShare: 5,
++};
++
++describe('costToRiskOf', () => {
++  it('compares round-trip charges with the amount at risk', () => {
++    const { total } = computeCharges(50_000, 50_500, RATES);
++    const cost = costToRiskOf(trade, RATES);
++    expect(cost).toMatchObject({ charges: total, risk: 250 });
++    expect(cost?.ratio).toBeCloseTo(total / 250, 10);
++  });
++
++  it('uses the stop as the larger exit of a short', () => {
++    const short = { ...trade, side: 'SELL' as const, stopLoss: 1005, t2: 990 };
++    expect(costToRiskOf(short, RATES)?.charges).toBe(
++      computeCharges(50_250, 50_000, RATES).total,
++    );
++  });
++
++  it.each([
++    ['no quantity', { quantity: 0 }],
++    ['no risk', { riskPerShare: 0 }],
++    ['bad price', { entry: NaN }],
++  ])('is undefined with %s', (_name, change) => {
++    expect(costToRiskOf({ ...trade, ...change }, RATES)).toBeUndefined();
++  });
++});
++
++describe('minimumMove', () => {
++  it('is the stop at which charges just reach the cost limit', () => {
++    const { stopPct, targetPct } = minimumMove(RATES);
++    expect(stopPct).toBeCloseTo(0.71, 2);
++    expect(targetPct).toBeCloseTo(stopPct * riskConfig.minRewardRisk, 10);
++  });
++
++  it('is never below the minimum stop distance', () => {
++    const free = { ...riskConfig, maxCostToRiskR: 1000 };
++    expect(minimumMove(costRates[0], free).stopPct).toBeCloseTo(
++      riskConfig.minStopDistancePct * 100,
++      10,
++    );
++  });
++});
+diff --git a/apps/backend/src/shared/tradeCost.ts b/apps/backend/src/shared/tradeCost.ts
+new file mode 100644
+index 0000000..2fc9907
+--- /dev/null
++++ b/apps/backend/src/shared/tradeCost.ts
+@@ -0,0 +1,66 @@
++import { riskConfig, type RiskConfig } from '../config/risk';
++import type { CostRates } from '../config/costs';
++import type { Side } from '../types/core';
++import { computeCharges } from './charges';
++
++export interface CostToRiskInput {
++  side: Side;
++  entry: number;
++  stopLoss: number;
++  t2: number;
++  quantity: number;
++  /** |entry - stop| per share. */
++  riskPerShare: number;
++}
++
++export interface CostToRisk {
++  charges: number;
++  risk: number;
++  /** Charges as a fraction of the amount at risk (R). */
++  ratio: number;
++}
++
++/**
++ * Round-trip charges against the amount at risk, taking the larger of the T2
++ * and stop values as the exit. Undefined when the inputs make no sense.
++ */
++export function costToRiskOf(
++  input: CostToRiskInput,
++  rates: CostRates,
++): CostToRisk | undefined {
++  const { side, entry, stopLoss, t2, quantity } = input;
++  const risk = quantity * input.riskPerShare;
++  const inputs = [entry, stopLoss, t2, quantity, risk];
++  if (!inputs.every((x) => Number.isFinite(x) && x > 0)) return undefined;
++  const entryValue = quantity * entry;
++  const exitValue = quantity * Math.max(t2, stopLoss);
++  const { total } =
++    side === 'BUY'
++      ? computeCharges(entryValue, exitValue, rates)
++      : computeCharges(exitValue, entryValue, rates);
++  return { charges: total, risk, ratio: total / risk };
++}
++
++export interface MinimumMove {
++  /** Closest stop whose risk still covers the charges, in percent of price. */
++  stopPct: number;
++  /** Target that stop needs for the minimum reward/risk, in percent of price. */
++  targetPct: number;
++}
++
++/**
++ * The smallest stop and target the risk limits allow, for a full-size
++ * position. Read-only use of the limits: this never decides an approval.
++ */
++export function minimumMove(
++  rates: CostRates,
++  cfg: RiskConfig = riskConfig,
++): MinimumMove {
++  const value = cfg.capital * cfg.maxPositionValuePct;
++  const costFraction = computeCharges(value, value, rates).total / value;
++  const stop = Math.max(
++    cfg.minStopDistancePct,
++    costFraction / cfg.maxCostToRiskR,
++  );
++  return { stopPct: stop * 100, targetPct: stop * cfg.minRewardRisk * 100 };
++}
+diff --git a/apps/backend/src/signal-engine/engine.spec.ts b/apps/backend/src/signal-engine/engine.spec.ts
+index 66f9086..c451f4f 100644
+--- a/apps/backend/src/signal-engine/engine.spec.ts
++++ b/apps/backend/src/signal-engine/engine.spec.ts
+@@ -261,6 +261,28 @@ describe('SignalEngine', () => {
+     });
+   });
+ 
++  it('F6 counts a signal that is still waiting for its order', () => {
++    const run = (sectors: Record<string, string>) => {
++      const h = harness({ sectors: { sectorOf: (s: string) => sectors[s] } });
++      openDay(h);
++      closeCandle(
++        h,
++        '11:00',
++        { [TCS]: pullbackWindow(TCS), [INFY]: pullbackWindow(INFY, 0.1) },
++        { quarter: true },
++      );
++      const later = pullbackWindow(INFY).map((c) => ({
++        ...c,
++        ts: new Date(c.ts.getTime() + 5 * 60_000),
++      }));
++      closeCandle(h, '11:05', { [INFY]: later });
++      h.clock.advanceTo(istAt('11:05:30'));
++      return h.ofType('signal.created').map((e) => e.payload.symbol);
++    };
++    expect(run({ [TCS]: 'IT', [INFY]: 'IT' })).toEqual([TCS]);
++    expect(run({ [TCS]: 'IT', [INFY]: 'BANK' })).toEqual([TCS, INFY]);
++  });
++
+   it('only evaluates stocks the scanner selected today', () => {
+     const h = harness();
+     openDay(h);
+diff --git a/apps/backend/src/signal-engine/engine.ts b/apps/backend/src/signal-engine/engine.ts
+index 9ee580f..e5c812f 100644
+--- a/apps/backend/src/signal-engine/engine.ts
++++ b/apps/backend/src/signal-engine/engine.ts
+@@ -405,6 +405,17 @@ export class SignalEngine {
+         openSectors.add(otherSector);
+       }
+     }
++    // An entry that is still waiting to fill takes its sector too.
++    for (const [other, { machine }] of this.runtimes) {
++      const otherSector = this.deps.sectors.sectorOf(other);
++      if (
++        other !== symbol &&
++        machine.state === 'SIGNALED' &&
++        otherSector !== undefined
++      ) {
++        openSectors.add(otherSector);
++      }
++    }
+     return evaluateStock(
+       {
+         symbol,
+diff --git a/apps/backend/src/signal-engine/evaluate.ts b/apps/backend/src/signal-engine/evaluate.ts
+index 22dfe14..fd5e3ed 100644
+--- a/apps/backend/src/signal-engine/evaluate.ts
++++ b/apps/backend/src/signal-engine/evaluate.ts
+@@ -268,6 +268,7 @@ function evaluateStrict(
+       dir,
+       entry,
+       risk: stop.risk,
++      t2: targets.t2,
+       sector: input.sector,
+       openSectors: input.openSectors,
+       candlesSinceStopOut: input.candlesSinceStopOut,
+diff --git a/apps/backend/src/signal-engine/evaluateScored.ts b/apps/backend/src/signal-engine/evaluateScored.ts
+index 2388608..03768cd 100644
+--- a/apps/backend/src/signal-engine/evaluateScored.ts
++++ b/apps/backend/src/signal-engine/evaluateScored.ts
+@@ -1,5 +1,9 @@
++import { istDate } from '../clock/ist';
++import { riskConfig } from '../config/risk';
+ import type { RulesConfig } from '../config/rules';
++import { ratesFor } from '../shared/charges';
+ import { directionOf } from '../shared/direction';
++import { costToRiskOf, type CostToRiskInput } from '../shared/tradeCost';
+ import type { Side } from '../types/core';
+ import type { RuleLayer, RuleResult, SetupName, Signal } from '../types/signal';
+ import type {
+@@ -31,6 +35,8 @@ interface Assessed {
+   /** Why it was refused; undefined when it may trade. */
+   reason?: string;
+   signal?: Signal;
++  /** The risk limits on stop, reward and charges would accept it. */
++  feasible?: boolean;
+   rank?: number;
+ }
+ 
+@@ -39,6 +45,34 @@ const ids = (results: readonly RuleResult[]) =>
+     .map((r) => r.id)
+     .join(',');
+ 
++/**
++ * Whether the stop, reward and charges of a candidate fit the risk limits.
++ * Only orders the candidates; the risk manager alone approves.
++ */
++function coversItsCosts(
++  trade: Omit<CostToRiskInput, 'quantity'>,
++  sizeMultiplier: number,
++  at: Date,
++): boolean {
++  const { entry, riskPerShare, t2 } = trade;
++  const quantity = Math.floor(
++    Math.min(
++      (riskConfig.capital * riskConfig.maxPositionValuePct * sizeMultiplier) /
++        entry,
++      (riskConfig.capital * riskConfig.riskPerTradePct * sizeMultiplier) /
++        riskPerShare,
++    ),
++  );
++  const cost = costToRiskOf({ ...trade, quantity }, ratesFor(istDate(at)));
++  return (
++    cost !== undefined &&
++    cost.ratio <= riskConfig.maxCostToRiskR &&
++    riskPerShare / entry >= riskConfig.minStopDistancePct &&
++    riskPerShare / entry <= riskConfig.maxStopDistancePct &&
++    Math.abs(t2 - entry) / riskPerShare >= riskConfig.minRewardRisk - 1e-9
++  );
++}
++
+ /**
+  * The rule set with penalty scoring on (config `scoring.mode: 'ON'`).
+  *
+@@ -214,6 +248,7 @@ export function evaluateScored(
+           dir,
+           entry,
+           risk: stop.risk,
++          t2: targets.t2,
+           sector: input.sector,
+           openSectors: input.openSectors,
+           candlesSinceStopOut: input.candlesSinceStopOut,
+@@ -231,8 +266,23 @@ export function evaluateScored(
+     if (outcome.reason) return outcome;
+     const score = scorePenalties([...setupResults, ...own], config);
+     const roomR = dir.distance(targets.t2, entry) / stop.risk;
++    const sizeMultiplier = Math.min(
++      allowed.sizeMultiplier,
++      score.sizeMultiplier,
++    );
+     return {
+       ...outcome,
++      feasible: coversItsCosts(
++        {
++          side,
++          entry,
++          stopLoss: stop.stop,
++          t2: targets.t2,
++          riskPerShare: stop.risk,
++        },
++        sizeMultiplier,
++        snapshot.ts,
++      ),
+       // Cleaner candidates rank first among otherwise equal ones.
+       rank:
+         volumeRatio(snapshot, config).value *
+@@ -251,7 +301,7 @@ export function evaluateScored(
+         t1: targets.t1,
+         t2: targets.t2,
+         // Never larger than the regime or news exception allows.
+-        sizeMultiplier: Math.min(allowed.sizeMultiplier, score.sizeMultiplier),
++        sizeMultiplier,
+         validUntil: new Date(
+           snapshot.ts.getTime() + candidate.validCandles * FIVE_MINUTES_MS,
+         ),
+@@ -282,9 +332,12 @@ export function evaluateScored(
+   }
+   if (assessed.length === 0) return skip(3, 'no setup fired');
+ 
+-  // Fewest penalty points first; ties keep the setup priority order.
++  // Fewest penalty points first; ties keep the setup priority order. A setup
++  // the risk manager is certain to reject on cost never beats one it may
++  // accept; alone, it still goes there so the rejection is recorded.
+   const byPenalty = [...assessed].sort((a, b) => a.penalty - b.penalty);
+-  const best = byPenalty.find((a) => a.signal !== undefined);
++  const tradable = byPenalty.filter((a) => a.signal !== undefined);
++  const best = tradable.find((a) => a.feasible) ?? tradable[0];
+   if (!best?.signal) {
+     return skip(byPenalty[0].layer, byPenalty[0].reason ?? 'not tradable');
+   }
+diff --git a/apps/backend/src/signal-engine/layers/filters.ts b/apps/backend/src/signal-engine/layers/filters.ts
+index 1429c43..dbff6d9 100644
+--- a/apps/backend/src/signal-engine/layers/filters.ts
++++ b/apps/backend/src/signal-engine/layers/filters.ts
+@@ -5,14 +5,19 @@ import { nextLevelBeyond } from '../levelsUtil';
+ import { fmt, rule } from '../rule';
+ import { mirrorRsi, type Direction } from '../../shared/direction';
+ 
++/** Absorbs floating-point noise when the target sits exactly on the limit. */
++const EPSILON = 1e-9;
++
+ export interface FilterInput {
+   ctx: StockContext;
+   dir: Direction;
+   entry: number;
+   risk: number;
++  /** Final target after the level offset and tick rounding (Layer 6). */
++  t2: number;
+   /** Sector of the symbol (undefined when unknown). */
+   sector: string | undefined;
+-  /** Sectors of positions that are already open in other symbols. */
++  /** Sectors of other symbols with an open position or a waiting entry. */
+   openSectors: ReadonlySet<string>;
+   /** Candles since the last stop-out on this symbol today, if any. */
+   candlesSinceStopOut: number | undefined;
+@@ -23,7 +28,7 @@ export function runFilters(
+   input: FilterInput,
+   config: RulesConfig = rules,
+ ): RuleResult[] {
+-  const { ctx, dir, entry, risk } = input;
++  const { ctx, dir, entry, risk, t2 } = input;
+   const c = ctx.candle;
+   const atr5 = c.atr14;
+   const f = config.filters;
+@@ -35,6 +40,10 @@ export function runFilters(
+   const room =
+     nextLevel === undefined ? undefined : dir.distance(nextLevel, entry);
+ 
++  // Measured on the target itself, so what passes here also passes the risk
++  // manager's reward/risk check.
++  const targetR = dir.distance(t2, entry) / risk;
++
+   const vwapDistance = Math.abs(c.close - c.vwap);
+   const range = c.high - c.low;
+   const newsAgainst = dir.sign * ctx.newsScore;
+@@ -49,12 +58,12 @@ export function runFilters(
+     ),
+     rule(
+       'F2',
+-      room === undefined || room >= f.minRoomR * risk,
++      room === undefined || targetR >= f.minRoomR - EPSILON,
+       room === undefined
+         ? 'no level in the way'
+-        : `room ${fmt(room)} to level ${fmt(nextLevel ?? Number.NaN)} vs ${fmt(
+-            f.minRoomR * risk,
+-          )} (${f.minRoomR}R)`,
++        : `room ${fmt(room)} to level ${fmt(
++            nextLevel ?? Number.NaN,
++          )} puts the target at ${fmt(targetR)}R (needs ${f.minRoomR}R)`,
+     ),
+     rule(
+       'F3',
+diff --git a/apps/backend/src/signal-engine/layers/filtersStopTargets.spec.ts b/apps/backend/src/signal-engine/layers/filtersStopTargets.spec.ts
+index a4cca02..82e3894 100644
+--- a/apps/backend/src/signal-engine/layers/filtersStopTargets.spec.ts
++++ b/apps/backend/src/signal-engine/layers/filtersStopTargets.spec.ts
+@@ -15,15 +15,26 @@ function filterInput(
+ ): FilterInput {
+   const input = exampleOneInput();
+   const snapshot = { ...input.snapshot, ...candle };
++  const dir = overrides.dir ?? LONG;
++  const entry = overrides.entry ?? 500.65;
++  const risk = overrides.risk ?? 2.95;
+   return {
+     ctx: contextFrom({
+       ...input,
+       snapshot,
+       window: [...input.window.slice(0, -1), snapshot],
+     }),
+-    dir: LONG,
+-    entry: 500.65,
+-    risk: 2.95,
++    dir,
++    entry,
++    risk,
++    t2: computeTargets(
++      dir,
++      entry,
++      risk,
++      input.levels?.zones ?? [],
++      snapshot.atr14,
++      0.05,
++    ).t2,
+     sector: undefined,
+     openSectors: new Set<string>(),
+     candlesSinceStopOut: undefined,
+@@ -68,7 +79,9 @@ describe('Layer 4: filters F1-F8', () => {
+   });
+ 
+   it.each([
+-    ['room of 1.5R or more', 3.43, true],
++    // T2 = 505.80 - 0.1R: 1.5R at the target needs 1.6R of room (risk 3.21)
++    ['target at 1.5R or more', 3.2, true],
++    ['room of 1.55R, target below 1.5R', 3.32, false],
+     ['room below 1.5R', 3.44, false],
+   ])('F2: %s (risk %s)', (_name, risk, expected) => {
+     // next level 505.80, entry 500.65 -> room 5.15
+diff --git a/apps/backend/src/signal-engine/layers/targets.ts b/apps/backend/src/signal-engine/layers/targets.ts
+index 28a826e..f180ba5 100644
+--- a/apps/backend/src/signal-engine/layers/targets.ts
++++ b/apps/backend/src/signal-engine/layers/targets.ts
+@@ -61,9 +61,9 @@ export function computeTargets(
+       ),
+       rule(
+         'T3',
+-        t2R >= rules.filters.minRoomR,
++        t2R >= config.filters.minRoomR,
+         `T2 is ${fmt(t2R)}R; below ${
+-          rules.filters.minRoomR
++          config.filters.minRoomR
+         }R means the level is too close (F2 guards this)`,
+         false,
+       ),
+diff --git a/apps/backend/src/signal-engine/scoring.spec.ts b/apps/backend/src/signal-engine/scoring.spec.ts
+index 526ecb2..77f2860 100644
+--- a/apps/backend/src/signal-engine/scoring.spec.ts
++++ b/apps/backend/src/signal-engine/scoring.spec.ts
+@@ -226,6 +226,43 @@ describe('evaluateStock with scoring ON', () => {
+     expect(evaluateStock(red, ON).signal).toBeUndefined();
+   });
+ 
++  it('prefers a setup whose stop covers its charges over a cleaner one that cannot', () => {
++    // 10:00: a level breakout (stop near the level) and an ORB (stop under
++    // the candle's low) both fire.
++    const both = (low: number) => {
++      const base = breakoutInput();
++      const window = base.window.map((c) => ({
++        ...c,
++        low,
++        atr14: 4,
++        ts: new Date(c.ts.getTime() - 90 * 60_000),
++      }));
++      return evaluateStock(
++        {
++          ...base,
++          window,
++          snapshot: window[window.length - 1],
++          levels: {
++            ...requireLevels(base),
++            orh: 502.5,
++            orl: 499,
++            orSize: 3.5,
++            atrDaily: 20,
++            gapPct: 0.5,
++            zones: [480, 505.8, 530, 540],
++          },
++        },
++        ON,
++      );
++    };
++    const wide = both(502.5);
++    expect(rowsOf(wide.evaluation.results, 'SCORE')).toHaveLength(2);
++    expect(wide.signal?.setup).toBe('ORB');
++
++    // Neither covers its charges: the cleanest still reaches the risk manager.
++    expect(both(504.6).signal?.setup).toBe('LEVEL_BREAKOUT');
++  });
++
+   it('is symmetric for shorts and deterministic', () => {
+     const input = withCandle(orbInput({ regime: 'SIDEWAYS', bias: 'NONE' }), {
+       volRatio: 1.6,
+diff --git a/docs/implementation-notes.md b/docs/implementation-notes.md
+index c2d5b05..5dc8f46 100644
+--- a/docs/implementation-notes.md
++++ b/docs/implementation-notes.md
+@@ -89,6 +89,7 @@ sectors and the event calendar are static config (`config/instruments.ts`).
+ ## Risk manager (M4)
+ - **All checks always run**; a rejection lists every failed check, and `QTY_POSITIVE` is the last one.
+   Checks: KILL_SWITCH, DAILY_LOSS_LIMIT, MAX_TRADES_DAY, MAX_OPEN_POSITIONS, ONE_POSITION_PER_SYMBOL,
++  SECTOR_LIMIT (open or pending; the engine's F6 cannot see two signals of one candle),
+   LOSS_STREAK, TIME_WINDOW, STOP_LOSS_PRESENT, MIN/MAX_STOP_DISTANCE, MIN_REWARD_RISK, COST_TO_RISK, RISK_PER_TRADE,
+   MAX_POSITION_VALUE, MARGIN_AVAILABLE, PRICE_SANITY, SPREAD_CHECK, DEPTH_CHECK, CIRCUIT_CHECK,
+   ASM_GSM, HIGH_IMPACT_NEWS, SIGNAL_FRESH, COOLDOWN, FEED_HEALTH.
+@@ -123,7 +124,7 @@ sectors and the event calendar are static config (`config/instruments.ts`).
+ - Orders only leave through `OrderGateway` (idempotent by tag `signalId:KIND`, one rate limiter, retries for stops). Static test `execution/safety.spec.ts` enforces it, plus no LLM/News imports.
+ - The broker's order book is the truth: broker updates are only hints and trigger a re-read (`applyTruth`); `planReconcile` compares positions and orders after a feed recovery.
+ - Entry = SL (trigger = entry, limit = +0.1%) or LIMIT. Protective stop = SL-M `signalId:STOP`. A stop that cannot be placed after retries closes the position at market (`UNPROTECTED`) with a critical alert.
+-- Breakeven after T1 = entry + `breakevenCostPct` (0.06%).
++- Breakeven after T1 = entry + the remaining shares' actual charges + `breakevenSlippagePct` (0.05%), at most `breakevenMaxT1Frac` (half) of the way to T1.
+ - Positions the executor did not open are emitted as `position.opened` with a `manual:` signalId so Risk counts them.
+ - `Executor.settle()` waits until the work chain is quiet (work enqueues more work).
+ - Long/short mirror helper moved to `src/shared/direction.ts` (used by signal-engine and execution).
+diff --git a/docs/rules.md b/docs/rules.md
+index 50fd516..703b8c4 100644
+--- a/docs/rules.md
++++ b/docs/rules.md
+@@ -337,11 +337,11 @@ Applied to any setup result. All must pass.
+ | ID | Rule (LONG; mirror for SHORT) | Reason |
+ |---|---|---|
+ | F1 | RSI14 (5m) < 72 at entry | Avoid buying an exhausted move |
+-| F2 | Room to target: `nextResistance(entry) − entry ≥ 1.5 × risk` | No point buying right under a wall |
++| F2 | Room to target: the final T2 (0.1R before the next level, rounded to the price step) is ≥ 1.5 × risk away | No point buying right under a wall; the risk manager checks the same number |
+ | F3 | Distance from VWAP ≤ `2 × ATR5` | Too stretched from fair value |
+ | F4 | News gate: effective news score > −0.3 | Don't buy into bad news |
+ | F5 | Spread ≤ 0.1% and depth on ask side ≥ 3 × order qty | Fillable |
+-| F6 | No other open position in the same sector | Avoid doubling one bet |
++| F6 | No other position, pending order or waiting signal in the same sector | Avoid doubling one bet |
+ | F7 | Not within 2 candles after a stop-out on this stock | Cooldown |
+ | F8 | Previous candle is not a giant candle (range > 2.5 × ATR5) | Chasing a spike |
+ 
+@@ -454,7 +454,7 @@ function manage(p: Position, tick: NormalizedTick, closed?: Candle): Action {
+ |---|---|
+ | M1 | **Stop hit** → exit all (broker SL-M handles this) |
+ | M2 | **15:15** → square off everything |
+-| M3 | **T1 (1R) reached** → sell 50%, move stop on the rest to entry (breakeven) + costs |
++| M3 | **T1 (1R) reached** → sell 50%, move stop on the rest to entry + its actual charges + slippage (0.05%), at most half way to T1 |
+ | M4 | **T2 reached** → exit rest |
+ | M5 | **VWAP lost**: 5m close beyond VWAP by more than 0.2 × ATR5 against the trade → exit all (thesis broken) |
+ | M6 | **Time stop**: after 12 candles (1 hour) if trade is below +0.5R → exit (no momentum) |
+@@ -601,7 +601,7 @@ Numbers are illustrative.
+ | T1 (1R) | ₹503.60: sell 50%, stop → ₹500.65 |
+ | 2R | ₹506.55 |
+ | Next resistance (PDH) | ₹505.80 → T2 = 505.80 − 0.30 = **₹505.50** (1.64R) |
+-| Room check F2 | 505.80 − 500.65 = 5.15 ≥ 1.5 × 2.95 = 4.43 ✓ |
++| Room check F2 | 505.80 − 500.65 = 5.15; T2 = 505.50 is 4.85 away ≥ 1.5 × 2.95 = 4.43 ✓ |
+ 
+ ### Example 2: ORB skipped
+ 
+diff --git a/docs/user-manual.md b/docs/user-manual.md
+index 4af72c2..58a38ba 100644
+--- a/docs/user-manual.md
++++ b/docs/user-manual.md
+@@ -231,7 +231,7 @@ Settings are in `src/config/scanner.ts`:
+ | `maxPerSector` | 3                                                 | At most this many picks per sector                                                                                                                   |
+ | `maxPerGroup`  | 2                                                 | At most this many picks per business group (`data-ref/groups.json`)                                                                                  |
+ | `preOpenAt`    | 09:12                                             | When pre-open prices are read                                                                                                                        |
+-| `filters`      | price ≥ ₹100, average range ≥ 1%, gap ≤ 5%        | Hard filters                                                                                                                                         |
++| `filters`      | price ≥ ₹100, average range ≥ 1%, gap ≤ 5%, and the cost checks below| Hard filters                                                                                                                                         |
+ | `weights`      | rel. volume 0.35, gap 0.25, range 0.20, news 0.20 | Ranking score                                                                                                                                        |
+ | `enabled`      | true                                              | `false` trades `MARKET_DATA_WATCHLIST` every day                                                                                                     |
+ 
+@@ -249,6 +249,20 @@ Settings are in `src/config/scanner.ts`:
+    table with every stock's score and the reason any stock was excluded or
+    skipped.
+ 
++The scanner also skips stocks that cannot pay for a trade or whose prices are
++unreliable that day:
++
++- **Average range too small:** below 2x the smallest target the risk limits
++  allow (about 2.1% a day at current charges).
++- **Price step too big:** one price step is wider than the spread limit in
++  `risk.ts`, for example a Rs 5 step on a Rs 2,735 stock.
++- **Split, bonus or similar today:** from NSE's corporate-actions feed. If the
++  feed is unavailable the scan goes on and warns.
++- **History not adjusted:** the stored last close differs from the exchange's by
++  more than 5%.
++
++The reason is saved with each skipped stock.
++
+ If the universe cannot be loaded, the scan fails, or the scanner is disabled,
+ the day trades `MARKET_DATA_WATCHLIST` instead and says so in the logs and
+ `system.alert`. Check the picks with:

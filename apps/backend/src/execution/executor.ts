@@ -7,6 +7,9 @@ import {
 } from '../config/execution';
 import { rules } from '../config/rules';
 import type { AppLogger } from '../logger/appLogger';
+import { istDate } from '../clock/ist';
+import type { CostRates } from '../config/costs';
+import { ratesFor } from '../shared/charges';
 import { directionOf } from '../shared/direction';
 import { roundToTick } from '../signal-engine/tick';
 import type { AlertLevel } from '../types/core';
@@ -332,6 +335,7 @@ export class Executor {
         signal,
         decision.quantity,
         this.deps.tickSizes.tickSize(signal.symbol),
+        ratesFor(istDate(this.deps.clock.now())),
       ),
       positionId: this.deps.newId(),
       openedAt: undefined,
@@ -1142,6 +1146,7 @@ export class Executor {
       position,
       openQty,
       this.deps.tickSizes.tickSize(position.symbol),
+      ratesFor(istDate(this.deps.clock.now())),
     );
     return {
       ctx,
@@ -1172,6 +1177,7 @@ function newPositionFromSaved(
   position: Position,
   openQty: number,
   tickSize: number,
+  costRates: CostRates,
 ): PositionCtx {
   const risk = Math.abs(position.entryPrice - position.stopLoss);
   return {
@@ -1188,6 +1194,7 @@ function newPositionFromSaved(
     t2: position.t2,
     riskPerShare: risk,
     tickSize,
+    costRates,
     entryWorking: false,
     t1Done: position.state === 'OPEN_HALF_BE',
     exiting: undefined,

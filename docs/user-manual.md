@@ -231,7 +231,7 @@ Settings are in `src/config/scanner.ts`:
 | `maxPerSector` | 3                                                 | At most this many picks per sector                                                                                                                   |
 | `maxPerGroup`  | 2                                                 | At most this many picks per business group (`data-ref/groups.json`)                                                                                  |
 | `preOpenAt`    | 09:12                                             | When pre-open prices are read                                                                                                                        |
-| `filters`      | price ≥ ₹100, average range ≥ 1%, gap ≤ 5%        | Hard filters                                                                                                                                         |
+| `filters`      | price ≥ ₹100, average range ≥ 1%, gap ≤ 5%, and the cost checks below| Hard filters                                                                                                                                         |
 | `weights`      | rel. volume 0.35, gap 0.25, range 0.20, news 0.20 | Ranking score                                                                                                                                        |
 | `enabled`      | true                                              | `false` trades `MARKET_DATA_WATCHLIST` every day                                                                                                     |
 
@@ -248,6 +248,20 @@ Settings are in `src/config/scanner.ts`:
    `maxTradesPerDay` in `config/risk.ts` still cap what is traded. Picks are stored in the `watchlist`
    table with every stock's score and the reason any stock was excluded or
    skipped.
+
+The scanner also skips stocks that cannot pay for a trade or whose prices are
+unreliable that day:
+
+- **Average range too small:** below 2x the smallest target the risk limits
+  allow (about 2.1% a day at current charges).
+- **Price step too big:** one price step is wider than the spread limit in
+  `risk.ts`, for example a Rs 5 step on a Rs 2,735 stock.
+- **Split, bonus or similar today:** from NSE's corporate-actions feed. If the
+  feed is unavailable the scan goes on and warns.
+- **History not adjusted:** the stored last close differs from the exchange's by
+  more than 5%.
+
+The reason is saved with each skipped stock.
 
 If the universe cannot be loaded, the scan fails, or the scanner is disabled,
 the day trades `MARKET_DATA_WATCHLIST` instead and says so in the logs and
@@ -502,7 +516,7 @@ npm run sim:compare -- --experiment orbTrendGate
 npm run sim:compare -- --experiment orbTrendGate --from 2026-12-17 --to 2026-12-31 --out compare.json
 ```
 
-Runs every recorded day (or `--date`, `--from`/`--to`, `--symbol`) once with the live rules and once per experiment, then prints signals, trades, win rate, gross and net P&L after charges, net R and the worst drawdown. All stocks with recorded ticks that day are simulated, so results can differ from the day's real picks. Days without Nifty ticks are skipped.
+Runs every recorded day (or `--date`, `--from`/`--to`, `--symbol`) once with the live rules and once per experiment, then prints signals, trades, win rate, gross and net P&L after charges, net R and the worst drawdown. It also lists every signal the risk manager rejected, with each failed check. All stocks with recorded ticks that day are simulated, so results can differ from the day's real picks. Days without Nifty ticks are skipped.
 
 Turn an experiment on in `config/rules.ts` only if it beats the baseline on net R over many days, including range days. Then run it in paper mode for a few weeks before anything else.
 

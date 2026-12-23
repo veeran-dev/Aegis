@@ -1,11 +1,8 @@
 import { istDate, istMinutesOfDay, parseHhmm } from '../clock/ist';
 import type { RiskConfig } from '../config/risk';
 import { rules } from '../config/rules';
-import {
-  computeCharges,
-  MissingCostRatesError,
-  ratesFor,
-} from '../shared/charges';
+import { MissingCostRatesError, ratesFor } from '../shared/charges';
+import { costToRiskOf } from '../shared/tradeCost';
 import type { AccountState, RiskCheckResult } from '../types/risk';
 import type { Signal } from '../types/signal';
 import type { MarketView } from './ports';
@@ -84,6 +81,20 @@ export const onePositionPerSymbol: RiskCheck = ({ signal, account }) => {
   );
 };
 
+/**
+ * One bet per sector (F6), counting approved entries that have not filled yet.
+ * The signal engine applies F6 when it evaluates; two signals from the same
+ * candle are only seen one after the other here.
+ */
+export const oneSectorPosition: RiskCheck = ({ market }) =>
+  result(
+    'SECTOR_LIMIT',
+    market.sectorHeldBy === undefined,
+    market.sectorHeldBy
+      ? `${market.sectorHeldBy} is open or pending in the same sector`
+      : 'no other position in the sector',
+  );
+
 export const lossStreak: RiskCheck = ({ account, cfg }) =>
   result(
     'LOSS_STREAK',
@@ -150,40 +161,25 @@ export const minRewardRisk: RiskCheck = ({ signal, cfg, size }) => {
 };
 
 export const costToRisk: RiskCheck = ({ signal, market, cfg, size }) => {
-  const { entry, stopLoss, t2, side } = signal;
-  const risk = size.quantity * size.riskPerShare;
-  if (
-    ![entry, stopLoss, t2, size.quantity, risk].every(Number.isFinite) ||
-    entry <= 0 ||
-    stopLoss <= 0 ||
-    t2 <= 0 ||
-    size.quantity <= 0 ||
-    risk <= 0
-  ) {
-    return result('COST_TO_RISK', false, 'invalid prices, quantity, or risk');
-  }
-  const entryValue = size.quantity * entry;
-  const exitValue = size.quantity * Math.max(t2, stopLoss);
-  const buyValue = side === 'BUY' ? entryValue : exitValue;
-  const sellValue = side === 'BUY' ? exitValue : entryValue;
-  let charges: number;
+  let cost;
   try {
-    charges = computeCharges(
-      buyValue,
-      sellValue,
+    cost = costToRiskOf(
+      { ...signal, quantity: size.quantity, riskPerShare: size.riskPerShare },
       ratesFor(istDate(market.now)),
-    ).total;
+    );
   } catch (error) {
     if (!(error instanceof MissingCostRatesError)) throw error;
     return result('COST_TO_RISK', false, error.message);
   }
-  const ratio = charges / risk;
+  if (!cost) {
+    return result('COST_TO_RISK', false, 'invalid prices, quantity, or risk');
+  }
   return result(
     'COST_TO_RISK',
-    Number.isFinite(ratio) && ratio <= cfg.maxCostToRiskR + EPSILON,
-    `charges ₹${charges.toFixed(2)}, risk ₹${risk.toFixed(2)}, ${ratio.toFixed(
-      4,
-    )}R <= ${cfg.maxCostToRiskR}R`,
+    Number.isFinite(cost.ratio) && cost.ratio <= cfg.maxCostToRiskR + EPSILON,
+    `charges ₹${cost.charges.toFixed(2)}, risk ₹${cost.risk.toFixed(
+      2,
+    )}, ${cost.ratio.toFixed(4)}R <= ${cfg.maxCostToRiskR}R`,
   );
 };
 
@@ -348,6 +344,7 @@ export const RISK_CHECKS: readonly RiskCheck[] = [
   maxTradesPerDay,
   maxOpenPositions,
   onePositionPerSymbol,
+  oneSectorPosition,
   lossStreak,
   timeWindow,
   stopLossPresent,

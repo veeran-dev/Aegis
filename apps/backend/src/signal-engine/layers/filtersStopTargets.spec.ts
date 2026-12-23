@@ -15,15 +15,26 @@ function filterInput(
 ): FilterInput {
   const input = exampleOneInput();
   const snapshot = { ...input.snapshot, ...candle };
+  const dir = overrides.dir ?? LONG;
+  const entry = overrides.entry ?? 500.65;
+  const risk = overrides.risk ?? 2.95;
   return {
     ctx: contextFrom({
       ...input,
       snapshot,
       window: [...input.window.slice(0, -1), snapshot],
     }),
-    dir: LONG,
-    entry: 500.65,
-    risk: 2.95,
+    dir,
+    entry,
+    risk,
+    t2: computeTargets(
+      dir,
+      entry,
+      risk,
+      input.levels?.zones ?? [],
+      snapshot.atr14,
+      0.05,
+    ).t2,
     sector: undefined,
     openSectors: new Set<string>(),
     candlesSinceStopOut: undefined,
@@ -68,7 +79,9 @@ describe('Layer 4: filters F1-F8', () => {
   });
 
   it.each([
-    ['room of 1.5R or more', 3.43, true],
+    // T2 = 505.80 - 0.1R: 1.5R at the target needs 1.6R of room (risk 3.21)
+    ['target at 1.5R or more', 3.2, true],
+    ['room of 1.55R, target below 1.5R', 3.32, false],
     ['room below 1.5R', 3.44, false],
   ])('F2: %s (risk %s)', (_name, risk, expected) => {
     // next level 505.80, entry 500.65 -> room 5.15

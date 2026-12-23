@@ -1,7 +1,12 @@
 import 'dotenv/config';
 import { writeFileSync } from 'node:fs';
 import { Pool } from 'pg';
-import { formatTotals, totals, type DayResult } from '../src/simulator/compare';
+import {
+  formatRejected,
+  formatTotals,
+  totals,
+  type DayResult,
+} from '../src/simulator/compare';
 import { compareRuleSets, type RuleSet } from '../src/simulator/compareRunner';
 import {
   buildRunRules,
@@ -147,6 +152,17 @@ async function main(): Promise<void> {
           `net ₹${t.netPnl.toFixed(2)} ${t.r.toFixed(2)}R\n`,
       );
     }
+  }
+  for (const set of sets) {
+    const rejected = (results.get(set.label) ?? []).flatMap((d) =>
+      d.rejected.map((r) => formatRejected(d.date, r)),
+    );
+    if (rejected.length === 0) continue;
+    process.stdout.write(
+      `\n${set.label} signals the risk manager rejected:\n${rejected.join(
+        '\n',
+      )}\n`,
+    );
   }
   if (problems.length > 0) {
     const counts = new Map<string, number>();

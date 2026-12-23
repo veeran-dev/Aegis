@@ -1,7 +1,13 @@
 import { computeCharges, ratesFor } from '../shared/charges';
 import { riskSignal } from '../../test/factories/risk';
 import type { Position } from '../types/order';
-import { dayResult, formatTotals, totals, tradeResults } from './compare';
+import {
+  dayResult,
+  formatRejected,
+  formatTotals,
+  totals,
+  tradeResults,
+} from './compare';
 import type { SimReport } from './observer';
 
 const DATE = '2026-12-22';
@@ -46,6 +52,41 @@ function report(positions: Position[]): SimReport {
 }
 
 describe('compare', () => {
+  it('lists rejected signals with every failed check', () => {
+    const base = report([]);
+    const { rejected } = dayResult(
+      DATE,
+      1,
+      {
+        ...base,
+        riskDecisions: [
+          {
+            signalId: 'sig-1',
+            approved: false,
+            quantity: 0,
+            decidedAt: new Date(`${DATE}T10:00:01+05:30`),
+            symbol: 'NSE:TMCV',
+            checks: [
+              { id: 'KILL_SWITCH', passed: true, detail: 'off' },
+              { id: 'COST_TO_RISK', passed: false, detail: '0.21R <= 0.15R' },
+            ],
+          },
+        ],
+      },
+      undefined,
+    );
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]).toMatchObject({
+      symbol: 'NSE:TMCV',
+      side: 'SELL',
+      setup: 'ORB',
+      failed: ['COST_TO_RISK: 0.21R <= 0.15R'],
+    });
+    const text = formatRejected(DATE, rejected[0]);
+    expect(text).toContain('NSE:TMCV SELL ORB entry 400 stop 404');
+    expect(text).toContain('COST_TO_RISK: 0.21R <= 0.15R');
+  });
+
   it('charges a short trade on the sell-first round trip and measures R on the initial risk', () => {
     const [trade] = tradeResults(DATE, report([position({})]));
     // Sold 100 at 400, bought back for 40,000 - 600 = 39,400.

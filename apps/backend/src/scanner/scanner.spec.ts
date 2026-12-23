@@ -5,7 +5,7 @@ import { RecordingLogger } from '../../test/mocks/memoryEventStore';
 import { istTime } from '../../test/factories/risk';
 import type { DailyCandle } from '../types/candle';
 import type { WatchlistSelection } from '../types/scanner';
-import type { PreOpenSource } from './ports';
+import type { CorporateAction, PreOpenSource } from './ports';
 import { Scanner, type ScannerDeps } from './scanner';
 
 const history = (symbol: string, volume: number): DailyCandle[] =>
@@ -13,8 +13,8 @@ const history = (symbol: string, volume: number): DailyCandle[] =>
     symbol,
     tradeDate: `2026-11-${String(i + 1).padStart(2, '0')}`,
     open: 1000,
-    high: 1010,
-    low: 990,
+    high: 1015,
+    low: 985,
     close: 1000,
     volume: i === 19 ? volume : 1_000_000,
   }));
@@ -177,5 +177,79 @@ describe('Scanner', () => {
     expect(selection?.selected).toEqual([]);
     expect(selection?.candidates.every((c) => c.excludedReason)).toBe(true);
     expect(alerts[0]).toContain('selected no stocks');
+  });
+
+  describe('split and bonus days', () => {
+    const NAMES: Record<string, string> = {
+      'A Limited': 'NSE:A',
+      'B Limited': 'NSE:B',
+    };
+    const source = (fetch: () => Promise<CorporateAction[]>) => ({
+      corporateActions: { fetch },
+      symbolForCompany: (name: string) => NAMES[name],
+    });
+
+    it('excludes a stock on its ex-date, but not dividends or other days', async () => {
+      const { scanner } = setup(
+        '09:20:00',
+        source(async () => [
+          {
+            companyName: 'A Limited',
+            exDate: '2026-12-17',
+            purpose: 'BONUS 2:1',
+          },
+          {
+            companyName: 'B Limited',
+            exDate: '2026-12-17',
+            purpose: 'INTERIM DIVIDEND - RS 2 PER SHARE',
+          },
+          {
+            companyName: 'B Limited',
+            exDate: '2026-12-18',
+            purpose: 'BONUS 1:1',
+          },
+          {
+            companyName: 'Unknown',
+            exDate: '2026-12-17',
+            purpose: 'BONUS 1:1',
+          },
+        ]),
+      );
+      const selection = await scanner.run('PRE_OPEN', universe);
+      expect(selection?.selected).toEqual(['NSE:B', 'NSE:C']);
+      expect(
+        selection?.candidates.find((c) => c.symbol === 'NSE:A')?.excludedReason,
+      ).toBe('ex-date today: BONUS 2:1');
+    });
+
+    it('still scans, with a warning, when the feed is unavailable', async () => {
+      const { scanner, alerts } = setup(
+        '09:20:00',
+        source(async () => {
+          throw new Error('HTTP 403');
+        }),
+      );
+      const selection = await scanner.run('PRE_OPEN', universe);
+      expect(selection?.selected).toEqual(['NSE:A', 'NSE:B']);
+      expect(alerts.join('\n')).toContain(
+        'Split and bonus days not checked today: HTTP 403',
+      );
+    });
+  });
+
+  it('excludes stocks whose average range cannot reach the smallest target', async () => {
+    const quiet = history('NSE:A', 3_000_000).map((c) => ({
+      ...c,
+      high: 1007.5,
+      low: 992.5,
+    }));
+    const { scanner } = setup('09:20:00', {
+      daily: { readDaily: async () => quiet },
+    });
+    const selection = await scanner.run('PRE_OPEN', universe);
+    expect(selection?.selected).toEqual([]);
+    expect(selection?.candidates[0].excludedReason).toMatch(
+      /^average range 1\.50% below 2x the smallest target \(1\.0\d%\)$/,
+    );
   });
 });

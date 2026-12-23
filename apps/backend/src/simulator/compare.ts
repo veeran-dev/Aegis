@@ -1,3 +1,4 @@
+import { formatIst } from '../clock/ist';
 import { computeCharges, ratesFor } from '../shared/charges';
 import type { SimReport } from './observer';
 
@@ -18,6 +19,21 @@ export interface TradeResult {
   r: number;
 }
 
+/** A signal the risk manager refused, with the checks it failed. */
+export interface RejectedSignal {
+  time: string;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  setup: string;
+  entry: number;
+  stopLoss: number;
+  sizeMultiplier: number;
+  /** e.g. "COST_TO_RISK: charges ₹53.30, risk ₹250.00, 0.2132R <= 0.15R". */
+  failed: string[];
+  /** The penalty score line, when the rules recorded one. */
+  score?: string;
+}
+
 /** One day of one run (baseline or experiment). */
 export interface DayResult {
   date: string;
@@ -27,6 +43,7 @@ export interface DayResult {
   /** Entries that never filled (cancelled or expired). */
   unfilled: number;
   trades: TradeResult[];
+  rejected: RejectedSignal[];
   /** Where the funnel stopped, e.g. "signals" when no signal was created. */
   breaksAt?: string;
 }
@@ -86,6 +103,41 @@ export function tradeResults(date: string, report: SimReport): TradeResult[] {
     });
 }
 
+function rejectedSignals(report: SimReport): RejectedSignal[] {
+  const signals = new Map(report.signals.map((s) => [s.id, s]));
+  return report.riskDecisions.flatMap((d) => {
+    const s = signals.get(d.signalId);
+    if (d.approved || !s) return [];
+    const score = s.rules.find(
+      (r) => r.id === 'SCORE' || r.id === 'SCORE_SHADOW',
+    );
+    return [
+      {
+        time: formatIst(s.createdAt).slice(11, 16),
+        symbol: s.symbol,
+        side: s.side,
+        setup: s.setup,
+        entry: s.entry,
+        stopLoss: s.stopLoss,
+        sizeMultiplier: s.sizeMultiplier,
+        failed: d.checks
+          .filter((c) => !c.passed)
+          .map((c) => `${c.id}: ${c.detail}`),
+        ...(score ? { score: score.detail } : {}),
+      },
+    ];
+  });
+}
+
+/** One readable block per rejected signal. */
+export function formatRejected(date: string, r: RejectedSignal): string {
+  return [
+    `  ${date} ${r.time} ${r.symbol} ${r.side} ${r.setup} entry ${r.entry} stop ${r.stopLoss} size x${r.sizeMultiplier}`,
+    ...r.failed.map((f) => `      ${f}`),
+    ...(r.score ? [`      score: ${r.score}`] : []),
+  ].join('\n');
+}
+
 export function dayResult(
   date: string,
   symbols: number,
@@ -99,6 +151,7 @@ export function dayResult(
     approved: report.riskDecisions.filter((d) => d.approved).length,
     unfilled: report.positions.filter((p) => p.state === 'CANCELLED').length,
     trades: tradeResults(date, report),
+    rejected: rejectedSignals(report),
     ...(breaksAt ? { breaksAt } : {}),
   };
 }

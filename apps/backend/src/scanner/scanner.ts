@@ -5,6 +5,8 @@ import { scannerConfig, type ScannerConfig } from '../config/scanner';
 import type { AppLogger } from '../logger/appLogger';
 import type { DailyCandleStore } from '../market-data/candleRepository';
 import { sessionFor } from '../market-data/sessionBuckets';
+import { ratesFor } from '../shared/charges';
+import { minimumMove } from '../shared/tradeCost';
 import type { DailyCandle } from '../types/candle';
 import type { AlertLevel } from '../types/core';
 import type {
@@ -13,6 +15,7 @@ import type {
   WatchlistSelection,
 } from '../types/scanner';
 import type {
+  CorporateActionSource,
   FundamentalGate,
   NewsScores,
   PreOpenQuote,
@@ -34,6 +37,11 @@ export interface ScannerDeps {
   restricted: readonly string[];
   preOpen?: PreOpenSource;
   fundamentals?: FundamentalGate;
+  /** Price step of a stock; undefined when the instrument list is missing. */
+  tickSize?: (symbol: string) => number | undefined;
+  corporateActions?: CorporateActionSource;
+  /** Matches a company name to a stock of the universe. */
+  symbolForCompany?: (companyName: string) => string | undefined;
   logger: AppLogger;
   alert: (level: AlertLevel, message: string) => void;
   config?: ScannerConfig;
@@ -124,12 +132,17 @@ export class Scanner {
         this.config.rangeLookbackDays,
       );
 
+      const exToday = await this.exDatesToday(tradeDate);
+      const move = minimumMove(ratesFor(tradeDate));
+
       this.warnUnknownSectorNames(universe.sectors);
       const candidates = [];
       for (const symbol of universe.symbols) {
         const daily = await this.daily(symbol, tradeDate, limit);
         const sector = this.deps.sectors[symbol] ?? universe.sectors?.[symbol];
         const group = this.deps.groups?.[symbol];
+        const tickSize = this.deps.tickSize?.(symbol);
+        const corporateAction = exToday.get(symbol);
         candidates.push(
           buildCandidate(
             {
@@ -141,6 +154,9 @@ export class Scanner {
               ...(group ? { group } : {}),
               restricted: this.deps.restricted.includes(symbol),
               fundamentalTier: await this.tier(symbol),
+              minimumMove: move,
+              ...(tickSize !== undefined ? { tickSize } : {}),
+              ...(corporateAction ? { corporateAction } : {}),
             },
             this.config,
           ),
@@ -203,6 +219,32 @@ export class Scanner {
       )}; ` + 'the per-sector cap counts them as separate sectors';
     this.deps.logger.warn(message);
     this.deps.alert('warn', message);
+  }
+
+  /**
+   * Stocks whose split, bonus or similar takes effect today: their levels and
+   * price step are unreliable. Without the feed the scan goes on, with a warning.
+   */
+  private async exDatesToday(tradeDate: string): Promise<Map<string, string>> {
+    const found = new Map<string, string>();
+    const { corporateActions, symbolForCompany } = this.deps;
+    if (!corporateActions || !symbolForCompany) return found;
+    try {
+      const { purposes } = this.config.corporateActions;
+      for (const action of await corporateActions.fetch()) {
+        const purpose = action.purpose.toLowerCase();
+        if (action.exDate !== tradeDate) continue;
+        if (!purposes.some((p) => purpose.includes(p))) continue;
+        const symbol = symbolForCompany(action.companyName);
+        if (symbol) found.set(symbol, action.purpose);
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      const message = `Split and bonus days not checked today: ${reason}`;
+      this.deps.logger.warn(message);
+      this.deps.alert('warn', message);
+    }
+    return found;
   }
 
   private async quotes(

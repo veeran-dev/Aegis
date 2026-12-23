@@ -28,6 +28,8 @@ export interface RiskManagerDeps {
   quotes: QuoteProvider;
   margin: MarginProvider;
   restricted: RestrictedList;
+  /** Sector of a stock, when known; unknown sectors are not limited. */
+  sectorOf?: (symbol: string) => string | undefined;
   store: DailyStateStore;
   logger: AppLogger;
   /** Read-only limits; defaults to `config/risk.ts` and is never modified. */
@@ -183,6 +185,7 @@ export class RiskManager {
       });
     }
 
+    const sectorHeldBy = this.sectorHeldBy(signal.symbol);
     const decision = decideRisk(
       signal,
       this.account.snapshot(),
@@ -191,6 +194,7 @@ export class RiskManager {
         feed: this.feed,
         quote: this.deps.quotes.quote(signal.symbol),
         restricted: this.deps.restricted.isRestricted(signal.symbol),
+        ...(sectorHeldBy ? { sectorHeldBy } : {}),
         recentNews: this.account.recentNews(
           signal.symbol,
           now,
@@ -227,6 +231,16 @@ export class RiskManager {
       { signal, decision },
       { correlationId: signal.id },
     );
+  }
+
+  /** Another open or pending stock in the same sector, if any. */
+  private sectorHeldBy(symbol: string): string | undefined {
+    const sector = this.deps.sectorOf?.(symbol);
+    if (sector === undefined) return undefined;
+    const { openPositions, pending } = this.account.snapshot();
+    return [...openPositions, ...pending]
+      .map((held) => held.symbol)
+      .find((held) => held !== symbol && this.deps.sectorOf?.(held) === sector);
   }
 
   /** Holds a slot for an approved entry until it fills, expires or fails. */

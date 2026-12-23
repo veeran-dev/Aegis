@@ -1,5 +1,7 @@
+import type { CostRates } from '../config/costs';
 import { executionConfig, type ExecutionConfig } from '../config/execution';
 import { rules, type RulesConfig } from '../config/rules';
+import { computeCharges } from '../shared/charges';
 import { directionOf, type Direction } from '../shared/direction';
 import type { Side } from '../types/core';
 import type { ExitReason, PositionState } from '../types/order';
@@ -25,6 +27,8 @@ export interface PositionCtx {
   /** Risk per share at entry; the unit of R for time-stop checks. */
   riskPerShare: number;
   tickSize: number;
+  /** Charge rates of the trade date, for the breakeven stop. */
+  costRates: CostRates;
   /** The entry order is still live (and must be cancelled on an exit). */
   entryWorking: boolean;
   t1Done: boolean;
@@ -83,6 +87,7 @@ export function newPosition(
   signal: Signal,
   quantity: number,
   tickSize: number,
+  costRates: CostRates,
 ): PositionCtx {
   return {
     signalId: signal.id,
@@ -98,6 +103,7 @@ export function newPosition(
     t2: signal.t2,
     riskPerShare: signal.riskPerShare,
     tickSize,
+    costRates,
     entryWorking: true,
     t1Done: false,
     exiting: undefined,
@@ -347,8 +353,14 @@ function moveToBreakeven(
   dir: Direction,
   execution: ExecutionConfig,
 ): Step {
+  const value = ctx.openQty * ctx.entryPrice;
+  const charges = computeCharges(value, value, ctx.costRates).total;
+  const offset = Math.min(
+    charges / ctx.openQty + execution.breakevenSlippagePct * ctx.entryPrice,
+    execution.breakevenMaxT1Frac * dir.distance(ctx.t1, ctx.entryPrice),
+  );
   const breakeven = roundToTick(
-    dir.shift(ctx.entryPrice, ctx.entryPrice * execution.breakevenCostPct),
+    dir.shift(ctx.entryPrice, offset),
     ctx.tickSize,
   );
   if (!dir.beyond(breakeven, ctx.stop)) {

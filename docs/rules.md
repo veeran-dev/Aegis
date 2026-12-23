@@ -337,11 +337,11 @@ Applied to any setup result. All must pass.
 | ID | Rule (LONG; mirror for SHORT) | Reason |
 |---|---|---|
 | F1 | RSI14 (5m) < 72 at entry | Avoid buying an exhausted move |
-| F2 | Room to target: `nextResistance(entry) − entry ≥ 1.5 × risk` | No point buying right under a wall |
+| F2 | Room to target: the final T2 (0.1R before the next level, rounded to the price step) is ≥ 1.5 × risk away | No point buying right under a wall; the risk manager checks the same number |
 | F3 | Distance from VWAP ≤ `2 × ATR5` | Too stretched from fair value |
 | F4 | News gate: effective news score > −0.3 | Don't buy into bad news |
 | F5 | Spread ≤ 0.1% and depth on ask side ≥ 3 × order qty | Fillable |
-| F6 | No other open position in the same sector | Avoid doubling one bet |
+| F6 | No other position, pending order or waiting signal in the same sector | Avoid doubling one bet |
 | F7 | Not within 2 candles after a stop-out on this stock | Cooldown |
 | F8 | Previous candle is not a giant candle (range > 2.5 × ATR5) | Chasing a spike |
 
@@ -454,7 +454,7 @@ function manage(p: Position, tick: NormalizedTick, closed?: Candle): Action {
 |---|---|
 | M1 | **Stop hit** → exit all (broker SL-M handles this) |
 | M2 | **15:15** → square off everything |
-| M3 | **T1 (1R) reached** → sell 50%, move stop on the rest to entry (breakeven) + costs |
+| M3 | **T1 (1R) reached** → sell 50%, move stop on the rest to entry + its actual charges + slippage (0.05%), at most half way to T1 |
 | M4 | **T2 reached** → exit rest |
 | M5 | **VWAP lost**: 5m close beyond VWAP by more than 0.2 × ATR5 against the trade → exit all (thesis broken) |
 | M6 | **Time stop**: after 12 candles (1 hour) if trade is below +0.5R → exit (no momentum) |
@@ -601,7 +601,7 @@ Numbers are illustrative.
 | T1 (1R) | ₹503.60: sell 50%, stop → ₹500.65 |
 | 2R | ₹506.55 |
 | Next resistance (PDH) | ₹505.80 → T2 = 505.80 − 0.30 = **₹505.50** (1.64R) |
-| Room check F2 | 505.80 − 500.65 = 5.15 ≥ 1.5 × 2.95 = 4.43 ✓ |
+| Room check F2 | 505.80 − 500.65 = 5.15; T2 = 505.50 is 4.85 away ≥ 1.5 × 2.95 = 4.43 ✓ |
 
 ### Example 2: ORB skipped
 

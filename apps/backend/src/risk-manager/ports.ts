@@ -42,6 +42,8 @@ export interface MarketView {
   feed: FeedState | undefined;
   quote: Quote | undefined;
   restricted: boolean;
+  /** Another stock of the same sector that is open or has an entry pending. */
+  sectorHeldBy?: string;
   /** HIGH-impact news for the symbol inside the lookback window. */
   recentNews: readonly NewsFlag[];
 }

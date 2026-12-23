@@ -30,6 +30,17 @@ export const costRates: readonly CostRates[] = deepFreeze([
     stampDutyBuyPct: 0.00003,
     gstPct: 0.18,
   },
+  {
+    // NSE circular FA73061: Rs 307 per crore per side (incl. IPFT) from 1 March 2026.
+    effectiveFrom: '2026-03-01',
+    brokeragePct: 0.0003,
+    brokerageCap: 20,
+    sttSellPct: 0.00025,
+    exchangeTxnPct: 0.0000307,
+    sebiFeePerCrore: 10,
+    stampDutyBuyPct: 0.00003,
+    gstPct: 0.18,
+  },
 ]);
 
 export const analyticsConfig = deepFreeze({

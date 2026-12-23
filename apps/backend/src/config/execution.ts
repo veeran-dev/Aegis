@@ -39,10 +39,15 @@ export const executionConfig = deepFreeze({
   /** Positions must be flat this many minutes after the square-off time. */
   flatDeadlineMinutes: 5,
   /**
-   * The stop moves to entry plus this fraction of the price after T1, to cover
-   * round-trip charges ("breakeven + costs", rules M3).
+   * After T1 the stop moves to entry plus the actual round-trip charges of the
+   * shares left, plus this fraction of the price for slippage (rules M3).
    */
-  breakevenCostPct: 0.0006,
+  breakevenSlippagePct: 0.0005,
+  /**
+   * With a very close T1 that could land at or beyond the current price, so
+   * the breakeven stop is never further than this fraction of the way to T1.
+   */
+  breakevenMaxT1Frac: 0.5,
   paper: {
     /** Adverse fill slippage for market and stop-market orders, in ticks. */
     slippageTicks: 1,

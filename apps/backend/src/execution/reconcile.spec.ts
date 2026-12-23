@@ -1,3 +1,4 @@
+import { ratesFor } from '../shared/charges';
 import { riskSignal } from '../../test/factories/risk';
 import type { BrokerOrder, BrokerPosition } from './broker';
 import { newPosition, step, type PositionCtx } from './positionMachine';
@@ -6,7 +7,7 @@ import { buildTag, shortId } from './orderTag';
 
 const signal = riskSignal({ id: 'sig-1', symbol: 'NSE:TCS' });
 const openPosition = (): PositionCtx =>
-  step(newPosition(signal, 50, 0.05), {
+  step(newPosition(signal, 50, 0.05, ratesFor('2026-12-17')), {
     type: 'ENTRY_FILL',
     qty: 50,
     price: 500.65,
@@ -84,7 +85,7 @@ describe('planReconcile', () => {
   });
 
   it('ignores positions that are not open yet', () => {
-    const pending = newPosition(signal, 50, 0.05);
+    const pending = newPosition(signal, 50, 0.05, ratesFor('2026-12-17'));
 
     const plan = planReconcile([pending], [], []);
 

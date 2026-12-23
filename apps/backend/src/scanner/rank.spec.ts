@@ -75,9 +75,40 @@ describe('buildCandidate', () => {
       { daily: daily('X', { rangePct: 0.6 }) },
       'average range 0.60% below 1%',
     ],
+    [
+      'a split or bonus day',
+      { corporateAction: 'BONUS 2:1' },
+      'ex-date today: BONUS 2:1',
+    ],
+    [
+      'history not adjusted for a split',
+      { preOpen: { lastPrice: 50, prevClose: 50 } },
+      "stored close 1000 differs from the exchange's by 1900.0%: history not adjusted",
+    ],
+    [
+      'a price step wider than the spread limit',
+      { daily: daily('X', { close: 2735 }), tickSize: 5 },
+      'price step 0.183% above the 0.1% spread limit',
+    ],
+    [
+      'a range too small for the smallest target',
+      { minimumMove: { stopPct: 0.71, targetPct: 1.07 } },
+      'average range 2.00% below 2x the smallest target (1.07%)',
+    ],
     ['event gap', { preOpen: { lastPrice: 1070 } }, 'gap 7.00% beyond 5%'],
   ])('excludes a stock for %s', (_name, overrides, reason) => {
     expect(buildCandidate(input('X', overrides)).excludedReason).toBe(reason);
+  });
+
+  it('keeps a stock exactly at the price-step, range and close limits', () => {
+    const c = buildCandidate(
+      input('X', {
+        tickSize: 1, // 0.1% of 1000
+        minimumMove: { stopPct: 0.66, targetPct: 0.99 },
+        preOpen: { lastPrice: 1000, prevClose: 1000 / 1.04 },
+      }),
+    );
+    expect(c.excludedReason).toBeUndefined();
   });
 
   it('keeps a stock with no pre-open quote (gap unknown)', () => {

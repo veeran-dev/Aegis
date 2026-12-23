@@ -46,8 +46,31 @@ export const scannerConfig = deepFreeze({
     minPrice: 100,
     /** Average daily range below this (percent of close) moves too little intraday. */
     minAvgRangePct: 1.0,
+    /**
+     * The average daily range must be at least this many times the smallest
+     * target the risk limits allow (about 1.07%), or the stock rarely moves
+     * enough to cover its charges. Works next to minAvgRangePct.
+     */
+    minRangeToTarget: 2,
+    /**
+     * Stored and exchange previous close may differ by this much (percent);
+     * more means the history is not adjusted for a split or bonus.
+     */
+    maxPrevCloseMismatchPct: 5,
     /** A bigger pre-open gap is an event move; ORB also skips gaps above 2%. */
     maxAbsGapPct: 5,
+  },
+  corporateActions: {
+    fetchTimeoutMs: 15_000,
+    /** Ex-dates that change the share price basis (dividends do not count). */
+    purposes: [
+      'split',
+      'sub-division',
+      'consolidation',
+      'bonus',
+      'demerger',
+      'rights',
+    ],
   },
   /** Score weights; they sum to 1 (README.md section 6.3). */
   weights: {

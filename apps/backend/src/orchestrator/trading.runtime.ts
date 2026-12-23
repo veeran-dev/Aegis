@@ -32,6 +32,7 @@ import { MarketDataService } from '../market-data/market-data.service';
 import { AnthropicClient } from '../news/anthropicClient';
 import { NseAnnouncementSource } from '../news/nseSource';
 import { NseRssAnnouncementSource } from '../news/nseRssSource';
+import { NseCorporateActions } from '../scanner/nseCorporateActions';
 import { PgScoreStore } from '../news/pgScoreStore';
 import { newsConfig } from '../config/news';
 import { DomainWriter } from '../logger/domainWriter';
@@ -159,6 +160,7 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
       tagStore: executionStore,
       circuits: this.marketData,
       preOpen: this.marketData,
+      corporateActions: new NseCorporateActions(),
       universe: this.universe(clock),
       selections: new PgSelectionStore(pool, env.mode),
       feed: {

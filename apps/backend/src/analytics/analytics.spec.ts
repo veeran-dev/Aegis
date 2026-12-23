@@ -84,7 +84,9 @@ describe('computeCosts', () => {
   });
 
   it('picks the rates in force on the date and fails before any exist', () => {
-    expect(ratesFor('2026-12-17').effectiveFrom).toBe('2024-10-01');
+    expect(ratesFor('2026-02-28').effectiveFrom).toBe('2024-10-01');
+    expect(ratesFor('2026-03-01').effectiveFrom).toBe('2026-03-01');
+    expect(ratesFor('2026-03-01').exchangeTxnPct).toBe(0.0000307);
     expect(() => ratesFor('2020-01-01')).toThrow('No cost rates');
   });
 });

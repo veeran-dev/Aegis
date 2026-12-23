@@ -68,6 +68,18 @@ describe('positionSize', () => {
     expect(size.byRisk).toBe(200);
   });
 
+  it('halves the shares when the position value cap binds (tight stops)', () => {
+    const at = (sizeMultiplier: number) =>
+      positionSize(
+        { entry: 1_000, stopLoss: 992, sizeMultiplier },
+        { capital: 200_000, availableMargin: 1_000_000 },
+        cfg,
+      );
+
+    expect(at(1)).toMatchObject({ byValue: 50, quantity: 50 });
+    expect(at(0.5)).toMatchObject({ byValue: 25, quantity: 25 });
+  });
+
   it('clamps a multiplier above 1 so a signal cannot enlarge its own size', () => {
     const size = positionSize(
       { entry: 100, stopLoss: 95, sizeMultiplier: 5 },

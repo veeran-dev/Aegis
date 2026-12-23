@@ -62,7 +62,11 @@ import { scheduleDay } from './daySchedule';
 import { checkReferenceData } from './referenceDataChecks';
 import { Scanner } from '../scanner/scanner';
 import type { ScannerConfig } from '../config/scanner';
-import type { FeedControl, PreOpenSource } from '../scanner/ports';
+import type {
+  CorporateActionSource,
+  FeedControl,
+  PreOpenSource,
+} from '../scanner/ports';
 import type { UniverseProvider } from '../scanner/universe';
 import type { SelectionStore } from '../scanner/selectionStore';
 
@@ -95,6 +99,8 @@ export interface TradingSystemDeps {
   circuits: CircuitSource;
   /** Pre-open prices for the scanner (Kite quotes); without it the scanner ranks without gaps. */
   preOpen?: PreOpenSource;
+  /** Split and bonus ex-dates, so the scanner can skip those stocks. */
+  corporateActions?: CorporateActionSource;
   /** Stocks the scanner searches each morning; without it the watchlist is traded. */
   universe?: UniverseProvider;
   /** Today's saved picks, so a restart resumes the same stocks. */
@@ -262,6 +268,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     restricted: new ConfigRestrictedList({
       asmGsm: referenceData.asmGsm.symbols,
     }),
+    sectorOf: (symbol) => daySectors.sectorOf(symbol),
     store: deps.dailyStateStore,
     logger,
   });
@@ -285,6 +292,11 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     groups: referenceData.groups,
     restricted: referenceData.asmGsm.symbols,
     ...(deps.preOpen ? { preOpen: deps.preOpen } : {}),
+    tickSize: (symbol) => master.tickSize(symbol),
+    ...(deps.corporateActions
+      ? { corporateActions: deps.corporateActions }
+      : {}),
+    symbolForCompany: (name) => newsMapper.map('', name),
     logger,
     alert: (level, message) => alert.emit('system.alert', { level, message }),
     ...(deps.scannerConfig ? { config: deps.scannerConfig } : {}),

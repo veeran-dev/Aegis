@@ -1,5 +1,9 @@
+import { istDate } from '../clock/ist';
+import { riskConfig } from '../config/risk';
 import type { RulesConfig } from '../config/rules';
+import { ratesFor } from '../shared/charges';
 import { directionOf } from '../shared/direction';
+import { costToRiskOf, type CostToRiskInput } from '../shared/tradeCost';
 import type { Side } from '../types/core';
 import type { RuleLayer, RuleResult, SetupName, Signal } from '../types/signal';
 import type {
@@ -31,6 +35,8 @@ interface Assessed {
   /** Why it was refused; undefined when it may trade. */
   reason?: string;
   signal?: Signal;
+  /** The risk limits on stop, reward and charges would accept it. */
+  feasible?: boolean;
   rank?: number;
 }
 
@@ -38,6 +44,34 @@ const ids = (results: readonly RuleResult[]) =>
   failedRequired(results)
     .map((r) => r.id)
     .join(',');
+
+/**
+ * Whether the stop, reward and charges of a candidate fit the risk limits.
+ * Only orders the candidates; the risk manager alone approves.
+ */
+function coversItsCosts(
+  trade: Omit<CostToRiskInput, 'quantity'>,
+  sizeMultiplier: number,
+  at: Date,
+): boolean {
+  const { entry, riskPerShare, t2 } = trade;
+  const quantity = Math.floor(
+    Math.min(
+      (riskConfig.capital * riskConfig.maxPositionValuePct * sizeMultiplier) /
+        entry,
+      (riskConfig.capital * riskConfig.riskPerTradePct * sizeMultiplier) /
+        riskPerShare,
+    ),
+  );
+  const cost = costToRiskOf({ ...trade, quantity }, ratesFor(istDate(at)));
+  return (
+    cost !== undefined &&
+    cost.ratio <= riskConfig.maxCostToRiskR &&
+    riskPerShare / entry >= riskConfig.minStopDistancePct &&
+    riskPerShare / entry <= riskConfig.maxStopDistancePct &&
+    Math.abs(t2 - entry) / riskPerShare >= riskConfig.minRewardRisk - 1e-9
+  );
+}
 
 /**
  * The rule set with penalty scoring on (config `scoring.mode: 'ON'`).
@@ -214,6 +248,7 @@ export function evaluateScored(
           dir,
           entry,
           risk: stop.risk,
+          t2: targets.t2,
           sector: input.sector,
           openSectors: input.openSectors,
           candlesSinceStopOut: input.candlesSinceStopOut,
@@ -231,8 +266,23 @@ export function evaluateScored(
     if (outcome.reason) return outcome;
     const score = scorePenalties([...setupResults, ...own], config);
     const roomR = dir.distance(targets.t2, entry) / stop.risk;
+    const sizeMultiplier = Math.min(
+      allowed.sizeMultiplier,
+      score.sizeMultiplier,
+    );
     return {
       ...outcome,
+      feasible: coversItsCosts(
+        {
+          side,
+          entry,
+          stopLoss: stop.stop,
+          t2: targets.t2,
+          riskPerShare: stop.risk,
+        },
+        sizeMultiplier,
+        snapshot.ts,
+      ),
       // Cleaner candidates rank first among otherwise equal ones.
       rank:
         volumeRatio(snapshot, config).value *
@@ -251,7 +301,7 @@ export function evaluateScored(
         t1: targets.t1,
         t2: targets.t2,
         // Never larger than the regime or news exception allows.
-        sizeMultiplier: Math.min(allowed.sizeMultiplier, score.sizeMultiplier),
+        sizeMultiplier,
         validUntil: new Date(
           snapshot.ts.getTime() + candidate.validCandles * FIVE_MINUTES_MS,
         ),
@@ -282,9 +332,12 @@ export function evaluateScored(
   }
   if (assessed.length === 0) return skip(3, 'no setup fired');
 
-  // Fewest penalty points first; ties keep the setup priority order.
+  // Fewest penalty points first; ties keep the setup priority order. A setup
+  // the risk manager is certain to reject on cost never beats one it may
+  // accept; alone, it still goes there so the rejection is recorded.
   const byPenalty = [...assessed].sort((a, b) => a.penalty - b.penalty);
-  const best = byPenalty.find((a) => a.signal !== undefined);
+  const tradable = byPenalty.filter((a) => a.signal !== undefined);
+  const best = tradable.find((a) => a.feasible) ?? tradable[0];
   if (!best?.signal) {
     return skip(byPenalty[0].layer, byPenalty[0].reason ?? 'not tradable');
   }

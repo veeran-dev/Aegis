@@ -28,6 +28,7 @@ import {
   minRewardRisk,
   minStopDistance,
   onePositionPerSymbol,
+  oneSectorPosition,
   priceSanity,
   riskPerTrade,
   signalFresh,
@@ -154,6 +155,13 @@ describe('MAX_TRADES_DAY / MAX_OPEN_POSITIONS / ONE_POSITION_PER_SYMBOL', () => 
           ],
         },
       }),
+    ).toBe(false);
+  });
+
+  it('SECTOR_LIMIT rejects while another stock of the sector is open or pending', () => {
+    expect(passes(oneSectorPosition)).toBe(true);
+    expect(
+      passes(oneSectorPosition, { market: { sectorHeldBy: 'NSE:INFY' } }),
     ).toBe(false);
   });
 

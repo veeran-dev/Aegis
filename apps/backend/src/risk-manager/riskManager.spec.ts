@@ -11,7 +11,11 @@ import type { MarginProvider, Quote, QuoteProvider } from './ports';
 import { RiskManager } from './riskManager';
 
 function setup(
-  options: { margin?: MarginProvider; restricted?: boolean } = {},
+  options: {
+    margin?: MarginProvider;
+    restricted?: boolean;
+    sectorOf?: (symbol: string) => string | undefined;
+  } = {},
 ) {
   const clock = new SimClock(istTime('10:29:50'));
   const logger = new RecordingLogger();
@@ -32,6 +36,7 @@ function setup(
     restricted: { isRestricted: () => options.restricted ?? false },
     store,
     logger,
+    ...(options.sectorOf ? { sectorOf: options.sectorOf } : {}),
   });
   const signals = hub.forModule('signal-engine');
   const exec = hub.forModule('execution');
@@ -108,6 +113,31 @@ describe('RiskManager decisions', () => {
     expect(approved.source).toBe('risk-manager');
     expect(h.ofType('risk.rejected')).toHaveLength(0);
   });
+
+  it.each([
+    ['same sector', 'IT', false],
+    ['different sectors', 'BANK', true],
+    ['unknown sector', undefined, true],
+  ])(
+    'two signals in one candle, %s: the pending order counts',
+    async (_name, second, approved) => {
+      const h = await started({
+        sectorOf: (symbol) => (symbol === 'NSE:TCS' ? 'IT' : second),
+      });
+      const signals = ['NSE:TCS', 'NSE:INFY'].map((symbol, i) =>
+        riskSignal({ id: `sig-${i}`, symbol }),
+      );
+      for (const s of signals)
+        h.signals.emit('signal.created', s, { correlationId: s.id });
+      await h.manager.settle();
+
+      expect(h.ofType('risk.approved')).toHaveLength(approved ? 2 : 1);
+      const failed = h
+        .ofType('risk.rejected')
+        .flatMap((e) => e.payload.decision.checks.filter((c) => !c.passed));
+      expect(failed.map((c) => c.id)).toEqual(approved ? [] : ['SECTOR_LIMIT']);
+    },
+  );
 
   it('rejects and lists every failed check', async () => {
     const h = await started({ restricted: true });

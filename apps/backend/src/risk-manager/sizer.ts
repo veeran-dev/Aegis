@@ -20,8 +20,11 @@ const floorSafe = (value: number): number =>
  * value and the available margin allow.
  *
  *   byRisk   = floor(capital x riskPct x sizeMultiplier / riskPerShare)
- *   byValue  = floor(capital x maxPositionValuePct / entry)
+ *   byValue  = floor(capital x maxPositionValuePct x sizeMultiplier / entry)
  *   byMargin = floor(availableMargin / (entry x marginFactor))
+ *
+ * The multiplier scales the value cap too: with tight intraday stops that cap is
+ * the one that binds, so scaling the risk budget alone would not reduce the size.
  *
  * The per-share risk is recomputed from entry and stop, and the size
  * multiplier is clamped to [0, 1], so no signal can enlarge its own size.
@@ -37,7 +40,7 @@ export function positionSize(
     (account.capital * cfg.riskPerTradePct * multiplier) / riskPerShare,
   );
   const byValue = floorSafe(
-    (account.capital * cfg.maxPositionValuePct) / signal.entry,
+    (account.capital * cfg.maxPositionValuePct * multiplier) / signal.entry,
   );
   const byMargin = floorSafe(
     account.availableMargin / (signal.entry * cfg.marginFactor),

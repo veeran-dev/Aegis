@@ -226,6 +226,43 @@ describe('evaluateStock with scoring ON', () => {
     expect(evaluateStock(red, ON).signal).toBeUndefined();
   });
 
+  it('prefers a setup whose stop covers its charges over a cleaner one that cannot', () => {
+    // 10:00: a level breakout (stop near the level) and an ORB (stop under
+    // the candle's low) both fire.
+    const both = (low: number) => {
+      const base = breakoutInput();
+      const window = base.window.map((c) => ({
+        ...c,
+        low,
+        atr14: 4,
+        ts: new Date(c.ts.getTime() - 90 * 60_000),
+      }));
+      return evaluateStock(
+        {
+          ...base,
+          window,
+          snapshot: window[window.length - 1],
+          levels: {
+            ...requireLevels(base),
+            orh: 502.5,
+            orl: 499,
+            orSize: 3.5,
+            atrDaily: 20,
+            gapPct: 0.5,
+            zones: [480, 505.8, 530, 540],
+          },
+        },
+        ON,
+      );
+    };
+    const wide = both(502.5);
+    expect(rowsOf(wide.evaluation.results, 'SCORE')).toHaveLength(2);
+    expect(wide.signal?.setup).toBe('ORB');
+
+    // Neither covers its charges: the cleanest still reaches the risk manager.
+    expect(both(504.6).signal?.setup).toBe('LEVEL_BREAKOUT');
+  });
+
   it('is symmetric for shorts and deterministic', () => {
     const input = withCandle(orbInput({ regime: 'SIDEWAYS', bias: 'NONE' }), {
       volRatio: 1.6,

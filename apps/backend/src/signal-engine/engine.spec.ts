@@ -261,6 +261,28 @@ describe('SignalEngine', () => {
     });
   });
 
+  it('F6 counts a signal that is still waiting for its order', () => {
+    const run = (sectors: Record<string, string>) => {
+      const h = harness({ sectors: { sectorOf: (s: string) => sectors[s] } });
+      openDay(h);
+      closeCandle(
+        h,
+        '11:00',
+        { [TCS]: pullbackWindow(TCS), [INFY]: pullbackWindow(INFY, 0.1) },
+        { quarter: true },
+      );
+      const later = pullbackWindow(INFY).map((c) => ({
+        ...c,
+        ts: new Date(c.ts.getTime() + 5 * 60_000),
+      }));
+      closeCandle(h, '11:05', { [INFY]: later });
+      h.clock.advanceTo(istAt('11:05:30'));
+      return h.ofType('signal.created').map((e) => e.payload.symbol);
+    };
+    expect(run({ [TCS]: 'IT', [INFY]: 'IT' })).toEqual([TCS]);
+    expect(run({ [TCS]: 'IT', [INFY]: 'BANK' })).toEqual([TCS, INFY]);
+  });
+
   it('only evaluates stocks the scanner selected today', () => {
     const h = harness();
     openDay(h);

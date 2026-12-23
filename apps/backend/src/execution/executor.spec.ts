@@ -165,7 +165,7 @@ describe('Executor: the full trade (paper)', () => {
     await h.price(503.6);
     expect(modify).toHaveBeenCalledWith(
       expect.any(String),
-      expect.objectContaining({ triggerPrice: 501, marketProtection: 2 }),
+      expect.objectContaining({ triggerPrice: 501.5, marketProtection: 2 }),
     );
     expect(
       (await h.bookOf()).find((order) => parseTag(order.tag)?.kind === 'T'),
@@ -310,11 +310,11 @@ describe('Executor: the full trade (paper)', () => {
     expect(h.executor.stateOf('sig-1')).toMatchObject({
       state: 'OPEN_HALF_BE',
       openQty: 25,
-      stop: 501,
+      stop: 501.5,
     });
     expect(await h.live('S')).toMatchObject({
       quantity: 25,
-      triggerPrice: 501,
+      triggerPrice: 501.5,
     });
     expect((await h.paper.getPositions())[0].netQty).toBe(25);
 

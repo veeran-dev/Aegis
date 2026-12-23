@@ -268,6 +268,7 @@ function evaluateStrict(
       dir,
       entry,
       risk: stop.risk,
+      t2: targets.t2,
       sector: input.sector,
       openSectors: input.openSectors,
       candlesSinceStopOut: input.candlesSinceStopOut,

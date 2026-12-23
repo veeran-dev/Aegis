@@ -405,6 +405,17 @@ export class SignalEngine {
         openSectors.add(otherSector);
       }
     }
+    // An entry that is still waiting to fill takes its sector too.
+    for (const [other, { machine }] of this.runtimes) {
+      const otherSector = this.deps.sectors.sectorOf(other);
+      if (
+        other !== symbol &&
+        machine.state === 'SIGNALED' &&
+        otherSector !== undefined
+      ) {
+        openSectors.add(otherSector);
+      }
+    }
     return evaluateStock(
       {
         symbol,

@@ -16,6 +16,18 @@ export interface PreOpenSource {
   ): Promise<Record<string, PreOpenQuote>>;
 }
 
+/** A corporate action from the exchange, with its ex-date (IST, YYYY-MM-DD). */
+export interface CorporateAction {
+  companyName: string;
+  exDate: string;
+  /** e.g. "BONUS 2:1". */
+  purpose: string;
+}
+
+export interface CorporateActionSource {
+  fetch(): Promise<CorporateAction[]>;
+}
+
 /** Fundamentals tier per stock; not wired yet, so stocks are UNSCORED. */
 export interface FundamentalGate {
   tierFor(symbol: string): Promise<FundamentalTier>;

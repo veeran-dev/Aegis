@@ -1,6 +1,8 @@
 import type { DailyCandle } from '../types/candle';
 import type { FundamentalTier, ScanCandidate } from '../types/scanner';
+import { riskConfig } from '../config/risk';
 import { scannerConfig, type ScannerConfig } from '../config/scanner';
+import type { MinimumMove } from '../shared/tradeCost';
 import type { PreOpenQuote } from './ports';
 
 export interface CandidateInput {
@@ -13,6 +15,12 @@ export interface CandidateInput {
   group?: string;
   restricted: boolean;
   fundamentalTier: FundamentalTier;
+  /** Price step, when the instrument list is available. */
+  tickSize?: number;
+  /** Price-changing corporate action with its ex-date today, if any. */
+  corporateAction?: string;
+  /** Smallest stop and target the risk limits allow, in percent of price. */
+  minimumMove?: MinimumMove;
 }
 
 const mean = (xs: readonly number[]) =>
@@ -62,6 +70,17 @@ export function buildCandidate(
   };
 
   const { filters } = config;
+  const exchangeClose = input.preOpen?.prevClose;
+  const mismatchPct =
+    last && finite(exchangeClose) && exchangeClose > 0
+      ? Math.abs(last.close / exchangeClose - 1) * 100
+      : undefined;
+  // The spread is never smaller than one price step.
+  const tickPct =
+    finite(input.tickSize) && finite(prevClose)
+      ? (input.tickSize / prevClose) * 100
+      : undefined;
+  const maxSpreadPct = riskConfig.maxSpreadPct * 100;
   const reason =
     daily.length < config.minHistoryDays
       ? `only ${daily.length} daily candles`
@@ -75,6 +94,21 @@ export function buildCandidate(
       ? `average range ${
           finite(avgRangePct) ? avgRangePct.toFixed(2) : 'n/a'
         }% below ${filters.minAvgRangePct}%`
+      : input.corporateAction
+      ? `ex-date today: ${input.corporateAction}`
+      : finite(mismatchPct) && mismatchPct > filters.maxPrevCloseMismatchPct
+      ? `stored close ${prevClose} differs from the exchange's by ${mismatchPct.toFixed(
+          1,
+        )}%: history not adjusted`
+      : finite(tickPct) && tickPct > maxSpreadPct
+      ? `price step ${tickPct.toFixed(
+          3,
+        )}% above the ${maxSpreadPct}% spread limit`
+      : input.minimumMove &&
+        avgRangePct < filters.minRangeToTarget * input.minimumMove.targetPct
+      ? `average range ${avgRangePct.toFixed(2)}% below ${
+          filters.minRangeToTarget
+        }x the smallest target (${input.minimumMove.targetPct.toFixed(2)}%)`
       : finite(gapPct) && Math.abs(gapPct) > filters.maxAbsGapPct
       ? `gap ${gapPct.toFixed(2)}% beyond ${filters.maxAbsGapPct}%`
       : undefined;

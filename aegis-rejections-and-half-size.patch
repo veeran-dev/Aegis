@@ -1,0 +1,272 @@
+From 91d73b6fa6200fd9d1f36533a7b72ce43a93a892 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 16:25:22 +0000
+Subject: [PATCH] sim:compare lists rejected signals; size multiplier also
+ scales the position value cap
+
+Half size had no effect when the 25% position value cap was the binding
+limit, which is always the case for stops under 2%. risk.ts is unchanged.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AMP4nEuAhCSGgyy5pSk5qY
+---
+ apps/backend/scripts/sim-compare.ts         | 18 ++++++-
+ apps/backend/src/risk-manager/sizer.spec.ts | 12 +++++
+ apps/backend/src/risk-manager/sizer.ts      |  7 ++-
+ apps/backend/src/simulator/compare.spec.ts  | 43 ++++++++++++++++-
+ apps/backend/src/simulator/compare.ts       | 53 +++++++++++++++++++++
+ docs/user-manual.md                         |  2 +-
+ 6 files changed, 130 insertions(+), 5 deletions(-)
+
+diff --git a/apps/backend/scripts/sim-compare.ts b/apps/backend/scripts/sim-compare.ts
+index f65f989..6fe9e64 100644
+--- a/apps/backend/scripts/sim-compare.ts
++++ b/apps/backend/scripts/sim-compare.ts
+@@ -1,7 +1,12 @@
+ import 'dotenv/config';
+ import { writeFileSync } from 'node:fs';
+ import { Pool } from 'pg';
+-import { formatTotals, totals, type DayResult } from '../src/simulator/compare';
++import {
++  formatRejected,
++  formatTotals,
++  totals,
++  type DayResult,
++} from '../src/simulator/compare';
+ import { compareRuleSets, type RuleSet } from '../src/simulator/compareRunner';
+ import {
+   buildRunRules,
+@@ -148,6 +153,17 @@ async function main(): Promise<void> {
+       );
+     }
+   }
++  for (const set of sets) {
++    const rejected = (results.get(set.label) ?? []).flatMap((d) =>
++      d.rejected.map((r) => formatRejected(d.date, r)),
++    );
++    if (rejected.length === 0) continue;
++    process.stdout.write(
++      `\n${set.label} signals the risk manager rejected:\n${rejected.join(
++        '\n',
++      )}\n`,
++    );
++  }
+   if (problems.length > 0) {
+     const counts = new Map<string, number>();
+     for (const p of problems) counts.set(p, (counts.get(p) ?? 0) + 1);
+diff --git a/apps/backend/src/risk-manager/sizer.spec.ts b/apps/backend/src/risk-manager/sizer.spec.ts
+index 0100faa..70b0f70 100644
+--- a/apps/backend/src/risk-manager/sizer.spec.ts
++++ b/apps/backend/src/risk-manager/sizer.spec.ts
+@@ -68,6 +68,18 @@ describe('positionSize', () => {
+     expect(size.byRisk).toBe(200);
+   });
+ 
++  it('halves the shares when the position value cap binds (tight stops)', () => {
++    const at = (sizeMultiplier: number) =>
++      positionSize(
++        { entry: 1_000, stopLoss: 992, sizeMultiplier },
++        { capital: 200_000, availableMargin: 1_000_000 },
++        cfg,
++      );
++
++    expect(at(1)).toMatchObject({ byValue: 50, quantity: 50 });
++    expect(at(0.5)).toMatchObject({ byValue: 25, quantity: 25 });
++  });
++
+   it('clamps a multiplier above 1 so a signal cannot enlarge its own size', () => {
+     const size = positionSize(
+       { entry: 100, stopLoss: 95, sizeMultiplier: 5 },
+diff --git a/apps/backend/src/risk-manager/sizer.ts b/apps/backend/src/risk-manager/sizer.ts
+index b5a06ad..90295a0 100644
+--- a/apps/backend/src/risk-manager/sizer.ts
++++ b/apps/backend/src/risk-manager/sizer.ts
+@@ -20,9 +20,12 @@ const floorSafe = (value: number): number =>
+  * value and the available margin allow.
+  *
+  *   byRisk   = floor(capital x riskPct x sizeMultiplier / riskPerShare)
+- *   byValue  = floor(capital x maxPositionValuePct / entry)
++ *   byValue  = floor(capital x maxPositionValuePct x sizeMultiplier / entry)
+  *   byMargin = floor(availableMargin / (entry x marginFactor))
+  *
++ * The multiplier scales the value cap too: with tight intraday stops that cap is
++ * the one that binds, so scaling the risk budget alone would not reduce the size.
++ *
+  * The per-share risk is recomputed from entry and stop, and the size
+  * multiplier is clamped to [0, 1], so no signal can enlarge its own size.
+  */
+@@ -37,7 +40,7 @@ export function positionSize(
+     (account.capital * cfg.riskPerTradePct * multiplier) / riskPerShare,
+   );
+   const byValue = floorSafe(
+-    (account.capital * cfg.maxPositionValuePct) / signal.entry,
++    (account.capital * cfg.maxPositionValuePct * multiplier) / signal.entry,
+   );
+   const byMargin = floorSafe(
+     account.availableMargin / (signal.entry * cfg.marginFactor),
+diff --git a/apps/backend/src/simulator/compare.spec.ts b/apps/backend/src/simulator/compare.spec.ts
+index 869cc09..2b8b6d9 100644
+--- a/apps/backend/src/simulator/compare.spec.ts
++++ b/apps/backend/src/simulator/compare.spec.ts
+@@ -1,7 +1,13 @@
+ import { computeCharges, ratesFor } from '../shared/charges';
+ import { riskSignal } from '../../test/factories/risk';
+ import type { Position } from '../types/order';
+-import { dayResult, formatTotals, totals, tradeResults } from './compare';
++import {
++  dayResult,
++  formatRejected,
++  formatTotals,
++  totals,
++  tradeResults,
++} from './compare';
+ import type { SimReport } from './observer';
+ 
+ const DATE = '2026-12-22';
+@@ -46,6 +52,41 @@ function report(positions: Position[]): SimReport {
+ }
+ 
+ describe('compare', () => {
++  it('lists rejected signals with every failed check', () => {
++    const base = report([]);
++    const { rejected } = dayResult(
++      DATE,
++      1,
++      {
++        ...base,
++        riskDecisions: [
++          {
++            signalId: 'sig-1',
++            approved: false,
++            quantity: 0,
++            decidedAt: new Date(`${DATE}T10:00:01+05:30`),
++            symbol: 'NSE:TMCV',
++            checks: [
++              { id: 'KILL_SWITCH', passed: true, detail: 'off' },
++              { id: 'COST_TO_RISK', passed: false, detail: '0.21R <= 0.15R' },
++            ],
++          },
++        ],
++      },
++      undefined,
++    );
++    expect(rejected).toHaveLength(1);
++    expect(rejected[0]).toMatchObject({
++      symbol: 'NSE:TMCV',
++      side: 'SELL',
++      setup: 'ORB',
++      failed: ['COST_TO_RISK: 0.21R <= 0.15R'],
++    });
++    const text = formatRejected(DATE, rejected[0]);
++    expect(text).toContain('NSE:TMCV SELL ORB entry 400 stop 404');
++    expect(text).toContain('COST_TO_RISK: 0.21R <= 0.15R');
++  });
++
+   it('charges a short trade on the sell-first round trip and measures R on the initial risk', () => {
+     const [trade] = tradeResults(DATE, report([position({})]));
+     // Sold 100 at 400, bought back for 40,000 - 600 = 39,400.
+diff --git a/apps/backend/src/simulator/compare.ts b/apps/backend/src/simulator/compare.ts
+index 3df7bf7..7ca7c28 100644
+--- a/apps/backend/src/simulator/compare.ts
++++ b/apps/backend/src/simulator/compare.ts
+@@ -1,3 +1,4 @@
++import { formatIst } from '../clock/ist';
+ import { computeCharges, ratesFor } from '../shared/charges';
+ import type { SimReport } from './observer';
+ 
+@@ -18,6 +19,21 @@ export interface TradeResult {
+   r: number;
+ }
+ 
++/** A signal the risk manager refused, with the checks it failed. */
++export interface RejectedSignal {
++  time: string;
++  symbol: string;
++  side: 'BUY' | 'SELL';
++  setup: string;
++  entry: number;
++  stopLoss: number;
++  sizeMultiplier: number;
++  /** e.g. "COST_TO_RISK: charges ₹53.30, risk ₹250.00, 0.2132R <= 0.15R". */
++  failed: string[];
++  /** The penalty score line, when the rules recorded one. */
++  score?: string;
++}
++
+ /** One day of one run (baseline or experiment). */
+ export interface DayResult {
+   date: string;
+@@ -27,6 +43,7 @@ export interface DayResult {
+   /** Entries that never filled (cancelled or expired). */
+   unfilled: number;
+   trades: TradeResult[];
++  rejected: RejectedSignal[];
+   /** Where the funnel stopped, e.g. "signals" when no signal was created. */
+   breaksAt?: string;
+ }
+@@ -86,6 +103,41 @@ export function tradeResults(date: string, report: SimReport): TradeResult[] {
+     });
+ }
+ 
++function rejectedSignals(report: SimReport): RejectedSignal[] {
++  const signals = new Map(report.signals.map((s) => [s.id, s]));
++  return report.riskDecisions.flatMap((d) => {
++    const s = signals.get(d.signalId);
++    if (d.approved || !s) return [];
++    const score = s.rules.find(
++      (r) => r.id === 'SCORE' || r.id === 'SCORE_SHADOW',
++    );
++    return [
++      {
++        time: formatIst(s.createdAt).slice(11, 16),
++        symbol: s.symbol,
++        side: s.side,
++        setup: s.setup,
++        entry: s.entry,
++        stopLoss: s.stopLoss,
++        sizeMultiplier: s.sizeMultiplier,
++        failed: d.checks
++          .filter((c) => !c.passed)
++          .map((c) => `${c.id}: ${c.detail}`),
++        ...(score ? { score: score.detail } : {}),
++      },
++    ];
++  });
++}
++
++/** One readable block per rejected signal. */
++export function formatRejected(date: string, r: RejectedSignal): string {
++  return [
++    `  ${date} ${r.time} ${r.symbol} ${r.side} ${r.setup} entry ${r.entry} stop ${r.stopLoss} size x${r.sizeMultiplier}`,
++    ...r.failed.map((f) => `      ${f}`),
++    ...(r.score ? [`      score: ${r.score}`] : []),
++  ].join('\n');
++}
++
+ export function dayResult(
+   date: string,
+   symbols: number,
+@@ -99,6 +151,7 @@ export function dayResult(
+     approved: report.riskDecisions.filter((d) => d.approved).length,
+     unfilled: report.positions.filter((p) => p.state === 'CANCELLED').length,
+     trades: tradeResults(date, report),
++    rejected: rejectedSignals(report),
+     ...(breaksAt ? { breaksAt } : {}),
+   };
+ }
+diff --git a/docs/user-manual.md b/docs/user-manual.md
+index 5e85ebc..4af72c2 100644
+--- a/docs/user-manual.md
++++ b/docs/user-manual.md
+@@ -502,7 +502,7 @@ npm run sim:compare -- --experiment orbTrendGate
+ npm run sim:compare -- --experiment orbTrendGate --from 2026-12-17 --to 2026-12-31 --out compare.json
+ ```
+ 
+-Runs every recorded day (or `--date`, `--from`/`--to`, `--symbol`) once with the live rules and once per experiment, then prints signals, trades, win rate, gross and net P&L after charges, net R and the worst drawdown. All stocks with recorded ticks that day are simulated, so results can differ from the day's real picks. Days without Nifty ticks are skipped.
++Runs every recorded day (or `--date`, `--from`/`--to`, `--symbol`) once with the live rules and once per experiment, then prints signals, trades, win rate, gross and net P&L after charges, net R and the worst drawdown. It also lists every signal the risk manager rejected, with each failed check. All stocks with recorded ticks that day are simulated, so results can differ from the day's real picks. Days without Nifty ticks are skipped.
+ 
+ Turn an experiment on in `config/rules.ts` only if it beats the baseline on net R over many days, including range days. Then run it in paper mode for a few weeks before anything else.
+ 
+-- 
+2.43.0
+

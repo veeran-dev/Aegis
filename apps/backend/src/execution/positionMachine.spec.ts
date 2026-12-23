@@ -1,5 +1,6 @@
 import * as fc from 'fast-check';
 import { riskSignal } from '../../test/factories/risk';
+import { computeCharges, ratesFor } from '../shared/charges';
 import {
   newPosition,
   pnlOf,
@@ -9,6 +10,8 @@ import {
   type PositionCtx,
   type PositionEvent,
 } from './positionMachine';
+
+const RATES = ratesFor('2026-12-17');
 
 /** Example 1: BUY 50 @ 500.65, stop 497.70, T1 503.60, T2 505.50. */
 const signal = riskSignal({
@@ -46,7 +49,7 @@ function run(initial: PositionCtx, events: PositionEvent[]) {
 
 /** A position whose entry order filled completely (and is therefore finished). */
 const filled = (qty = 50) =>
-  run(newPosition(signal, qty, 0.05), [
+  run(newPosition(signal, qty, 0.05, RATES), [
     { type: 'ENTRY_FILL', qty, price: 500.65 },
     { type: 'ENTRY_CLOSED' },
   ]);
@@ -58,7 +61,7 @@ const afterT1 = () =>
 
 describe('entry', () => {
   it('a new position waits for the entry fill', () => {
-    const ctx = newPosition(signal, 50, 0.05);
+    const ctx = newPosition(signal, 50, 0.05, RATES);
 
     expect(ctx).toMatchObject({
       state: 'ENTRY_PENDING',
@@ -69,7 +72,7 @@ describe('entry', () => {
   });
 
   it('the first fill opens the position and places the protective stop for the filled quantity', () => {
-    const { ctx, actions } = run(newPosition(signal, 50, 0.05), [
+    const { ctx, actions } = run(newPosition(signal, 50, 0.05, RATES), [
       { type: 'ENTRY_FILL', qty: 50, price: 500.65 },
     ]);
 
@@ -83,7 +86,7 @@ describe('entry', () => {
   });
 
   it('partial fills grow the stop to cover every filled share and average the price', () => {
-    const { ctx, actions } = run(newPosition(signal, 50, 0.05), [
+    const { ctx, actions } = run(newPosition(signal, 50, 0.05, RATES), [
       { type: 'ENTRY_FILL', qty: 20, price: 500.6 },
       { type: 'ENTRY_FILL', qty: 30, price: 500.7 },
     ]);
@@ -96,7 +99,7 @@ describe('entry', () => {
   });
 
   it('an entry that closes without any fill cancels the position', () => {
-    const { ctx } = run(newPosition(signal, 50, 0.05), [
+    const { ctx } = run(newPosition(signal, 50, 0.05, RATES), [
       { type: 'ENTRY_CLOSED' },
     ]);
 
@@ -104,7 +107,7 @@ describe('entry', () => {
   });
 
   it('an entry that closes after a partial fill keeps the filled part open', () => {
-    const { ctx } = run(newPosition(signal, 50, 0.05), [
+    const { ctx } = run(newPosition(signal, 50, 0.05, RATES), [
       { type: 'ENTRY_FILL', qty: 20, price: 500.6 },
       { type: 'ENTRY_CLOSED' },
     ]);
@@ -133,14 +136,39 @@ describe('targets (M3, M4)', () => {
       state: 'OPEN_HALF_BE',
       openQty: 25,
       t1Done: true,
-      stop: 500.95,
+      stop: 501.45,
     });
     expect(actions.at(-1)).toEqual({
       type: 'MODIFY_STOP',
       qty: 25,
-      trigger: 500.95,
+      trigger: 501.45,
     });
     expect(ctx.realizedPnl).toBeCloseTo(25 * (503.7 - 500.65), 8);
+  });
+
+  it('the breakeven stop covers the actual charges of the shares left, and slippage', () => {
+    const { ctx } = afterT1();
+    const value = 25 * 500.65;
+    const charges = computeCharges(value, value, RATES).total;
+    const locked = 25 * (ctx.stop - 500.65);
+    expect(locked).toBeGreaterThan(charges);
+    expect(locked - charges).toBeCloseTo(value * 0.0005, 0);
+  });
+
+  it('the breakeven stop stays halfway to a very close T1, never at the price', () => {
+    const tight = riskSignal({
+      entry: 500,
+      stopLoss: 499.4,
+      riskPerShare: 0.6,
+      t1: 500.6,
+      t2: 501.2,
+    });
+    const { ctx } = run(newPosition(tight, 50, 0.05, RATES), [
+      { type: 'ENTRY_FILL', qty: 50, price: 500 },
+      { type: 'TICK', price: 500.6 },
+      { type: 'EXIT_FILL', qty: 25, price: 500.6, reason: 'T1' },
+    ]);
+    expect(ctx.stop).toBe(500.3);
   });
 
   it('asks for the T1 exit only once', () => {
@@ -153,13 +181,13 @@ describe('targets (M3, M4)', () => {
   });
 
   it('one share cannot be split: the partial is skipped but breakeven is still set', () => {
-    const one = run(newPosition(signal, 1, 0.05), [
+    const one = run(newPosition(signal, 1, 0.05, RATES), [
       { type: 'ENTRY_FILL', qty: 1, price: 500.65 },
     ]);
 
     const { ctx, actions } = run(one.ctx, [{ type: 'TICK', price: 503.7 }]);
 
-    expect(actions).toEqual([{ type: 'MODIFY_STOP', qty: 1, trigger: 500.95 }]);
+    expect(actions).toEqual([{ type: 'MODIFY_STOP', qty: 1, trigger: 501.45 }]);
     expect(ctx.state).toBe('OPEN_HALF_BE');
   });
 
@@ -205,7 +233,7 @@ describe('stop (M1)', () => {
   });
 
   it('cancels a still-working entry order when the stop closes the position', () => {
-    const partial = run(newPosition(signal, 50, 0.05), [
+    const partial = run(newPosition(signal, 50, 0.05, RATES), [
       { type: 'ENTRY_FILL', qty: 20, price: 500.65 },
     ]).ctx;
 
@@ -256,7 +284,7 @@ describe('hard exits (M2, kill switch)', () => {
   });
 
   it('a hard exit while the entry is still pending only cancels the entry', () => {
-    const { ctx, actions } = run(newPosition(signal, 50, 0.05), [
+    const { ctx, actions } = run(newPosition(signal, 50, 0.05, RATES), [
       { type: 'KILL_SWITCH' },
     ]);
 
@@ -265,7 +293,7 @@ describe('hard exits (M2, kill switch)', () => {
   });
 
   it('a late fill after a hard exit was requested is placed with a stop and closed at once', () => {
-    const { actions } = run(newPosition(signal, 50, 0.05), [
+    const { actions } = run(newPosition(signal, 50, 0.05, RATES), [
       { type: 'KILL_SWITCH' },
       { type: 'ENTRY_FILL', qty: 10, price: 500.65 },
     ]);
@@ -278,7 +306,7 @@ describe('hard exits (M2, kill switch)', () => {
   });
 
   it('also cancels a partially filled entry that is still working', () => {
-    const partial = run(newPosition(signal, 50, 0.05), [
+    const partial = run(newPosition(signal, 50, 0.05, RATES), [
       { type: 'ENTRY_FILL', qty: 20, price: 500.65 },
     ]).ctx;
 
@@ -388,6 +416,7 @@ describe('adverse news (M7)', () => {
         }),
         10,
         0.05,
+        RATES,
       ),
       [{ type: 'ENTRY_FILL', qty: 10, price: 500 }],
     ).ctx;
@@ -401,7 +430,7 @@ describe('adverse news (M7)', () => {
 
 describe('trailing and stall (M8, M9, M10)', () => {
   it('M8 trails to the highest of the last-2-candle low and EMA9 minus buffers, only upwards', () => {
-    // after T1 the stop is 500.95. lows [501.6, 502.1] - 0.30 buffer = 501.30; ema9 503 - 0.6 = 502.40
+    // after T1 the stop is 501.45. lows [501.6, 502.1] - 0.30 buffer = 501.30; ema9 503 - 0.6 = 502.40
     const { ctx, actions } = run(afterT1().ctx, [
       {
         type: 'CANDLE',
@@ -444,9 +473,9 @@ describe('trailing and stall (M8, M9, M10)', () => {
       },
     ]);
 
-    expect(ctx.stop).toBe(500.95);
+    expect(ctx.stop).toBe(501.45);
     expect(
-      actions.filter((a) => a.type === 'MODIFY_STOP' && a.trigger > 500.95),
+      actions.filter((a) => a.type === 'MODIFY_STOP' && a.trigger > 501.45),
     ).toEqual([]);
   });
 
@@ -530,7 +559,7 @@ describe('trailing and stall (M8, M9, M10)', () => {
       },
     ]);
 
-    expect(ctx.stop).toBe(500.95);
+    expect(ctx.stop).toBe(501.45);
     expect(ctx.stall).toBeUndefined();
   });
 });
@@ -547,7 +576,7 @@ describe('short positions mirror long ones', () => {
   });
 
   it('T1, breakeven, and stop fills are mirrored', () => {
-    const { ctx, actions } = run(newPosition(shortSignal, 50, 0.05), [
+    const { ctx, actions } = run(newPosition(shortSignal, 50, 0.05, RATES), [
       { type: 'ENTRY_FILL', qty: 50, price: mirror(500.65) },
       { type: 'TICK', price: mirror(503.7) },
       { type: 'EXIT_FILL', qty: 25, price: mirror(503.7), reason: 'T1' },
@@ -557,10 +586,10 @@ describe('short positions mirror long ones', () => {
       [
         { type: 'PLACE_STOP', qty: 50, trigger: mirror(497.7) },
         { type: 'EXIT', qty: 25, reason: 'T1' },
-        { type: 'MODIFY_STOP', qty: 25, trigger: mirror(500.95) + 0 },
+        { type: 'MODIFY_STOP', qty: 25, trigger: mirror(501.45) + 0 },
       ].map((a) => ({
         ...a,
-        ...(a.type === 'MODIFY_STOP' ? { trigger: 499.05 } : {}),
+        ...(a.type === 'MODIFY_STOP' ? { trigger: 498.55 } : {}),
       })),
     );
     expect(ctx.state).toBe('OPEN_HALF_BE');
@@ -568,7 +597,7 @@ describe('short positions mirror long ones', () => {
   });
 
   it('computes unrealized profit with the sign of the side', () => {
-    const { ctx } = run(newPosition(shortSignal, 10, 0.05), [
+    const { ctx } = run(newPosition(shortSignal, 10, 0.05, RATES), [
       { type: 'ENTRY_FILL', qty: 10, price: 499.35 },
       { type: 'TICK', price: 498.35 },
     ]);
@@ -656,7 +685,7 @@ describe('invariants over random event sequences (property based)', () => {
                   t2: 494,
                 },
           );
-          let ctx = step(newPosition(sig, 50, 0.05), {
+          let ctx = step(newPosition(sig, 50, 0.05, RATES), {
             type: 'ENTRY_FILL',
             qty: 50,
             price: 500,

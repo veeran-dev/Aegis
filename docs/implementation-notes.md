@@ -89,6 +89,7 @@ sectors and the event calendar are static config (`config/instruments.ts`).
 ## Risk manager (M4)
 - **All checks always run**; a rejection lists every failed check, and `QTY_POSITIVE` is the last one.
   Checks: KILL_SWITCH, DAILY_LOSS_LIMIT, MAX_TRADES_DAY, MAX_OPEN_POSITIONS, ONE_POSITION_PER_SYMBOL,
+  SECTOR_LIMIT (open or pending; the engine's F6 cannot see two signals of one candle),
   LOSS_STREAK, TIME_WINDOW, STOP_LOSS_PRESENT, MIN/MAX_STOP_DISTANCE, MIN_REWARD_RISK, COST_TO_RISK, RISK_PER_TRADE,
   MAX_POSITION_VALUE, MARGIN_AVAILABLE, PRICE_SANITY, SPREAD_CHECK, DEPTH_CHECK, CIRCUIT_CHECK,
   ASM_GSM, HIGH_IMPACT_NEWS, SIGNAL_FRESH, COOLDOWN, FEED_HEALTH.
@@ -123,7 +124,7 @@ sectors and the event calendar are static config (`config/instruments.ts`).
 - Orders only leave through `OrderGateway` (idempotent by tag `signalId:KIND`, one rate limiter, retries for stops). Static test `execution/safety.spec.ts` enforces it, plus no LLM/News imports.
 - The broker's order book is the truth: broker updates are only hints and trigger a re-read (`applyTruth`); `planReconcile` compares positions and orders after a feed recovery.
 - Entry = SL (trigger = entry, limit = +0.1%) or LIMIT. Protective stop = SL-M `signalId:STOP`. A stop that cannot be placed after retries closes the position at market (`UNPROTECTED`) with a critical alert.
-- Breakeven after T1 = entry + `breakevenCostPct` (0.06%).
+- Breakeven after T1 = entry + the remaining shares' actual charges + `breakevenSlippagePct` (0.05%), at most `breakevenMaxT1Frac` (half) of the way to T1.
 - Positions the executor did not open are emitted as `position.opened` with a `manual:` signalId so Risk counts them.
 - `Executor.settle()` waits until the work chain is quiet (work enqueues more work).
 - Long/short mirror helper moved to `src/shared/direction.ts` (used by signal-engine and execution).

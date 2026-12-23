@@ -61,9 +61,9 @@ export function computeTargets(
       ),
       rule(
         'T3',
-        t2R >= rules.filters.minRoomR,
+        t2R >= config.filters.minRoomR,
         `T2 is ${fmt(t2R)}R; below ${
-          rules.filters.minRoomR
+          config.filters.minRoomR
         }R means the level is too close (F2 guards this)`,
         false,
       ),
