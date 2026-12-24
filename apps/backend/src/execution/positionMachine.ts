@@ -2,6 +2,7 @@ import type { CostRates } from '../config/costs';
 import { executionConfig, type ExecutionConfig } from '../config/execution';
 import { rules, type RulesConfig } from '../config/rules';
 import { computeCharges } from '../shared/charges';
+import { isPracticeSetup } from '../shared/practice';
 import { directionOf, type Direction } from '../shared/direction';
 import type { Side } from '../types/core';
 import type { ExitReason, PositionState } from '../types/order';
@@ -10,6 +11,11 @@ import { roundToTick } from '../signal-engine/tick';
 
 export interface PositionCtx {
   signalId: string;
+  /**
+   * Practice trades: only the stop, targets, breakeven move, news and square-off
+   * close them; no VWAP exit, time stop or trailing.
+   */
+  fixedExits: boolean;
   symbol: string;
   side: Side;
   state: PositionState;
@@ -91,6 +97,7 @@ export function newPosition(
 ): PositionCtx {
   return {
     signalId: signal.id,
+    fixedExits: isPracticeSetup(signal.setup),
     symbol: signal.symbol,
     side: signal.side,
     state: 'ENTRY_PENDING',
@@ -271,6 +278,7 @@ function onCandle(
     candlesOpen: ctx.candlesOpen + 1,
     lastPrice: candle.close,
   };
+  if (aged.fixedExits) return { ctx: aged, actions: [] };
   const m = config.manage;
 
   // M5: the close is beyond VWAP against the trade by more than 0.2 ATR5.

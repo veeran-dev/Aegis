@@ -60,6 +60,13 @@ export const RULE_LABELS: Readonly<Record<string, string>> = {
   C6_VOL: 'Trigger candle volume too low',
   SCORE: 'Too many warning signs',
   SCORE_SHADOW: 'Score (information only)',
+  // Practice mode
+  P1: 'Practice entry seen',
+  P2: 'Candles missing since the open',
+  P3: 'Nifty is not moving the same way',
+  P4: 'Stop would be too far away',
+  P5: 'News is against the trade',
+  P6: 'Another stock in this sector is open',
   // Stop and targets (layers 5-6)
   S1: 'Stop attached',
   S2: 'Stop could not be placed beyond the structure',
@@ -80,7 +87,8 @@ export const RULE_LABELS: Readonly<Record<string, string>> = {
   MAX_TRADES_DAY: 'Daily trade limit reached',
   MAX_OPEN_POSITIONS: 'Too many open positions',
   ONE_POSITION_PER_SYMBOL: 'Already in a position in this stock',
-  SECTOR_LIMIT: 'Another stock in this sector is open or waiting to fill',
+  SECTOR_LIMIT:
+    'A related stock is open or waiting to fill (same sector or group)',
   COOLDOWN: 'Cooling down after a stop-out',
   ASM_GSM: 'Stock is on the ASM/GSM surveillance list',
   HIGH_IMPACT_NEWS: 'High-impact news on this stock',
@@ -91,6 +99,8 @@ export const RULE_LABELS: Readonly<Record<string, string>> = {
   QTY_POSITIVE: 'Position size rounds to zero',
   MAX_POSITION_VALUE: 'Position value over the limit',
   MARGIN_AVAILABLE: 'Not enough margin',
+  CAPITAL_AVAILABLE: 'No capital left after the other trades',
+  TOTAL_OPEN_RISK: 'All stops together would break the daily loss limit',
   COST_TO_RISK: 'Costs too high for the risk',
   PRICE_SANITY: 'Price looks wrong',
   SPREAD_CHECK: 'Bid-ask spread too wide',
@@ -102,6 +112,9 @@ export const SETUP_LABELS: Readonly<Record<string, string>> = {
   ORB: 'Opening range breakout',
   LEVEL_BREAKOUT: 'Level breakout',
   VWAP_PULLBACK: 'VWAP pullback',
+  PRACTICE: 'Practice',
+  PRACTICE_GAP: 'Practice: gap that keeps going',
+  PRACTICE_ORB: 'Practice: first 30-minute breakout',
 };
 
 export const ruleLabel = (id: string): string => RULE_LABELS[id] ?? id;

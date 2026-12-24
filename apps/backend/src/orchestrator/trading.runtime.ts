@@ -114,6 +114,11 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
     });
     this.nest.log(`Trading log file: ${logFile}`);
     this.logger = logger;
+    if (env.practice) {
+      this.nest.log(
+        'Practice mode is ON: simple practice entries also trade on paper.',
+      );
+    }
     const pool = new Pool({ connectionString: env.databaseUrl });
     this.pool = pool;
     const candles = new PgCandleRepository(pool);
@@ -150,6 +155,7 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
       },
       logger,
       mode: env.mode,
+      practice: env.practice,
       watchlist,
       candles,
       history: this.history,

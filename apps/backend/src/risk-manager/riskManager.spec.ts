@@ -15,6 +15,7 @@ function setup(
     margin?: MarginProvider;
     restricted?: boolean;
     sectorOf?: (symbol: string) => string | undefined;
+    groupOf?: (symbol: string) => string | undefined;
   } = {},
 ) {
   const clock = new SimClock(istTime('10:29:50'));
@@ -36,7 +37,9 @@ function setup(
     restricted: { isRestricted: () => options.restricted ?? false },
     store,
     logger,
-    ...(options.sectorOf ? { sectorOf: options.sectorOf } : {}),
+    // By default every stock is its own sector, so nothing is related.
+    sectorOf: options.sectorOf ?? ((symbol) => symbol),
+    groupOf: options.groupOf ?? (() => undefined),
   });
   const signals = hub.forModule('signal-engine');
   const exec = hub.forModule('execution');
@@ -115,14 +118,16 @@ describe('RiskManager decisions', () => {
   });
 
   it.each([
-    ['same sector', 'IT', false],
-    ['different sectors', 'BANK', true],
-    ['unknown sector', undefined, true],
+    ['same sector', 'IT', undefined, false],
+    ['different sectors', 'BANK', undefined, true],
+    ['different sectors, same group', 'BANK', 'TATA', false],
+    ['unknown sector', undefined, undefined, false],
   ])(
     'two signals in one candle, %s: the pending order counts',
-    async (_name, second, approved) => {
+    async (_name, second, group, approved) => {
       const h = await started({
         sectorOf: (symbol) => (symbol === 'NSE:TCS' ? 'IT' : second),
+        groupOf: () => group,
       });
       const signals = ['NSE:TCS', 'NSE:INFY'].map((symbol, i) =>
         riskSignal({ id: `sig-${i}`, symbol }),
@@ -138,6 +143,34 @@ describe('RiskManager decisions', () => {
       expect(failed.map((c) => c.id)).toEqual(approved ? [] : ['SECTOR_LIMIT']);
     },
   );
+
+  it('a stock with an unknown sector may trade while nothing else is open', async () => {
+    const h = await started({ sectorOf: () => undefined });
+    await decide(h);
+    expect(h.ofType('risk.approved')).toHaveLength(1);
+  });
+
+  it('a waiting entry uses capital, and gives it back when it expires', async () => {
+    const h = await started();
+    const send = async (id: string, symbol: string) => {
+      const s = riskSignal({ id, symbol });
+      h.signals.emit('signal.created', s, { correlationId: id });
+      await h.manager.settle();
+      const all = [...h.ofType('risk.approved'), ...h.ofType('risk.rejected')];
+      const decision = all.find((e) => e.payload.signal.id === id)?.payload
+        .decision;
+      return decision?.checks.find((c) => c.id === 'CAPITAL_AVAILABLE')?.detail;
+    };
+
+    expect(await send('a', 'NSE:TCS')).toContain('₹200000.00');
+    const [first] = h.ofType('risk.approved');
+    const { signal, decision } = first.payload;
+    const left = 200_000 - decision.quantity * signal.entry;
+    expect(await send('b', 'NSE:SBIN')).toContain(`₹${left.toFixed(2)}`);
+    for (const signalId of ['a', 'b'])
+      h.signals.emit('signal.expired', { signalId, reason: 'test' });
+    expect(await send('c', 'NSE:LT')).toContain('₹200000.00');
+  });
 
   it('rejects and lists every failed check', async () => {
     const h = await started({ restricted: true });

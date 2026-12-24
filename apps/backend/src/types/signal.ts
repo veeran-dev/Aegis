@@ -1,6 +1,12 @@
 import type { Regime, Side } from './core';
 
-export type SetupName = 'ORB' | 'LEVEL_BREAKOUT' | 'VWAP_PULLBACK';
+export type SetupName =
+  | 'ORB'
+  | 'LEVEL_BREAKOUT'
+  | 'VWAP_PULLBACK'
+  /** Practice mode only (paper). */
+  | 'PRACTICE_GAP'
+  | 'PRACTICE_ORB';
 export type EntryType = 'STOP' | 'LIMIT';
 export type Bias = 'LONG' | 'SHORT' | 'NONE';
 export type RuleLayer = 0 | 1 | 2 | 3 | 4 | 5 | 6;

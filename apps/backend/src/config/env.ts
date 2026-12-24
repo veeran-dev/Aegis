@@ -11,6 +11,7 @@ const envSchema = z
     DATABASE_URL: z.string().url(),
     ANTHROPIC_API_KEY: z.string().min(1).optional(),
     ANTHROPIC_MODEL: z.string().min(1).optional(),
+    PRACTICE_MODE: z.enum(['on', 'off']).default('off'),
     TRADING_ENABLED: z.enum(['true', 'false']).default('false'),
     MARKET_DATA_WATCHLIST: z.string().default('NSE:TCS'),
     EVENT_SPILL_DIR: z.string().min(1).default('data/event-spill'),
@@ -24,6 +25,13 @@ const envSchema = z
         message: 'TRADING_MODE=live requires CONFIRM_LIVE=yes',
       });
     }
+    if (env.TRADING_MODE !== 'paper' && env.PRACTICE_MODE === 'on') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['PRACTICE_MODE'],
+        message: 'PRACTICE_MODE=on only works with TRADING_MODE=paper',
+      });
+    }
   });
 
 export interface TradingEnv {
@@ -35,6 +43,8 @@ export interface TradingEnv {
   readonly logDir: string;
   /** The trading pipeline only runs when explicitly enabled. */
   readonly tradingEnabled: boolean;
+  /** Practice entries on top of the rule set; paper mode only. */
+  readonly practice: boolean;
   /** News scoring runs only when a key is set; otherwise news stays neutral. */
   readonly anthropicApiKey?: string;
   readonly anthropicModel?: string;
@@ -66,6 +76,7 @@ export function loadTradingEnv(
     eventSpillDir: env.EVENT_SPILL_DIR,
     logDir: env.LOG_DIR,
     tradingEnabled: env.TRADING_ENABLED === 'true',
+    practice: env.PRACTICE_MODE === 'on',
     ...(env.ANTHROPIC_API_KEY
       ? { anthropicApiKey: env.ANTHROPIC_API_KEY }
       : {}),

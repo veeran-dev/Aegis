@@ -3,6 +3,7 @@ import type { Clock } from '../clock/clock';
 import { formatIst, istDayStart, parseHhmm } from '../clock/ist';
 import { SimClock } from '../clock/simClock';
 import type { RulesConfig } from '../config/rules';
+import { REFERENCE_DATA_DIR } from '../config/referenceData';
 import { scannerConfig } from '../config/scanner';
 import {
   simulatorConfig,
@@ -10,6 +11,7 @@ import {
   type SimulatorConfig,
 } from '../config/simulator';
 import type { AppLogger } from '../logger/appLogger';
+import { Nifty100CsvUniverse } from '../scanner/universe';
 import { attachFlowTracer } from '../logger/flowTracer';
 import { createTradingSystem } from '../orchestrator/tradingSystem';
 import type { CircuitLimits, CircuitSource } from '../orchestrator/circuits';
@@ -190,6 +192,13 @@ export class SimRunner {
         dailyStateStore: new SimDailyStateStore(),
         circuits: this.circuits(logger),
         scannerConfig: { ...scannerConfig, enabled: false },
+        // Only for sectors: a replay trades the recorded stocks.
+        universe: Nifty100CsvUniverse.inDirectory(
+          REFERENCE_DATA_DIR,
+          scannerConfig.nifty100File,
+          () => this.clock.now(),
+          scannerConfig.universeFileMaxAgeDays,
+        ),
         newId: () => `sim-${(id += 1)}`,
         sleep: async () => undefined,
         onDayEnded: async () => dayEnded(),

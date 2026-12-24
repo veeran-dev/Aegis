@@ -1,0 +1,5 @@
+{
+  "name": "practice",
+  "description": "What PRACTICE_MODE=on trades on paper: gap that keeps going and first 30-minute breakout, both with Nifty.",
+  "experiments": ["practice"]
+}

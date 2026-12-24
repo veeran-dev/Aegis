@@ -24,7 +24,7 @@ export function decideRisk(
   checks.push({
     id: 'QTY_POSITIVE',
     passed: size.quantity > 0,
-    detail: `quantity ${size.quantity} (risk ${size.byRisk}, value ${size.byValue}, margin ${size.byMargin})`,
+    detail: `quantity ${size.quantity} (risk ${size.byRisk}, value ${size.byValue}, margin ${size.byMargin}, capital left ${size.byCapital})`,
   });
   const approved = checks.every((check) => check.passed);
   return {

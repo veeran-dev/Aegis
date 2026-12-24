@@ -130,6 +130,28 @@ export const rules = deepFreeze({
     minProfileSessions: 5,
   },
   /**
+   * Practice mode (docs/rules.md): two simple entries that trade on most days,
+   * so there are paper trades to learn from. Not profitable in past data. Off
+   * here; PRACTICE_MODE=on switches it on in paper, and it can never run live.
+   */
+  practice: {
+    enabled: false as boolean,
+    /** A gap entry needs an open this far from the previous close. */
+    minGapPct: 1,
+    gapCheckAt: '09:45',
+    /** The first 30 minutes, in 5m candles. */
+    rangeCandles: 6,
+    /** Only every 15-minute close can break the range. */
+    closeMinutes: 15,
+    /** Last 15-minute close that may break the range. */
+    orbUntil: '12:00',
+    /** How far past the close the limit order may pay (a fraction). */
+    entryOffsetPct: 0.0005,
+    /** Room above the closest stop that still covers the charges. */
+    minStopMargin: 1.03,
+    validCandles: 1,
+  },
+  /**
    * Penalty scoring: confirmations cost points instead of blocking the trade.
    * - 'OFF': not computed.
    * - 'SHADOW' (live): computed and stored next to each check (SCORE_SHADOW);

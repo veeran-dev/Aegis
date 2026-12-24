@@ -1,3 +1,4 @@
+import { applyRuleExperiments } from '../simulator/ruleOverrides';
 import type { MinuteBar } from '../market-data/backfill';
 import { SimClock } from '../clock/simClock';
 import { istTime } from '../../test/factories/risk';
@@ -296,6 +297,25 @@ describe('createTradingSystem', () => {
       }),
     ).toThrow('Live mode needs an explicit broker');
   });
+
+  it('refuses practice mode in live, however it is switched on', () => {
+    const live = {
+      ...({} as Parameters<typeof createTradingSystem>[0]),
+      mode: 'live' as const,
+      watchlist: [],
+      broker: {} as never,
+      tagStore: {} as never,
+      recovery: {} as never,
+    };
+    const { config } = applyRuleExperiments(['practice']);
+
+    expect(() => createTradingSystem({ ...live, practice: true })).toThrow(
+      'Practice mode is paper only',
+    );
+    expect(() => createTradingSystem({ ...live, rulesConfig: config })).toThrow(
+      'Practice mode is paper only',
+    );
+  });
 });
 
 describe('loadCircuits', () => {
@@ -574,10 +594,30 @@ describe('startDay stock selection', () => {
     const warning = logger.lines.find(
       (l) =>
         l.message ===
-        'Picks without a sector: the same-sector filter skips them',
+        'Picks without a sector can only trade while nothing else is open',
     );
     expect(system.picks).toContain('NSE:LT');
     expect(warning?.fields?.symbols).toEqual(['NSE:LT']);
+  });
+
+  it('takes sectors from the universe when the scanner is off', async () => {
+    const { system, logger } = dayHarness('08:50:00', {
+      universe: universe(),
+      scannerConfig: { ...scannerConfig, enabled: false },
+      referenceData: {
+        sectors: {},
+        groups: {},
+        events: [],
+        asmGsm: { asOf: '2026-12-16', symbols: [] },
+      },
+    });
+
+    await system.startDay();
+
+    expect(system.picks.length).toBeGreaterThan(0);
+    expect(
+      logger.lines.filter((l) => l.message.startsWith('Picks without')),
+    ).toEqual([]);
   });
 
   it('re-picks at 09:12 with the pre-open gap and switches the feed', async () => {

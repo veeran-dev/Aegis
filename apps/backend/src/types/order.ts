@@ -1,3 +1,4 @@
+import type { SetupName } from './signal';
 import type { Side } from './core';
 
 export type OrderKind = 'ENTRY' | 'STOP' | 'TARGET' | 'SQUARE_OFF';
@@ -52,6 +53,8 @@ export type ExitReason =
 export interface Position {
   id: string;
   signalId: string;
+  /** Set on positions restored after a restart: decides how they are managed. */
+  setup?: SetupName;
   symbol: string;
   side: Side;
   state: PositionState;

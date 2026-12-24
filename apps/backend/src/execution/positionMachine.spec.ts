@@ -741,3 +741,43 @@ describe('exit retries', () => {
     );
   });
 });
+
+describe('practice trades', () => {
+  const practice = { ...signal, setup: 'PRACTICE_ORB' as const };
+  const open = () =>
+    run(newPosition(practice, 50, 0.05, RATES), [
+      { type: 'ENTRY_FILL', qty: 50, price: 500.65 },
+      { type: 'ENTRY_CLOSED' },
+    ]).ctx;
+
+  it('ignore the VWAP exit, the time stop and trailing', () => {
+    const slow = Array.from({ length: 15 }, () => ({
+      type: 'CANDLE' as const,
+      candle: candle({ close: 499.5, vwap: 505 }),
+    }));
+    expect(run(open(), slow).actions).toEqual([]);
+
+    const half = run(open(), [
+      { type: 'TICK', price: 503.7 },
+      { type: 'EXIT_FILL', qty: 25, price: 503.7, reason: 'T1' },
+    ]).ctx;
+    expect(half.state).toBe('OPEN_HALF_BE');
+    expect(
+      run(half, [
+        { type: 'CANDLE', candle: candle({ close: 505, recentLows: [504] }) },
+      ]).actions,
+    ).toEqual([]);
+  });
+
+  it('still close at the target, on the kill switch and at square-off', () => {
+    for (const [event, reason] of [
+      [{ type: 'TICK', price: 506 }, 'TARGET'],
+      [{ type: 'KILL_SWITCH' }, 'KILL_SWITCH'],
+      [{ type: 'SQUARE_OFF' }, 'SQUARE_OFF'],
+    ] as Array<[PositionEvent, string]>) {
+      expect(run(open(), [event]).actions).toEqual([
+        { type: 'EXIT', qty: 50, reason },
+      ]);
+    }
+  });
+});

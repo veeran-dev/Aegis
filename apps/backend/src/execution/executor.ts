@@ -44,6 +44,7 @@ import {
   type PositionCtx,
   type PositionEvent,
 } from './positionMachine';
+import { isPracticeSetup } from '../shared/practice';
 import { planReconcile } from './reconcile';
 
 export interface TickSizeSource {
@@ -1182,6 +1183,7 @@ function newPositionFromSaved(
   const risk = Math.abs(position.entryPrice - position.stopLoss);
   return {
     signalId: position.signalId,
+    fixedExits: isPracticeSetup(position.setup),
     symbol: position.symbol,
     side: position.side,
     state: position.state === 'OPEN_HALF_BE' ? 'OPEN_HALF_BE' : 'OPEN_FULL',

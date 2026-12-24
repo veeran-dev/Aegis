@@ -51,4 +51,37 @@ describe('PgExecutionStore', () => {
       'unique violation',
     );
   });
+
+  it('restores the setup, so a practice trade keeps its exits after a restart', async () => {
+    const row = {
+      id: 'p1',
+      signal_id: 's1',
+      symbol: 'NSE:TCS',
+      side: 'BUY',
+      state: 'OPEN_FULL',
+      quantity: 10,
+      entry_price: '500',
+      stop_loss: '496',
+      t1: '504',
+      t2: '508',
+      realized_pnl: '0',
+      opened_at: new Date(0),
+    };
+    const store = new PgExecutionStore(
+      {
+        query: (async () => ({
+          rows: [
+            { ...row, setup: 'PRACTICE_ORB' },
+            { ...row, setup: null },
+          ],
+        })) as never,
+      },
+      'paper',
+      async () => undefined,
+    );
+
+    const [practice, unknown] = await store.loadOpen();
+    expect(practice.setup).toBe('PRACTICE_ORB');
+    expect(unknown).not.toHaveProperty('setup');
+  });
 });

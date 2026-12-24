@@ -12,6 +12,7 @@ import {
   snapshot5m,
 } from '../../test/factories/signals';
 import { RecordingLogger } from '../../test/mocks/memoryEventStore';
+import { rules, type RulesConfig } from '../config/rules';
 import { SignalEngine } from './engine';
 import type { IndicatorHistory } from './ports';
 import {
@@ -50,6 +51,7 @@ function harness(
     sectors?: SectorProvider;
     stocks?: string[];
     calendar?: EventCalendar;
+    config?: RulesConfig;
   } = {},
 ) {
   const clock = new SimClock(istAt('08:30:00'));
@@ -70,6 +72,7 @@ function harness(
     sectors: options.sectors ?? new ConfigSectors(),
     events: options.calendar ?? new ConfigEventCalendar(),
     logger,
+    ...(options.config ? { config: options.config } : {}),
     newId: () => `sig-${++counter}`,
   });
   const stocks = options.stocks ?? [TCS, INFY];
@@ -655,5 +658,52 @@ describe('SignalEngine', () => {
     };
 
     expect(run()).toBe(run());
+  });
+});
+
+describe('practice mode', () => {
+  const PRACTICE: RulesConfig = {
+    ...rules,
+    practice: { ...rules.practice, enabled: true },
+  };
+  /** Quiet from 09:15 to 10:55, then an 11:00 close above the first 30 minutes. */
+  const window = (symbol: string, last: number): IndicatorSnapshot[] =>
+    Array.from({ length: 21 }, (_, i) =>
+      snap(symbol, '09:20', '5m', {
+        ts: new Date(istAt('09:20:00').getTime() + i * 300_000),
+        ...(i === 20 ? { close: last, high: Math.max(501, last) } : {}),
+      }),
+    );
+  const day = (config?: RulesConfig) => {
+    const h = harness({ stocks: [TCS], ...(config ? { config } : {}) });
+    openDay(h, [TCS]);
+    h.history.bySymbol.set(
+      INDEX,
+      window(INDEX, 0).map((s) => ({ ...s, open: 24_050, close: 24_080 })),
+    );
+    closeCandle(h, '11:00', { [TCS]: window(TCS, 502) }, { quarter: true });
+    return h;
+  };
+
+  it('is off by default', () => {
+    expect(day().ofType('signal.created')).toHaveLength(0);
+  });
+
+  it('trades on its own row, and once per stock per day', () => {
+    const h = day(PRACTICE);
+
+    expect(h.ofType('signal.created').map((e) => e.payload)).toMatchObject([
+      { symbol: TCS, side: 'BUY', setup: 'PRACTICE_ORB' },
+    ]);
+    const rows = h
+      .ofType('rule.evaluated')
+      .map((e) => e.payload)
+      .filter((e) => e.ts.getTime() === istAt('11:00:00').getTime());
+    expect(rows.map((r) => r.outcome)).toEqual(['SKIPPED', 'SIGNAL']);
+
+    const { id } = h.ofType('signal.created')[0].payload;
+    h.exec.emit('signal.expired', { signalId: id, reason: 'expired' });
+    closeCandle(h, '11:15', { [TCS]: window(TCS, 503) }, { quarter: true });
+    expect(h.ofType('signal.created')).toHaveLength(1);
   });
 });

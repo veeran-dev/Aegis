@@ -52,6 +52,13 @@ describe('reference data loader', () => {
     expect(Object.keys(shipped.groups).length).toBeGreaterThan(0);
   });
 
+  it('the shipped event and surveillance lists are filled', () => {
+    const shipped = loadReferenceData();
+    expect(shipped.events.length).toBeGreaterThan(0);
+    expect(shipped.asmGsm.symbols.length).toBeGreaterThan(0);
+    expect(shipped.asmGsm.asOf >= '2026-12-23').toBe(true);
+  });
+
   it('loads and deeply freezes a valid snapshot', () => {
     const data = loadReferenceData(directory);
     expect(data.sectors['NSE:TCS']).toBe('IT');

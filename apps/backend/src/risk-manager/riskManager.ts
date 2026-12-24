@@ -17,6 +17,7 @@ import {
 import type {
   DailyStateStore,
   MarginProvider,
+  MarketView,
   QuoteProvider,
   RestrictedList,
 } from './ports';
@@ -28,8 +29,10 @@ export interface RiskManagerDeps {
   quotes: QuoteProvider;
   margin: MarginProvider;
   restricted: RestrictedList;
-  /** Sector of a stock, when known; unknown sectors are not limited. */
-  sectorOf?: (symbol: string) => string | undefined;
+  /** Sector of a stock. Without one it cannot join another position. */
+  sectorOf: (symbol: string) => string | undefined;
+  /** Business group (e.g. Adani), for the few stocks that have one. */
+  groupOf: (symbol: string) => string | undefined;
   store: DailyStateStore;
   logger: AppLogger;
   /** Read-only limits; defaults to `config/risk.ts` and is never modified. */
@@ -185,7 +188,7 @@ export class RiskManager {
       });
     }
 
-    const sectorHeldBy = this.sectorHeldBy(signal.symbol);
+    const relatedHolding = this.relatedHolding(signal.symbol);
     const decision = decideRisk(
       signal,
       this.account.snapshot(),
@@ -194,7 +197,7 @@ export class RiskManager {
         feed: this.feed,
         quote: this.deps.quotes.quote(signal.symbol),
         restricted: this.deps.restricted.isRestricted(signal.symbol),
-        ...(sectorHeldBy ? { sectorHeldBy } : {}),
+        ...(relatedHolding ? { relatedHolding } : {}),
         recentNews: this.account.recentNews(
           signal.symbol,
           now,
@@ -205,7 +208,7 @@ export class RiskManager {
       now,
     );
 
-    if (decision.approved) this.reserve(signal);
+    if (decision.approved) this.reserve(signal, decision.quantity);
     const account = this.account.snapshot();
     this.deps.logger.info(
       decision.approved ? 'Risk approved' : 'Risk rejected',
@@ -233,19 +236,39 @@ export class RiskManager {
     );
   }
 
-  /** Another open or pending stock in the same sector, if any. */
-  private sectorHeldBy(symbol: string): string | undefined {
-    const sector = this.deps.sectorOf?.(symbol);
-    if (sector === undefined) return undefined;
+  /** An open or pending stock that would likely fall together with `symbol`. */
+  private relatedHolding(symbol: string): MarketView['relatedHolding'] {
+    const { sectorOf, groupOf } = this.deps;
+    const sector = sectorOf(symbol);
+    const group = groupOf(symbol);
     const { openPositions, pending } = this.account.snapshot();
-    return [...openPositions, ...pending]
-      .map((held) => held.symbol)
-      .find((held) => held !== symbol && this.deps.sectorOf?.(held) === sector);
+    for (const held of [...openPositions, ...pending]) {
+      if (held.symbol === symbol) continue;
+      const other = sectorOf(held.symbol);
+      const reason =
+        sector === undefined || other === undefined
+          ? `sector of ${sector === undefined ? symbol : held.symbol} unknown`
+          : other === sector
+          ? `same sector (${sector})`
+          : group !== undefined && groupOf(held.symbol) === group
+          ? `same business group (${group})`
+          : undefined;
+      if (reason) return { symbol: held.symbol, reason };
+    }
+    return undefined;
   }
 
   /** Holds a slot for an approved entry until it fills, expires or fails. */
-  private reserve(signal: Signal): void {
-    this.account.reserve(signal.id, signal.symbol, signal.validUntil);
+  private reserve(signal: Signal, quantity: number): void {
+    this.account.reserve({
+      signalId: signal.id,
+      symbol: signal.symbol,
+      side: signal.side,
+      quantity,
+      entry: signal.entry,
+      stopLoss: signal.stopLoss,
+      expiresAt: signal.validUntil,
+    });
     const wait = Math.max(
       0,
       signal.validUntil.getTime() - this.deps.clock.now().getTime(),

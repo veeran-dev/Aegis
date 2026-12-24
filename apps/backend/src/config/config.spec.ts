@@ -90,3 +90,23 @@ describe('config immutability', () => {
     );
   });
 });
+
+describe('PRACTICE_MODE', () => {
+  it('is off unless switched on', () => {
+    expect(loadTradingEnv(VALID).practice).toBe(false);
+    expect(loadTradingEnv({ ...VALID, PRACTICE_MODE: 'on' }).practice).toBe(
+      true,
+    );
+  });
+
+  it('is refused outside paper mode', () => {
+    expect(() =>
+      loadTradingEnv({
+        ...VALID,
+        PRACTICE_MODE: 'on',
+        TRADING_MODE: 'live',
+        CONFIRM_LIVE: 'yes',
+      }),
+    ).toThrow(/PRACTICE_MODE/);
+  });
+});

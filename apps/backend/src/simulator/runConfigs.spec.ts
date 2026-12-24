@@ -75,6 +75,7 @@ describe('run configs (configs/*.json)', () => {
     expect(shipped.map((c) => c.name).sort()).toEqual([
       'combined',
       'orb-lite',
+      'practice',
       'scoring',
       'sideways-breakouts',
       'volume-time-of-day',

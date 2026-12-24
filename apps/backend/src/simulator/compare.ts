@@ -138,6 +138,16 @@ export function formatRejected(date: string, r: RejectedSignal): string {
   ].join('\n');
 }
 
+/** Approved entries that expired or were cancelled without any fill. */
+function unfilledEntries(report: SimReport): number {
+  const entries = new Map(
+    report.orders.filter((o) => o.kind === 'ENTRY').map((o) => [o.id, o]),
+  );
+  return [...entries.values()].filter(
+    (o) => o.status === 'CANCELLED' && o.filledQty === 0,
+  ).length;
+}
+
 export function dayResult(
   date: string,
   symbols: number,
@@ -149,7 +159,7 @@ export function dayResult(
     symbols,
     signals: report.signals.length,
     approved: report.riskDecisions.filter((d) => d.approved).length,
-    unfilled: report.positions.filter((p) => p.state === 'CANCELLED').length,
+    unfilled: unfilledEntries(report),
     trades: tradeResults(date, report),
     rejected: rejectedSignals(report),
     ...(breaksAt ? { breaksAt } : {}),

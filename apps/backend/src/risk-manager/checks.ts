@@ -5,6 +5,7 @@ import { MissingCostRatesError, ratesFor } from '../shared/charges';
 import { costToRiskOf } from '../shared/tradeCost';
 import type { AccountState, RiskCheckResult } from '../types/risk';
 import type { Signal } from '../types/signal';
+import { capitalLeft, lossIfAllStopsHit } from './portfolio';
 import type { MarketView } from './ports';
 import type { SizeBreakdown } from './sizer';
 
@@ -82,17 +83,18 @@ export const onePositionPerSymbol: RiskCheck = ({ signal, account }) => {
 };
 
 /**
- * One bet per sector (F6), counting approved entries that have not filled yet.
+ * One bet per sector (F6) and per business group, counting approved entries
+ * that have not filled yet. An unknown sector counts as related.
  * The signal engine applies F6 when it evaluates; two signals from the same
  * candle are only seen one after the other here.
  */
 export const oneSectorPosition: RiskCheck = ({ market }) =>
   result(
     'SECTOR_LIMIT',
-    market.sectorHeldBy === undefined,
-    market.sectorHeldBy
-      ? `${market.sectorHeldBy} is open or pending in the same sector`
-      : 'no other position in the sector',
+    market.relatedHolding === undefined,
+    market.relatedHolding
+      ? `${market.relatedHolding.symbol} is open or pending: ${market.relatedHolding.reason}`
+      : 'no related position',
   );
 
 export const lossStreak: RiskCheck = ({ account, cfg }) =>
@@ -205,6 +207,32 @@ export const marginAvailable: RiskCheck = ({ account, size }) =>
     Number.isFinite(account.availableMargin) && size.byMargin >= 1,
     `available margin ${account.availableMargin} allows ${size.byMargin} shares`,
   );
+
+/** Only money not already used by other trades may be spent. */
+export const capitalAvailable: RiskCheck = ({ account, size }) =>
+  result(
+    'CAPITAL_AVAILABLE',
+    size.byCapital >= 1,
+    `₹${capitalLeft(account).toFixed(2)} not yet used allows ${
+      size.byCapital
+    } shares`,
+  );
+
+/**
+ * If every open and pending trade and this one were stopped out, the day must
+ * still end within the daily loss limit.
+ */
+export const totalOpenRisk: RiskCheck = ({ account, cfg, size }) => {
+  const limit = account.capital * cfg.dailyLossLimitPct;
+  const worst = lossIfAllStopsHit(account) + size.quantity * size.riskPerShare;
+  return result(
+    'TOTAL_OPEN_RISK',
+    worst <= limit + EPSILON,
+    `₹${worst.toFixed(2)} lost if all stops are hit, limit ₹${limit.toFixed(
+      2,
+    )}`,
+  );
+};
 
 export const priceSanity: RiskCheck = ({ signal, market, cfg }) => {
   const ltp = market.quote?.ltp;
@@ -355,6 +383,8 @@ export const RISK_CHECKS: readonly RiskCheck[] = [
   riskPerTrade,
   maxPositionValue,
   marginAvailable,
+  capitalAvailable,
+  totalOpenRisk,
   priceSanity,
   spreadCheck,
   depthCheck,

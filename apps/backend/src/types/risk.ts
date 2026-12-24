@@ -1,3 +1,4 @@
+import type { Side } from './core';
 import type { Position } from './order';
 import type { Signal } from './signal';
 
@@ -5,6 +6,10 @@ import type { Signal } from './signal';
 export interface PendingEntry {
   signalId: string;
   symbol: string;
+  side: Side;
+  quantity: number;
+  entry: number;
+  stopLoss: number;
   expiresAt: Date;
 }
 

@@ -114,6 +114,8 @@ export interface TradingSystemDeps {
    * only: the live runtime never passes it. Risk limits cannot be overridden.
    */
   rulesConfig?: RulesConfig;
+  /** Switches on the practice entries; refused in live mode. */
+  practice?: boolean;
   newId: () => string;
   /** Omit for the PaperBroker; a live broker is only accepted when mode is live. */
   broker?: Broker;
@@ -144,6 +146,13 @@ export function createTradingSystem(deps: TradingSystemDeps) {
   }
   if (mode === 'live' && (!deps.tagStore || !deps.recovery)) {
     throw new Error('Live mode requires durable execution recovery and tags.');
+  }
+  const baseRules = deps.rulesConfig ?? rules;
+  const rulesConfig: RulesConfig = deps.practice
+    ? { ...baseRules, practice: { ...baseRules.practice, enabled: true } }
+    : baseRules;
+  if (mode === 'live' && rulesConfig.practice.enabled) {
+    throw new Error('Practice mode is paper only and cannot run live.');
   }
   const referenceData = deps.referenceData ?? getReferenceData();
   const indexSymbol = instrumentConfig.indexSymbol;
@@ -258,7 +267,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     events: new ConfigEventCalendar(referenceData),
     logger,
     newId: deps.newId,
-    ...(deps.rulesConfig ? { config: deps.rulesConfig } : {}),
+    config: rulesConfig,
   });
   const risk = new RiskManager({
     clock,
@@ -269,6 +278,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
       asmGsm: referenceData.asmGsm.symbols,
     }),
     sectorOf: (symbol) => daySectors.sectorOf(symbol),
+    groupOf: (symbol) => referenceData.groups[symbol],
     store: deps.dailyStateStore,
     logger,
   });
@@ -315,11 +325,26 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     return [...deps.watchlist];
   };
 
+  /** The universe's sectors for watchlist stocks, which the scanner did not pick. */
+  const loadSectors = async (): Promise<void> => {
+    if (!deps.universe) return;
+    try {
+      daySectors.setUniverse((await deps.universe.load()).sectors);
+    } catch (error) {
+      logger.warn('Universe sectors unavailable', {
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
   /** Today's picks: saved ones after a restart, else a fresh scan, else the watchlist. */
   const choosePicks = async (
     previousTradingDay: string | undefined,
   ): Promise<string[]> => {
-    if (!scanner.enabled) return fallback('scanner disabled');
+    if (!scanner.enabled) {
+      await loadSectors();
+      return fallback('scanner disabled');
+    }
     if (!deps.universe) return fallback('no stock universe configured');
     const today = istDate(clock.now());
     try {
@@ -448,9 +473,12 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     newsMapper.add(eligible);
     const noSector = eligible.filter((s) => !daySectors.sectorOf(s));
     if (noSector.length > 0) {
-      logger.warn('Picks without a sector: the same-sector filter skips them', {
-        symbols: noSector,
-      });
+      logger.warn(
+        'Picks without a sector can only trade while nothing else is open',
+        {
+          symbols: noSector,
+        },
+      );
     }
     // The engine must subscribe before levels.run emits `levels.ready`
     // (the bus does not replay events); risk and the executor already are.

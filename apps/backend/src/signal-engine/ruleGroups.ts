@@ -7,6 +7,7 @@ export const SETUP_OF: ReadonlyArray<readonly [RegExp, string]> = [
   [/^A(\d|_)/, 'ORB'],
   [/^B(\d|_)/, 'LEVEL_BREAKOUT'],
   [/^C(\d|_)/, 'VWAP_PULLBACK'],
+  [/^P\d/, 'PRACTICE'],
   [/^F\d/, 'FILTERS'],
   [/^SCORE$/, 'FILTERS'],
 ];

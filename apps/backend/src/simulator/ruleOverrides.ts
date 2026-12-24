@@ -116,6 +116,11 @@ export const RULE_EXPERIMENTS = {
       'Confirmations cost penalty points instead of blocking; trend signals are grouped and capped, and size follows the score',
     changes: [{ key: 'scoring.mode', value: 'ON' }],
   },
+  practice: {
+    description:
+      'Practice mode: a gap that keeps going and the first 30-minute breakout, with Nifty, when the rule set gives no signal',
+    changes: [{ key: 'practice.enabled', value: true }],
+  },
 } as const satisfies Record<
   string,
   {

@@ -1,6 +1,6 @@
 import type { NewsScore } from '../types/news';
 import type { Position } from '../types/order';
-import type { AccountState } from '../types/risk';
+import type { AccountState, PendingEntry } from '../types/risk';
 import type { DailyState, NewsFlag } from './ports';
 
 const MAX_NEWS_FLAGS = 200;
@@ -13,10 +13,7 @@ const MINUTE_MS = 60_000;
  */
 export class AccountTracker {
   private readonly positions = new Map<string, Position>();
-  private readonly pending = new Map<
-    string,
-    { symbol: string; expiresAt: Date }
-  >();
+  private readonly pending = new Map<string, PendingEntry>();
   private readonly lastStopOutAt: Record<string, Date> = {};
   private news: NewsFlag[] = [];
   private realizedPnl = 0;
@@ -70,8 +67,8 @@ export class AccountTracker {
     return known;
   }
 
-  reserve(signalId: string, symbol: string, expiresAt: Date): void {
-    this.pending.set(signalId, { symbol, expiresAt });
+  reserve(entry: PendingEntry): void {
+    this.pending.set(entry.signalId, entry);
   }
 
   release(signalId: string): boolean {
@@ -110,11 +107,7 @@ export class AccountTracker {
       realizedPnl: this.realizedPnl,
       unrealizedPnl: this.unrealizedPnl,
       openPositions: [...this.positions.values()],
-      pending: [...this.pending.entries()].map(([signalId, entry]) => ({
-        signalId,
-        symbol: entry.symbol,
-        expiresAt: entry.expiresAt,
-      })),
+      pending: [...this.pending.values()],
       tradesToday: this.tradesToday,
       lossesInARow: this.lossesInARow,
       killSwitch: this.killSwitch,

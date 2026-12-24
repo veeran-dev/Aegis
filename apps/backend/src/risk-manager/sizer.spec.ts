@@ -1,14 +1,17 @@
 import { riskConfig } from '../config/risk';
+import { riskAccount } from '../../test/factories/risk';
 import { positionSize } from './sizer';
 
 const cfg = riskConfig; // capital 2,00,000; risk 1%; position value 25%; margin factor 0.2
+
+const account = (availableMargin: number) => riskAccount({ availableMargin });
 
 describe('positionSize', () => {
   it('matches the worked example: 250 by risk, 50 by position value -> 50 shares', () => {
     // risk budget 2,000 / 8 per share = 250; 25% of 2,00,000 = 50,000 / 1,000 = 50
     const size = positionSize(
       { entry: 1_000, stopLoss: 992, sizeMultiplier: 1 },
-      { capital: 200_000, availableMargin: 1_000_000 },
+      account(1_000_000),
       cfg,
     );
 
@@ -23,7 +26,7 @@ describe('positionSize', () => {
   it('is limited by the risk budget when the stop is wide relative to the price', () => {
     const size = positionSize(
       { entry: 100, stopLoss: 98, sizeMultiplier: 1 },
-      { capital: 200_000, availableMargin: 1_000_000 },
+      account(1_000_000),
       cfg,
     );
 
@@ -31,7 +34,7 @@ describe('positionSize', () => {
     expect(size.quantity).toBe(500);
     const wide = positionSize(
       { entry: 100, stopLoss: 95, sizeMultiplier: 1 },
-      { capital: 200_000, availableMargin: 1_000_000 },
+      account(1_000_000),
       cfg,
     );
     expect(wide).toMatchObject({ byRisk: 400, quantity: 400 });
@@ -40,7 +43,7 @@ describe('positionSize', () => {
   it('is limited by available margin', () => {
     const size = positionSize(
       { entry: 1_000, stopLoss: 992, sizeMultiplier: 1 },
-      { capital: 200_000, availableMargin: 4_000 },
+      account(4_000),
       cfg,
     );
 
@@ -51,7 +54,7 @@ describe('positionSize', () => {
   it('floors every cap (never rounds up)', () => {
     const size = positionSize(
       { entry: 1_000, stopLoss: 993, sizeMultiplier: 1 },
-      { capital: 200_000, availableMargin: 1_000_000 },
+      account(1_000_000),
       cfg,
     );
 
@@ -61,7 +64,7 @@ describe('positionSize', () => {
   it('scales the risk budget by the size multiplier (SIDEWAYS regime = 0.5)', () => {
     const size = positionSize(
       { entry: 100, stopLoss: 95, sizeMultiplier: 0.5 },
-      { capital: 200_000, availableMargin: 1_000_000 },
+      account(1_000_000),
       cfg,
     );
 
@@ -72,7 +75,7 @@ describe('positionSize', () => {
     const at = (sizeMultiplier: number) =>
       positionSize(
         { entry: 1_000, stopLoss: 992, sizeMultiplier },
-        { capital: 200_000, availableMargin: 1_000_000 },
+        account(1_000_000),
         cfg,
       );
 
@@ -83,7 +86,7 @@ describe('positionSize', () => {
   it('clamps a multiplier above 1 so a signal cannot enlarge its own size', () => {
     const size = positionSize(
       { entry: 100, stopLoss: 95, sizeMultiplier: 5 },
-      { capital: 200_000, availableMargin: 1_000_000 },
+      account(1_000_000),
       cfg,
     );
 
@@ -93,7 +96,7 @@ describe('positionSize', () => {
   it('recomputes the risk per share from entry and stop for SELL signals too', () => {
     const size = positionSize(
       { entry: 100, stopLoss: 105, sizeMultiplier: 1 },
-      { capital: 200_000, availableMargin: 1_000_000 },
+      account(1_000_000),
       cfg,
     );
 
@@ -107,11 +110,7 @@ describe('positionSize', () => {
     ['zero entry', { entry: 0, stopLoss: -5, sizeMultiplier: 1 }],
     ['negative multiplier', { entry: 100, stopLoss: 95, sizeMultiplier: -1 }],
   ])('sizes 0 for %s', (_name, signal) => {
-    const size = positionSize(
-      signal,
-      { capital: 200_000, availableMargin: 1_000_000 },
-      cfg,
-    );
+    const size = positionSize(signal, account(1_000_000), cfg);
 
     expect(size.quantity).toBe(0);
   });
@@ -119,13 +118,7 @@ describe('positionSize', () => {
   it('sizes 0 when the margin is zero or unknown', () => {
     const base = { entry: 1_000, stopLoss: 992, sizeMultiplier: 1 };
 
-    expect(
-      positionSize(base, { capital: 200_000, availableMargin: 0 }, cfg)
-        .quantity,
-    ).toBe(0);
-    expect(
-      positionSize(base, { capital: 200_000, availableMargin: Number.NaN }, cfg)
-        .quantity,
-    ).toBe(0);
+    expect(positionSize(base, account(0), cfg).quantity).toBe(0);
+    expect(positionSize(base, account(Number.NaN), cfg).quantity).toBe(0);
   });
 });

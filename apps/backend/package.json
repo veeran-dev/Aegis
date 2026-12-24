@@ -28,7 +28,10 @@
     "sim:compare": "ts-node scripts/sim-compare.ts",
     "sim:nightly": "ts-node scripts/sim-nightly.ts",
     "sim:scorecard": "ts-node scripts/sim-scorecard.ts",
-    "scanner:scorecard": "ts-node scripts/scanner-scorecard.ts"
+    "scanner:scorecard": "ts-node scripts/scanner-scorecard.ts",
+    "refdata:surveillance": "ts-node scripts/refresh-surveillance.ts",
+    "research:in-play": "ts-node scripts/research-in-play.ts",
+    "research:slippage": "ts-node scripts/research-slippage.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

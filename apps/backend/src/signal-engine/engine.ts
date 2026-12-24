@@ -10,7 +10,8 @@ import type { IndicatorSnapshot } from '../types/indicators';
 import type { LevelsSnapshot } from '../types/levels';
 import type { Bias, Signal } from '../types/signal';
 import { ContextBuilder } from './contextBuilder';
-import { evaluateStock } from './evaluate';
+import { evaluateStock, type EvaluationInput } from './evaluate';
+import { evaluatePractice } from './practice';
 import { isNiftyShock } from './layers/gates';
 import { stockBias } from './layers/bias';
 import { niftyRegime, type NiftyState } from './layers/regime';
@@ -57,6 +58,8 @@ interface SymbolRuntime {
   /** Count of 5m candles seen today; used for the stop-out cooldown filter. */
   candleIndex: number;
   lastStopOutIndex?: number;
+  /** Practice mode takes one trade per stock per day. */
+  practiceTaken?: boolean;
 }
 
 interface Batch {
@@ -351,7 +354,8 @@ export class SignalEngine {
         noSnapshot.push(symbol);
         continue;
       }
-      const result = this.evaluate(symbol, runtime, snapshot);
+      const input = this.inputFor(symbol, runtime, snapshot);
+      const result = evaluateStock(input, this.config);
       const { evaluation } = result;
       this.deps.bus.emit('rule.evaluated', evaluation);
       const reason =
@@ -374,6 +378,30 @@ export class SignalEngine {
       });
       if (result.signal && result.score !== undefined) {
         candidates.push({ signal: result.signal, score: result.score });
+      } else if (this.config.practice.enabled) {
+        const practice = evaluatePractice(
+          {
+            ...input,
+            indexWindow: this.latestIndex5m
+              ? this.contexts.windowFor(this.indexSymbol, this.latestIndex5m)
+              : [],
+            indexPreviousClose: this.indexLevels?.pdc,
+            taken: runtime.practiceTaken === true,
+          },
+          this.config,
+        );
+        if (!practice) continue;
+        this.deps.bus.emit('rule.evaluated', practice.evaluation);
+        logger.info('Practice entry checked', {
+          candle,
+          symbol,
+          outcome: practice.evaluation.outcome,
+          reason: practice.evaluation.reason,
+        });
+        if (practice.signal) {
+          runtime.practiceTaken = true;
+          candidates.push({ signal: practice.signal, score: 0 });
+        }
       }
     }
     logger.info('Candle evaluated', {
@@ -390,11 +418,11 @@ export class SignalEngine {
     this.emitRanked(candidates);
   }
 
-  private evaluate(
+  private inputFor(
     symbol: string,
     runtime: SymbolRuntime,
     snapshot: IndicatorSnapshot,
-  ) {
+  ): EvaluationInput {
     runtime.candleIndex += 1;
     runtime.machine = transition(runtime.machine, { type: 'CANDLE_CLOSED' });
 
@@ -416,37 +444,34 @@ export class SignalEngine {
         openSectors.add(otherSector);
       }
     }
-    return evaluateStock(
-      {
-        symbol,
-        machineState: runtime.machine.state,
-        snapshot,
-        window: this.contexts.windowFor(symbol, snapshot),
-        levels: runtime.levels,
-        tickSize: this.contexts.tickSize(symbol),
-        newsScore: this.contexts.newsScore(symbol, snapshot.ts),
-        bias: runtime.bias,
-        regime: this.regime,
-        gates: {
-          killSwitch: this.killSwitch,
-          feed: this.feed,
-          tradesToday: this.tradesToday,
-          maxTradesPerDay: this.maxTrades,
-          upcomingEvent: this.deps.events.eventWithin(snapshot.ts, 15, symbol),
-          niftyChange15mPct: this.niftyChange15mPct,
-          niftyShockActive: snapshot.ts.getTime() < this.shockUntil,
-        },
-        sector,
-        openSectors,
-        candlesSinceStopOut:
-          runtime.lastStopOutIndex === undefined
-            ? undefined
-            : runtime.candleIndex - runtime.lastStopOutIndex,
-        newId: this.deps.newId,
-        createdAt: this.deps.clock.now(),
+    return {
+      symbol,
+      machineState: runtime.machine.state,
+      snapshot,
+      window: this.contexts.windowFor(symbol, snapshot),
+      levels: runtime.levels,
+      tickSize: this.contexts.tickSize(symbol),
+      newsScore: this.contexts.newsScore(symbol, snapshot.ts),
+      bias: runtime.bias,
+      regime: this.regime,
+      gates: {
+        killSwitch: this.killSwitch,
+        feed: this.feed,
+        tradesToday: this.tradesToday,
+        maxTradesPerDay: this.maxTrades,
+        upcomingEvent: this.deps.events.eventWithin(snapshot.ts, 15, symbol),
+        niftyChange15mPct: this.niftyChange15mPct,
+        niftyShockActive: snapshot.ts.getTime() < this.shockUntil,
       },
-      this.config,
-    );
+      sector,
+      openSectors,
+      candlesSinceStopOut:
+        runtime.lastStopOutIndex === undefined
+          ? undefined
+          : runtime.candleIndex - runtime.lastStopOutIndex,
+      newId: this.deps.newId,
+      createdAt: this.deps.clock.now(),
+    };
   }
 
   /** Layer 1: recomputed once per 15m candle from the Nifty. */

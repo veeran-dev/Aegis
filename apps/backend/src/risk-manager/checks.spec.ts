@@ -7,7 +7,7 @@ import {
   istTime,
 } from '../../test/factories/risk';
 import type { Position } from '../types/order';
-import type { AccountState } from '../types/risk';
+import type { AccountState, PendingEntry } from '../types/risk';
 import type { Signal } from '../types/signal';
 import {
   RISK_CHECKS,
@@ -65,6 +65,16 @@ const passes = (check: RiskCheck, parts?: Parameters<typeof input>[0]) =>
 
 const open = (symbol: string, id = symbol): Position =>
   ({ id, symbol, signalId: `s-${id}` } as Position);
+
+const waiting = (symbol: string): PendingEntry => ({
+  signalId: 'p',
+  symbol,
+  side: 'BUY',
+  quantity: 10,
+  entry: 100,
+  stopLoss: 99,
+  expiresAt: istTime('10:35:00'),
+});
 
 describe('risk checks (baseline)', () => {
   it('a healthy BUY signal passes every check', () => {
@@ -124,9 +134,8 @@ describe('MAX_TRADES_DAY / MAX_OPEN_POSITIONS / ONE_POSITION_PER_SYMBOL', () => 
     'MAX_TRADES_DAY: %s trades + %s pending -> passed=%s',
     (tradesToday, pending, expected) => {
       const pendingEntries = Array.from({ length: pending }, (_, i) => ({
+        ...waiting(`NSE:P${i}`),
         signalId: `p${i}`,
-        symbol: `NSE:P${i}`,
-        expiresAt: istTime('10:35:00'),
       }));
 
       expect(
@@ -150,9 +159,7 @@ describe('MAX_TRADES_DAY / MAX_OPEN_POSITIONS / ONE_POSITION_PER_SYMBOL', () => 
       passes(maxOpenPositions, {
         account: {
           openPositions: [open('NSE:A')],
-          pending: [
-            { signalId: 'p', symbol: 'NSE:B', expiresAt: istTime('10:35:00') },
-          ],
+          pending: [waiting('NSE:B')],
         },
       }),
     ).toBe(false);
@@ -161,7 +168,11 @@ describe('MAX_TRADES_DAY / MAX_OPEN_POSITIONS / ONE_POSITION_PER_SYMBOL', () => 
   it('SECTOR_LIMIT rejects while another stock of the sector is open or pending', () => {
     expect(passes(oneSectorPosition)).toBe(true);
     expect(
-      passes(oneSectorPosition, { market: { sectorHeldBy: 'NSE:INFY' } }),
+      passes(oneSectorPosition, {
+        market: {
+          relatedHolding: { symbol: 'NSE:INFY', reason: 'same sector (IT)' },
+        },
+      }),
     ).toBe(false);
   });
 
@@ -174,13 +185,7 @@ describe('MAX_TRADES_DAY / MAX_OPEN_POSITIONS / ONE_POSITION_PER_SYMBOL', () => 
     expect(
       passes(onePositionPerSymbol, {
         account: {
-          pending: [
-            {
-              signalId: 'p',
-              symbol: 'NSE:TCS',
-              expiresAt: istTime('10:35:00'),
-            },
-          ],
+          pending: [waiting('NSE:TCS')],
         },
       }),
     ).toBe(false);

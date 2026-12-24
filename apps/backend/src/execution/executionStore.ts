@@ -38,6 +38,7 @@ export class PgExecutionStore implements SignalTagStore, OpenPositionReader {
     const result = await this.pool.query<{
       id: string;
       signal_id: string;
+      setup: Position['setup'] | null;
       symbol: string;
       side: Position['side'];
       state: Position['state'];
@@ -49,15 +50,19 @@ export class PgExecutionStore implements SignalTagStore, OpenPositionReader {
       realized_pnl: string;
       opened_at: Date;
     }>(
-      `SELECT id, signal_id, symbol, side, state, quantity, entry_price,
-              stop_loss, t1, t2, realized_pnl, opened_at
-       FROM positions WHERE mode = $1 AND closed_at IS NULL
-         AND state IN ('ENTRY_PENDING', 'OPEN_FULL', 'OPEN_HALF_BE')`,
+      `SELECT p.id, p.signal_id, s.setup, p.symbol, p.side, p.state,
+              p.quantity, p.entry_price, p.stop_loss, p.t1, p.t2,
+              p.realized_pnl, p.opened_at
+       FROM positions p
+       LEFT JOIN signals s ON s.id = p.signal_id AND s.mode = p.mode
+       WHERE p.mode = $1 AND p.closed_at IS NULL
+         AND p.state IN ('ENTRY_PENDING', 'OPEN_FULL', 'OPEN_HALF_BE')`,
       [this.mode],
     );
     return result.rows.map((row) => ({
       id: row.id,
       signalId: row.signal_id,
+      ...(row.setup ? { setup: row.setup } : {}),
       symbol: row.symbol,
       side: row.side,
       state: row.state,

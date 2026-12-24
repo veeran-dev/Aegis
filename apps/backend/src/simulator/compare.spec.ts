@@ -48,6 +48,7 @@ function report(positions: Position[]): SimReport {
     ],
     riskDecisions: [{ approved: true }, { approved: false }],
     positions,
+    orders: [],
   } as unknown as SimReport;
 }
 
@@ -114,7 +115,7 @@ describe('compare', () => {
     expect(trade.netPnl).toBeLessThan(-400);
   });
 
-  it('counts only closed positions as trades, and cancelled entries as unfilled', () => {
+  it('counts only closed positions as trades', () => {
     const day = dayResult(
       DATE,
       6,
@@ -126,7 +127,6 @@ describe('compare', () => {
       undefined,
     );
     expect(day.trades).toHaveLength(1);
-    expect(day.unfilled).toBe(1);
     expect(day.approved).toBe(1);
     expect(day.signals).toBe(1);
   });
@@ -164,5 +164,23 @@ describe('compare', () => {
     expect(formatTotals([{ label: 'baseline', totals: t }])).not.toContain(
       'NaN',
     );
+  });
+});
+
+describe('unfilled entries', () => {
+  it('counts each entry order that ended without a fill once', () => {
+    const order = (id: string, kind: string, status: string, filledQty = 0) =>
+      ({ id, kind, status, filledQty } as unknown as SimReport['orders'][0]);
+    const orders = [
+      order('a', 'ENTRY', 'OPEN'),
+      order('a', 'ENTRY', 'CANCELLED'),
+      order('b', 'ENTRY', 'CANCELLED', 5),
+      order('c', 'ENTRY', 'COMPLETE', 10),
+      order('d', 'STOP', 'CANCELLED'),
+    ];
+
+    expect(
+      dayResult(DATE, 1, { ...report([]), orders }, undefined).unfilled,
+    ).toBe(1);
   });
 });
