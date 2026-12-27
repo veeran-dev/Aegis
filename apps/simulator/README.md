@@ -1,6 +1,15 @@
 # Trading simulator UI
 
-Replays one recorded day (ticks from `market_ticks`) through the whole trading pipeline, with pause, resume,
+Two tabs:
+
+- **Test a setup:** change switches and settings, run them over one or more days next to the current rules, and see
+  the profit after charges, the trades and what stopped the rest.
+- **Watch a day:** one day step by step, with the live log.
+
+Days come from recorded ticks (`market_ticks`) or from downloaded 1-minute candles (`npm run sim:download`). How to use
+it: "Simulator" in `docs/user-manual.md`.
+
+Every run goes through the whole trading pipeline, with pause, resume,
 step and speed controls, a live log, the decision funnel, near misses and what-if rule overrides.
 
 ```bash

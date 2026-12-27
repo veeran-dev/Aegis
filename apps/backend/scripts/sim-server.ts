@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { createReadStream, existsSync } from 'node:fs';
+import { createReadStream, existsSync, readdirSync, statSync } from 'node:fs';
 import {
   createServer,
   type IncomingMessage,
@@ -8,9 +8,12 @@ import {
 import { join, resolve } from 'node:path';
 import { Pool } from 'pg';
 import { formatIst } from '../src/clock/ist';
+import { riskConfig } from '../src/config/risk';
 import { simulatorConfig, type SimSpeed } from '../src/config/simulator';
 import { createAppLogger, type LogFields } from '../src/logger/appLogger';
-import { listSimDays, loadSimDay } from '../src/simulator/dbDayLoader';
+import { CandleDays, readCandleFolder } from '../src/simulator/candleDays';
+import { recordedDays, type DaySource } from '../src/simulator/daySource';
+import type { SimDayOption } from '../src/simulator/dbDayLoader';
 import { funnelBreak } from '../src/simulator/observer';
 import {
   buildRunRules,
@@ -18,10 +21,17 @@ import {
   RULE_EXPERIMENTS,
   RuleOverrideError,
 } from '../src/simulator/ruleOverrides';
+import { loadAllRunConfigs } from '../src/simulator/runConfigs';
+import { settingsForScreen } from '../src/simulator/settingsCatalog';
+import {
+  parseSetupTest,
+  SetupTester,
+  type SetupTestState,
+} from '../src/simulator/setupTest';
 import { SimRunner, type SimState } from '../src/simulator/simRunner';
 
-// Simulator: replays one recorded day through the whole trading pipeline in
-// memory (PaperBroker, no broker, no DB writes) and serves a control API +
+// Simulator: replays recorded or downloaded days through the whole trading
+// pipeline in memory (PaperBroker, no broker, no DB writes) and serves a control API +
 // live log stream for apps/simulator.
 //
 //   npm run sim                                   # server on 127.0.0.1:3100
@@ -65,6 +75,54 @@ function safeName(value: string): string {
   return value.replace(/[^A-Za-z0-9_-]+/g, '_');
 }
 
+type SourceName = 'recorded' | 'candles';
+type Sources = Record<SourceName, () => DaySource>;
+
+/** The candle folder, read again only when its files change. */
+function candleDays(): () => CandleDays {
+  const directory = resolve(simulatorConfig.candleDir);
+  let cached: { key: string; days: CandleDays } | undefined;
+  return () => {
+    const key = existsSync(directory)
+      ? readdirSync(directory)
+          .sort()
+          .map((name) => {
+            const { mtimeMs, size } = statSync(join(directory, name));
+            return `${name}:${mtimeMs}:${size}`;
+          })
+          .join('|')
+      : '';
+    if (cached?.key !== key) {
+      cached = { key, days: new CandleDays(readCandleFolder(directory)) };
+    }
+    return cached.days;
+  };
+}
+
+function daySources(pool: Pool): Sources {
+  const recorded = recordedDays(pool);
+  return { recorded: () => recorded, candles: candleDays() };
+}
+
+function pickSource(sources: Sources, name: unknown): DaySource {
+  if (name === undefined || name === 'recorded') return sources.recorded();
+  if (name === 'candles') return sources.candles();
+  throw new RuleOverrideError(`Unknown data source ${String(name)}`);
+}
+
+/** A source that cannot be read must not hide the other one. */
+async function listDays(
+  source: () => DaySource,
+): Promise<{ days: SimDayOption[]; error?: string }> {
+  try {
+    return { days: await source().list() };
+  } catch (error) {
+    // A refused database connection has an empty message and only a code.
+    const { message, code } = error as { message?: string; code?: string };
+    return { days: [], error: message || code || 'Could not be read' };
+  }
+}
+
 class Session {
   runner?: SimRunner;
   logFile?: string;
@@ -73,6 +131,7 @@ class Session {
   private pendingLogs: LogLine[] = [];
   private readonly clients = new Set<ServerResponse>();
   private lastState?: SimState;
+  readonly tester = new SetupTester((state) => this.onTest(state));
   private reportDirty = false;
 
   constructor() {
@@ -126,6 +185,22 @@ class Session {
     if (this.lastState) this.send(res, 'state', this.lastState);
     if (this.runner) this.send(res, 'report', this.reportPayload());
     this.send(res, 'logs', this.lines.slice(-MAX_LOG_BATCH));
+    this.send(res, 'test', this.tester.state());
+  }
+
+  /** A replay or a setup test is using the simulator. */
+  get busy(): boolean {
+    const status = this.runner?.state().status;
+    return (
+      this.tester.running ||
+      status === 'running' ||
+      status === 'paused' ||
+      status === 'starting'
+    );
+  }
+
+  private onTest(state: SetupTestState): void {
+    this.broadcast('test', state);
   }
 
   onState(state: SimState): void {
@@ -175,13 +250,15 @@ interface StartRequest {
   date: string;
   symbols: string[];
   speed?: SimSpeed;
+  /** Default: recorded ticks. */
+  source?: SourceName;
   overrides?: Record<string, unknown>;
   /** Named experiments (RULE_EXPERIMENTS), applied before the overrides. */
   experiments?: unknown[];
 }
 
 async function startRun(
-  pool: Pool,
+  sources: Sources,
   session: Session,
   request: StartRequest,
   options: { consoleLevel: string; startPaused?: boolean },
@@ -202,9 +279,10 @@ async function startRun(
     request.experiments ?? [],
     request.overrides ?? {},
   );
-  const data = await loadSimDay(pool, request.date, request.symbols);
+  const source = pickSource(sources, request.source);
+  const data = await source.load(request.date, request.symbols);
   if (data.ticks.length === 0) {
-    throw new RuleOverrideError(`No recorded ticks on ${request.date}`);
+    throw new RuleOverrideError(`No data on ${request.date}`);
   }
   const logFile = resolve(
     simulatorConfig.logDir,
@@ -217,6 +295,7 @@ async function startRun(
   const runner = new SimRunner({
     data,
     speed: request.speed ?? 'max',
+    ...(source.config ? { config: source.config } : {}),
     ...(applied.length > 0 ? { rulesConfig: config, whatIf: applied } : {}),
     createLogger: (clock) =>
       createAppLogger({
@@ -257,7 +336,7 @@ function json(res: ServerResponse, status: number, body: unknown): void {
 }
 
 async function serve(): Promise<void> {
-  const pool = readOnlyPool();
+  const sources = daySources(readOnlyPool());
   const session = new Session();
 
   const server = createServer((req, res) => {
@@ -268,9 +347,32 @@ async function serve(): Promise<void> {
       try {
         if (req.method === 'GET' && path === '/sim/options') {
           return json(res, 200, {
-            days: await listSimDays(pool),
+            recorded: await listDays(sources.recorded),
+            candles: await listDays(sources.candles),
             speeds: SPEEDS,
             rules: overridableRules(),
+            settings: settingsForScreen(),
+            configs: loadAllRunConfigs().map(
+              ({ name, description, experiments, overrides }) => ({
+                name,
+                description: description ?? '',
+                experiments,
+                overrides,
+              }),
+            ),
+            // Shown for information; nothing here can change them.
+            risk: {
+              capital: riskConfig.capital,
+              riskPerTradePct: riskConfig.riskPerTradePct,
+              maxPositionValuePct: riskConfig.maxPositionValuePct,
+              maxOpenPositions: riskConfig.maxOpenPositions,
+              maxTradesPerDay: riskConfig.maxTradesPerDay,
+              dailyLossLimitPct: riskConfig.dailyLossLimitPct,
+              minStopDistancePct: riskConfig.minStopDistancePct,
+              maxStopDistancePct: riskConfig.maxStopDistancePct,
+              minRewardRisk: riskConfig.minRewardRisk,
+              maxCostToRiskR: riskConfig.maxCostToRiskR,
+            },
             experiments: Object.entries(RULE_EXPERIMENTS).map(([name, e]) => ({
               name,
               description: e.description,
@@ -308,22 +410,33 @@ async function serve(): Promise<void> {
           return;
         }
         if (req.method === 'POST' && path === '/sim/start') {
-          const status = runner?.state().status;
-          if (
-            status === 'running' ||
-            status === 'paused' ||
-            status === 'starting'
-          ) {
+          if (session.busy) {
             return json(res, 409, {
               error: 'A simulation is already running; stop it first',
             });
           }
           const body = (await readJson(req)) as unknown as StartRequest;
-          await startRun(pool, session, body, { consoleLevel: 'info' });
+          await startRun(sources, session, body, { consoleLevel: 'info' });
           return json(res, 200, {
             state: session.runner?.state(),
             logFile: session.logFile,
           });
+        }
+        if (req.method === 'POST' && path === '/sim/test') {
+          if (session.busy) {
+            return json(res, 409, {
+              error: 'A simulation is already running; stop it first',
+            });
+          }
+          const body = await readJson(req);
+          const request = parseSetupTest(body);
+          const source = pickSource(sources, body.source);
+          void session.tester.run(source, request);
+          return json(res, 200, { state: session.tester.state() });
+        }
+        if (req.method === 'POST' && path === '/sim/test/stop') {
+          session.tester.stop();
+          return json(res, 200, { state: session.tester.state() });
         }
         if (req.method === 'POST' && runner) {
           if (path === '/sim/pause') runner.pause();
@@ -368,7 +481,7 @@ async function headless(args: Map<string, string[]>): Promise<void> {
   }
   try {
     const { done } = await startRun(
-      pool,
+      daySources(pool),
       session,
       {
         date: args.get('date')?.[0] ?? '',

@@ -1,0 +1,567 @@
+diff --git a/apps/backend/data-ref/asm-gsm.json b/apps/backend/data-ref/asm-gsm.json
+index c649b7e..ecceff8 100644
+--- a/apps/backend/data-ref/asm-gsm.json
++++ b/apps/backend/data-ref/asm-gsm.json
+@@ -1,4 +1,234 @@
+ {
+-  "asOf": "1970-01-01",
+-  "symbols": []
++  "asOf": "2026-12-23",
++  "symbols": [
++    "NSE:AAATECH",
++    "NSE:AAREYDRUGS",
++    "NSE:AASTHA",
++    "NSE:AATMAJ",
++    "NSE:ACSTECH",
++    "NSE:AGSTRA",
++    "NSE:AHCL",
++    "NSE:AKI",
++    "NSE:ALPINETEX",
++    "NSE:ANKITMETAL",
++    "NSE:AQYLON",
++    "NSE:ARSHIYA",
++    "NSE:ATHERENERG",
++    "NSE:AVADHSUGAR",
++    "NSE:AVALON",
++    "NSE:AVATAR",
++    "NSE:BAJAJHCARE",
++    "NSE:BALKRISHNA",
++    "NSE:BHAGERIA",
++    "NSE:BIRLACABLE",
++    "NSE:BLAL",
++    "NSE:BLISSGVS",
++    "NSE:BLUECHIP",
++    "NSE:BLUECOAST",
++    "NSE:BLUEPEBBLE",
++    "NSE:BNAGROCHEM",
++    "NSE:BODALCHEM",
++    "NSE:BPLPHARMA",
++    "NSE:BURNPUR",
++    "NSE:CBAZAAR",
++    "NSE:CELEBRITY",
++    "NSE:CMICABLES",
++    "NSE:COOLCAPS",
++    "NSE:CUPID",
++    "NSE:CURAA",
++    "NSE:DAVANGERE",
++    "NSE:DCMFINSERV",
++    "NSE:DEVX",
++    "NSE:DHRUV",
++    "NSE:DHTL",
++    "NSE:DIGJAMLMTD",
++    "NSE:DIVYADHAN",
++    "NSE:DNAMEDIA",
++    "NSE:DSKULKARNI",
++    "NSE:E2E",
++    "NSE:EBGNG",
++    "NSE:EBIX",
++    "NSE:EDUCOMP",
++    "NSE:ELITECON",
++    "NSE:EMAMIREAL",
++    "NSE:EMPOWER",
++    "NSE:EMUDHRA",
++    "NSE:EQUIPPP",
++    "NSE:EUROTEXIND",
++    "NSE:FEL",
++    "NSE:FELDVR",
++    "NSE:FILATEX",
++    "NSE:FLEXITUFF",
++    "NSE:FLFL",
++    "NSE:FROG",
++    "NSE:GCSL",
++    "NSE:GENSOL",
++    "NSE:GLFL",
++    "NSE:GLOBALE",
++    "NSE:GOLDENTOBC",
++    "NSE:GOLDTECH",
++    "NSE:GRANDOAK",
++    "NSE:GREAVESCOT",
++    "NSE:GSTL",
++    "NSE:GTECJAINX",
++    "NSE:GVKPIL",
++    "NSE:HCL-INSYS",
++    "NSE:HFCL",
++    "NSE:HIGREEN",
++    "NSE:HLEGLAS",
++    "NSE:HMAAGRO",
++    "NSE:HMT",
++    "NSE:HOMESFY",
++    "NSE:HUBTOWN",
++    "NSE:ICIL",
++    "NSE:IL&FSTRANS",
++    "NSE:INDORAMA",
++    "NSE:INDSWFTLAB",
++    "NSE:INFOMEDIA",
++    "NSE:INTENTECH",
++    "NSE:ITALIANE",
++    "NSE:JAINIK",
++    "NSE:JALAN",
++    "NSE:JKIPL",
++    "NSE:JSWHL",
++    "NSE:KABRAEXTRU",
++    "NSE:KANORICHEM",
++    "NSE:KAPSTON",
++    "NSE:KEEPLEARN",
++    "NSE:KITEX",
++    "NSE:KREBSBIO",
++    "NSE:LAKPRE",
++    "NSE:LAXMICOT",
++    "NSE:LCCINFOTEC",
++    "NSE:LIBERTSHOE",
++    "NSE:MANAKALUCO",
++    "NSE:MANAKSTEEL",
++    "NSE:MANILAM",
++    "NSE:MANINDS",
++    "NSE:MCCHRLS-B",
++    "NSE:MEDICO",
++    "NSE:MEGATHERM",
++    "NSE:MENONBE",
++    "NSE:MEP",
++    "NSE:MILKYMIST",
++    "NSE:MINALIND",
++    "NSE:MIRZAINT",
++    "NSE:MODISONLTD",
++    "NSE:MODTHREAD",
++    "NSE:MORARJEE",
++    "NSE:MOREPENLAB",
++    "NSE:MTARTECH",
++    "NSE:NAGAFERT",
++    "NSE:NAMOEWASTE",
++    "NSE:NEELAM",
++    "NSE:NELCAST",
++    "NSE:NEOGEN",
++    "NSE:NEWJAISA",
++    "NSE:NEXTMEDIA",
++    "NSE:NIMBSPROJ",
++    "NSE:NINSYS",
++    "NSE:NIRAJISPAT",
++    "NSE:NRL",
++    "NSE:OPTIEMUS",
++    "NSE:ORTEL",
++    "NSE:ORTINGLOBE",
++    "NSE:OWAIS",
++    "NSE:PAISALO",
++    "NSE:PASHUPATI",
++    "NSE:PEARLPOLY",
++    "NSE:PERFECT",
++    "NSE:POLYSIL",
++    "NSE:PRAXIS",
++    "NSE:PREMIER",
++    "NSE:PREMIERPOL",
++    "NSE:PRIMECAB",
++    "NSE:PRIZOR",
++    "NSE:PSRAJ",
++    "NSE:QUICKHEAL",
++    "NSE:QUINTEGRA",
++    "NSE:RADAAN",
++    "NSE:RAJVIR",
++    "NSE:RATNAVEER",
++    "NSE:RAYMOND",
++    "NSE:REGENCERAM",
++    "NSE:RHETAN",
++    "NSE:RHFL",
++    "NSE:RITEZONE",
++    "NSE:RKFAL",
++    "NSE:ROLLT",
++    "NSE:RTL",
++    "NSE:RUBICON",
++    "NSE:RUBYMILLS",
++    "NSE:SAHASRA",
++    "NSE:SAICAPI",
++    "NSE:SAKAR",
++    "NSE:SANWARIA",
++    "NSE:SARTELE",
++    "NSE:SBCL",
++    "NSE:SECURKLOUD",
++    "NSE:SETL",
++    "NSE:SETUINFRA",
++    "NSE:SGMART",
++    "NSE:SHANTI",
++    "NSE:SHANTIGOLD",
++    "NSE:SHILPAMED",
++    "NSE:SHIVAMAUTO",
++    "NSE:SHKSIL",
++    "NSE:SHREESIDHI",
++    "NSE:SHRENIK",
++    "NSE:SHUKRAMED",
++    "NSE:SHYAMTEL",
++    "NSE:SIGMAADV",
++    "NSE:SITINET",
++    "NSE:SKCIL",
++    "NSE:SKP",
++    "NSE:SKYGOLD",
++    "NSE:SKYTECH",
++    "NSE:SLONE",
++    "NSE:SMVD",
++    "NSE:SPECTRUM",
++    "NSE:SPELS",
++    "NSE:SPORTKING",
++    "NSE:SSWL",
++    "NSE:STLNETWORK",
++    "NSE:STLTECH",
++    "NSE:SUDEEPPHRM",
++    "NSE:SUPREMEENG",
++    "NSE:SUPTANERY",
++    "NSE:SUVIDHAA",
++    "NSE:SUYOG",
++    "NSE:SYNCOMF",
++    "NSE:TARAPUR",
++    "NSE:TBZ",
++    "NSE:TCIFINANCE",
++    "NSE:TECHERA",
++    "NSE:TECILCHEM",
++    "NSE:TFCILTD",
++    "NSE:THESL",
++    "NSE:TIJARIA",
++    "NSE:TIPSFILMS",
++    "NSE:TNTELE",
++    "NSE:TOYAMSL",
++    "NSE:TREEHOUSE",
++    "NSE:TURTLEMINT",
++    "NSE:TVVISION",
++    "NSE:UFBL",
++    "NSE:UNIVAFOODS",
++    "NSE:UNIVASTU",
++    "NSE:VASA",
++    "NSE:VEEFIN",
++    "NSE:VELJAN",
++    "NSE:VENUSREM",
++    "NSE:VGL",
++    "NSE:VICTORYEV",
++    "NSE:VIVIDHA",
++    "NSE:WALPAR",
++    "NSE:WELCORP",
++    "NSE:WHEELS",
++    "NSE:WINNY",
++    "NSE:WOL3D",
++    "NSE:WOMANCART",
++    "NSE:YASHO",
++    "NSE:YUDIZ"
++  ]
+ }
+diff --git a/apps/backend/data-ref/events.json b/apps/backend/data-ref/events.json
+index fe51488..9193ca2 100644
+--- a/apps/backend/data-ref/events.json
++++ b/apps/backend/data-ref/events.json
+@@ -1 +1,7 @@
+-[]
++[
++  {
++    "name": "RBI monetary policy",
++    "at": "2027-02-05T10:00:00+05:30",
++    "scope": "ALL"
++  }
++]
+diff --git a/apps/backend/package.json b/apps/backend/package.json
+index e1e0d1f..6c2e815 100644
+--- a/apps/backend/package.json
++++ b/apps/backend/package.json
+@@ -29,6 +29,7 @@
+     "sim:nightly": "ts-node scripts/sim-nightly.ts",
+     "sim:scorecard": "ts-node scripts/sim-scorecard.ts",
+     "scanner:scorecard": "ts-node scripts/scanner-scorecard.ts",
++    "refdata:surveillance": "ts-node scripts/refresh-surveillance.ts",
+     "research:in-play": "ts-node scripts/research-in-play.ts",
+     "research:slippage": "ts-node scripts/research-slippage.ts"
+   },
+diff --git a/apps/backend/scripts/refresh-surveillance.ts b/apps/backend/scripts/refresh-surveillance.ts
+new file mode 100644
+index 0000000..5b45153
+--- /dev/null
++++ b/apps/backend/scripts/refresh-surveillance.ts
+@@ -0,0 +1,36 @@
++import { renameSync, writeFileSync } from 'node:fs';
++import { join } from 'node:path';
++import { istDate } from '../src/clock/ist';
++import {
++  loadReferenceData,
++  REFERENCE_DATA_DIR,
++} from '../src/config/referenceData';
++import { fetchSurveillance } from '../src/reference-data/surveillance';
++
++// Replaces data-ref/asm-gsm.json with NSE's latest ASM/GSM list. Run it each
++// morning before starting Aegis, which reads the file once at start. On any
++// error the old file stays.
++//
++//   npm run refdata:surveillance
++
++async function main(): Promise<void> {
++  const before = loadReferenceData().asmGsm;
++  const latest = await fetchSurveillance(istDate(new Date()));
++  const target = join(REFERENCE_DATA_DIR, 'asm-gsm.json');
++  writeFileSync(`${target}.tmp`, `${JSON.stringify(latest, null, 2)}\n`);
++  renameSync(`${target}.tmp`, target);
++
++  const old = new Set(before.symbols);
++  const now = new Set(latest.symbols);
++  const added = latest.symbols.filter((s) => !old.has(s)).length;
++  const removed = before.symbols.filter((s) => !now.has(s)).length;
++  console.log(
++    `ASM/GSM list of ${latest.asOf}: ${now.size} stocks (${added} added, ${removed} removed since ${before.asOf}).`,
++  );
++}
++
++main().catch((error: unknown) => {
++  console.error(error instanceof Error ? error.message : error);
++  console.error('data-ref/asm-gsm.json was not changed.');
++  process.exitCode = 1;
++});
+diff --git a/apps/backend/src/config/referenceData.spec.ts b/apps/backend/src/config/referenceData.spec.ts
+index 8b2b8a9..3d58f32 100644
+--- a/apps/backend/src/config/referenceData.spec.ts
++++ b/apps/backend/src/config/referenceData.spec.ts
+@@ -52,6 +52,13 @@ describe('reference data loader', () => {
+     expect(Object.keys(shipped.groups).length).toBeGreaterThan(0);
+   });
+ 
++  it('the shipped event and surveillance lists are filled', () => {
++    const shipped = loadReferenceData();
++    expect(shipped.events.length).toBeGreaterThan(0);
++    expect(shipped.asmGsm.symbols.length).toBeGreaterThan(0);
++    expect(shipped.asmGsm.asOf >= '2026-12-23').toBe(true);
++  });
++
+   it('loads and deeply freezes a valid snapshot', () => {
+     const data = loadReferenceData(directory);
+     expect(data.sectors['NSE:TCS']).toBe('IT');
+diff --git a/apps/backend/src/reference-data/surveillance.spec.ts b/apps/backend/src/reference-data/surveillance.spec.ts
+new file mode 100644
+index 0000000..6890447
+--- /dev/null
++++ b/apps/backend/src/reference-data/surveillance.spec.ts
+@@ -0,0 +1,74 @@
++import { fetchSurveillance, parseSurveillance } from './surveillance';
++
++const HEADER =
++  'ScripCode,Symbol,GSM,Long_Term_Additional_Surveillance_Measure (Long Term ASM),' +
++  'Short_Term_Additional_Surveillance_Measure (Short Term ASM),ESM';
++const file = (...rows: string[]) =>
++  [
++    HEADER,
++    ...rows,
++    ...Array.from({ length: 1_000 }, (_, i) => `NA,CLEAN${i},100,100,100,100`),
++  ].join('\r\n');
++
++describe('parseSurveillance', () => {
++  it('lists GSM and ASM stocks, stage 0 included, and nothing else', () => {
++    expect(
++      parseSurveillance(
++        file(
++          'NA,SHORT,100,100,1,100',
++          'NA,GSMZERO,0,100,100,100',
++          'NA,M&M-LONG,100,4,100,100',
++          'NA,ONLYESM,100,100,100,1',
++        ),
++      ),
++    ).toEqual(['NSE:GSMZERO', 'NSE:M&M-LONG', 'NSE:SHORT']);
++  });
++
++  it.each([
++    ['a missing column', file('NA,A,1,100,100,100').replace('GSM', 'X')],
++    ['a cut-off file', `${HEADER}\nNA,A,1,100,100,100`],
++    ['a blank stage', file('NA,A,,100,100,100')],
++    ['a short row', file('NA,A,1,100,100')],
++    ['no listed stock', file()],
++    ['a web page', '<!DOCTYPE html>'],
++  ])('refuses %s', (_, csv) => {
++    expect(() => parseSurveillance(csv)).toThrow('NSE surveillance file');
++  });
++});
++
++describe('fetchSurveillance', () => {
++  const answer = (status: number, body = '') => new Response(body, { status });
++
++  it('goes back over days without a file and keeps the file date', async () => {
++    const get = jest
++      .fn()
++      .mockResolvedValueOnce(answer(404))
++      .mockResolvedValueOnce(answer(404))
++      .mockResolvedValueOnce(answer(200, file('NA,A,1,100,100,100')));
++
++    expect(await fetchSurveillance('2027-01-02', get)).toEqual({
++      asOf: '2026-12-31',
++      symbols: ['NSE:A'],
++    });
++    expect(get.mock.calls.map(([url]) => String(url).slice(-10))).toEqual([
++      '020127.csv',
++      '010127.csv',
++      '311226.csv',
++    ]);
++  });
++
++  it('fails instead of using an older file when NSE refuses', async () => {
++    const refused = jest.fn().mockResolvedValue(answer(403));
++    await expect(fetchSurveillance('2026-12-24', refused)).rejects.toThrow(
++      'HTTP 403',
++    );
++    expect(refused).toHaveBeenCalledTimes(1);
++  });
++
++  it('gives up after ten days without a file', async () => {
++    const none = jest.fn(async () => answer(404));
++    await expect(fetchSurveillance('2026-12-24', none)).rejects.toThrow(
++      'none found',
++    );
++  });
++});
+diff --git a/apps/backend/src/reference-data/surveillance.ts b/apps/backend/src/reference-data/surveillance.ts
+new file mode 100644
+index 0000000..5c1a3bf
+--- /dev/null
++++ b/apps/backend/src/reference-data/surveillance.ts
+@@ -0,0 +1,93 @@
++import { NSE_RSS_HEADERS } from '../shared/rss';
++
++/** NSE's daily surveillance file; "%s" is the date as DDMMYY. */
++const FILE_URL = 'https://nsearchives.nseindia.com/content/cm/REG1_IND%s.csv';
++const FETCH_TIMEOUT_MS = 30_000;
++/** Covers a weekend plus holidays. */
++const LOOKBACK_DAYS = 10;
++/** The file lists every NSE stock (about 3,600); far fewer means it is cut off. */
++const MIN_ROWS = 1_000;
++/** NSE's code for "not under this measure"; 0 is a real stage. */
++const NOT_LISTED = '100';
++const MEASURES = [/^GSM$/, /\(Long Term ASM\)$/, /\(Short Term ASM\)$/];
++const SYMBOL = /^[A-Z0-9&._-]+$/;
++const DAY_MS = 86_400_000;
++
++/** Content of data-ref/asm-gsm.json. */
++export interface SurveillanceList {
++  /** Date of the NSE file, published in the evening for the next session. */
++  asOf: string;
++  symbols: string[];
++}
++
++/**
++ * Stocks under GSM, long-term ASM or short-term ASM. Throws on anything
++ * unexpected: a wrong list must never replace a good one.
++ */
++export function parseSurveillance(csv: string): string[] {
++  const [header, ...rows] = csv
++    .split(/\r?\n/)
++    .filter((line) => line.trim() !== '')
++    .map((line) => line.split(',').map((cell) => cell.trim()));
++  const column = (name: RegExp) => {
++    const at = (header ?? []).findIndex((cell) => name.test(cell));
++    if (at < 0) throw new Error(`NSE surveillance file: no column ${name}`);
++    return at;
++  };
++  const symbolAt = column(/^Symbol$/);
++  const measuresAt = MEASURES.map(column);
++  if (rows.length < MIN_ROWS) {
++    throw new Error(`NSE surveillance file: only ${rows.length} rows`);
++  }
++  const listed = new Set<string>();
++  for (const row of rows) {
++    const symbol = row[symbolAt];
++    const stages = measuresAt.map((at) => row[at]);
++    if (
++      row.length !== header.length ||
++      !SYMBOL.test(symbol) ||
++      stages.some((stage) => !/^\d+$/.test(stage))
++    ) {
++      throw new Error(`NSE surveillance file: invalid row for "${symbol}"`);
++    }
++    if (stages.some((stage) => stage !== NOT_LISTED)) {
++      listed.add(`NSE:${symbol}`);
++    }
++  }
++  if (listed.size === 0) {
++    throw new Error('NSE surveillance file: no stock is listed');
++  }
++  return [...listed].sort();
++}
++
++/** Newest file up to `today` (IST date); days without one are skipped. */
++export async function fetchSurveillance(
++  today: string,
++  get: typeof fetch = fetch,
++): Promise<SurveillanceList> {
++  for (let back = 0; back <= LOOKBACK_DAYS; back += 1) {
++    const asOf = new Date(Date.parse(`${today}T00:00:00Z`) - back * DAY_MS)
++      .toISOString()
++      .slice(0, 10);
++    const [year, month, day] = asOf.split('-');
++    const response = await get(
++      FILE_URL.replace('%s', `${day}${month}${year.slice(2)}`),
++      {
++        headers: { ...NSE_RSS_HEADERS, accept: 'text/csv, */*;q=0.8' },
++        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
++      },
++    );
++    if (response.status === 404) {
++      await response.body?.cancel();
++      continue;
++    }
++    if (!response.ok) {
++      await response.body?.cancel();
++      throw new Error(`NSE surveillance file: HTTP ${response.status}`);
++    }
++    return { asOf, symbols: parseSurveillance(await response.text()) };
++  }
++  throw new Error(
++    `NSE surveillance file: none found in the ${LOOKBACK_DAYS} days to ${today}`,
++  );
++}
+diff --git a/docs/user-manual.md b/docs/user-manual.md
+index 41f1b17..ae7fc82 100644
+--- a/docs/user-manual.md
++++ b/docs/user-manual.md
+@@ -145,16 +145,22 @@ Invalid or missing files prevent the enabled pipeline from starting.
+   even across sectors, so the scanner picks at most `maxPerGroup` of them. The
+   shipped file lists the Adani group's Nifty 100 stocks.
+ - `events.json` is an array such as
+-  `[{"name":"RBI policy","at":"2026-12-17T10:00:00+05:30","scope":"ALL"}]`.
+-  Enter RBI MPC and Union Budget dates from official calendars, and watchlist
+-  results dates from the NSE calendar. Use the `+05:30` offset. `ALL` (also the
+-  default when scope is omitted) pauses all symbols; `NSE:SYMBOL` pauses only
+-  that symbol. G7 applies in the 15 minutes up to and including the event.
+-- `asm-gsm.json` contains, for example,
+-  `{"asOf":"2026-12-17","symbols":["NSE:EXAMPLE"]}`. Refresh it from the
+-  official NSE ASM/GSM surveillance lists each morning; `asOf` is the IST date
+-  of the list. The shipped empty list and old date are placeholders, not a
+-  statement that no securities are restricted.
++  `[{"name":"RBI policy","at":"2027-02-05T10:00:00+05:30","scope":"ALL"}]`.
++  Use the `+05:30` offset. `ALL` (also the default when scope is omitted)
++  pauses all symbols; `NSE:SYMBOL` pauses only that symbol. G7 blocks new
++  entries in the 15 minutes up to and including the event, not after it.
++  - Checked on 2026-12-24. It holds the last RBI policy date of 2026-27, from
++    the [RBI schedule](https://www.rbi.org.in/Scripts/BS_PressReleaseDisplay.aspx?prid=62422);
++    the schedule gives no time, 10:00 is RBI's usual one.
++  - **Add yourself:** the Union Budget (usually 1 February, 11:00) once
++    Parliament's dates are official, and the 2027-28 RBI dates, which RBI
++    publishes around the end of March.
++- `asm-gsm.json` holds the stocks under NSE surveillance (GSM, long-term and
++  short-term ASM); the risk manager rejects them. The list changes almost
++  daily, so refresh it **each morning before starting Aegis**, which reads it
++  once at start: `npm run refdata:surveillance`. It downloads NSE's daily
++  surveillance file; `asOf` is the date of that file, published in the evening
++  for the next session. If the download fails, the old list stays.
+ 
+ - `ind_nifty100list.csv` is NSE's **Nifty 100 constituents file**, used by the
+   stock scanner (section 5.5). Download it from niftyindices.com (Indices →
+@@ -181,6 +187,7 @@ complete exchange calendar.
+ 2. Start the backend:
+    ```bash
+    cd apps/backend
++   npm run refdata:surveillance             # latest ASM/GSM list
+    npm run build && npm run start:prod      # or: npm run start:dev
+    ```
+    It listens on `http://127.0.0.1:3000`.
+@@ -551,6 +558,7 @@ Run npm commands in `apps/backend`.
+ | `npm run sim:scorecard -- ...`            | Running totals per config (11)         |
+ | `npm run scanner:scorecard -- ...`        | Check the scanner's picks (5.5)        |
+ | `npm run news:eval`                       | Measure news-scoring accuracy          |
++| `npm run refdata:surveillance`            | Refresh the ASM/GSM list (section 4)   |
+ | `npm run research:in-play`                | Test plan 1, stop Aegis first          |
+ | `npm run research:slippage`               | Test plan 2, reads recorded ticks      |
+ 
+@@ -576,7 +584,7 @@ Key database tables: `market_ticks`, `candles`, `indicator_snapshots`, `levels_d
+ | Trading day fails with `column "short_id" does not exist` | Apply pending migrations with `npm run migrate` from `apps/backend`; migration 008 adds the persisted broker-tag mapping. The next feed connection retries day startup. A restart loses the in-memory paper order book                                                                                                                                                                                                                                       |
+ | "History load failed" for a symbol                        | The log and alert include Kite's error message and error type when supplied. Check the historical data subscription, session and connection; do not assume the symbol is invalid                                                                                                                                                                                                                                                                             |
+ | "Announcement fetch failed"                               | NSE polling failed, not trading startup or the LLM call. With the default RSS source the reason starts `NSE announcements RSS`; with `NSE_API`, `NSE session request` (homepage cookie) or `NSE announcements request` (API). Each times out after `newsConfig.fetchTimeoutMs` (15 seconds) and retries on the next 150-second poll. After 3 failures in a row a "News feed down" alert is raised. Missing news does not mean no adverse announcements exist |
+-| ASM/GSM `asOf 1970-01-01` or no ALL-scope event warning   | Reference data still contains placeholders. Maintain `data-ref/asm-gsm.json` from official surveillance lists and `data-ref/events.json` from verified calendars; do not invent dates or events just to silence warnings                                                                                                                                                                                                                                     |
++| ASM/GSM `asOf 1970-01-01` or no ALL-scope event warning   | The surveillance list is old: run `npm run refdata:surveillance` and restart. The event warning is normal when none is near; maintain `data-ref/events.json` from verified calendars; do not invent dates or events just to silence warnings                                                                                                                                                                                                                 |
+ | Kite stream heartbeat timed out                           | No WebSocket message arrived for over 30 seconds. The stream reconnects automatically; check the connection and market-data status if it repeats. This is separate from database migration failures                                                                                                                                                                                                                                                          |
+ | Backend fails at start with "Invalid environment"         | A required variable is missing or invalid (for example `DATABASE_URL`). The message names the variable, never its value                                                                                                                                                                                                                                                                                                                                      |
+ | "Only TRADING_MODE=paper is supported"                    | You set another mode. Use `paper`                                                                                                                                                                                                                                                                                                                                                                                                                            |

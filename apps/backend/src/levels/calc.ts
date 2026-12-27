@@ -161,6 +161,7 @@ function baseLevels(s: LevelsSnapshot): number[] {
 export function buildLevelsSnapshot(
   input: LevelsInput,
   config: MarketConfig = marketConfig,
+  cpr: RulesConfig['cpr'] = rules.cpr,
 ): LevelsSnapshot {
   const { daily } = input;
   const { minDailyCandles, swingSpan, zoneMergeAtrFraction } = config.levels;
@@ -200,7 +201,7 @@ export function buildLevelsSnapshot(
     atr5: input.atr5,
     dailyEma20: ema.last,
     dailyTrend: dailyTrendOf(previous.close, ema),
-    dayType: dayTypeFromCpr(pivots.cprWidthPct),
+    dayType: dayTypeFromCpr(pivots.cprWidthPct, cpr),
     zones: [],
   };
   return {

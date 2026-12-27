@@ -3,8 +3,8 @@ import { instrumentConfig } from '../config/instruments';
 import type { RulesConfig } from '../config/rules';
 import { createAppLogger } from '../logger/appLogger';
 import { dayResult, type DayResult } from './compare';
-import { listSimDays, loadSimDay } from './dbDayLoader';
-import { funnelBreak } from './observer';
+import { recordedDays, type DaySource } from './daySource';
+import { funnelBreak, type SimReport } from './observer';
 import type { RuleOverride } from './ruleOverrides';
 import { SimRunner } from './simRunner';
 
@@ -22,6 +22,14 @@ export interface CompareOptions {
   /** Only these stocks; default every stock with recorded ticks that day. */
   symbols?: ReadonlySet<string>;
   onProgress?: (line: string) => void;
+  /** The full report of each finished run, for a deeper analysis. */
+  onReport?: (label: string, date: string, report: SimReport) => void;
+  /** Called before each day with how many are done and how many there are. */
+  onDay?: (date: string, done: number, total: number) => void;
+  /** Hands over the running simulation, so it can be stopped. */
+  onRunner?: (runner: SimRunner) => void;
+  /** Checked between runs; true ends the comparison early. */
+  stopped?: () => boolean;
 }
 
 export interface CompareResult {
@@ -56,15 +64,22 @@ function quietLogger(problems: string[]) {
  * Replays each recorded day once per rule set through the full simulated
  * pipeline, all in memory. Only SELECTs: pass a read-only pool if you can.
  */
-export async function compareRuleSets(
+export const compareRuleSets = (
   pool: Pool,
+  sets: readonly RuleSet[],
+  options: CompareOptions = {},
+): Promise<CompareResult> => compareDays(recordedDays(pool), sets, options);
+
+/** Same, for any source of days. A day counts only when every set finished. */
+export async function compareDays(
+  source: DaySource,
   sets: readonly RuleSet[],
   options: CompareOptions = {},
 ): Promise<CompareResult> {
   const progress = options.onProgress ?? (() => undefined);
   const results = new Map<string, DayResult[]>(sets.map((s) => [s.label, []]));
   const problems: string[] = [];
-  const days = (await listSimDays(pool))
+  const days = (await source.list())
     .filter((d) => (options.from ? d.date >= options.from : true))
     .filter((d) => (options.to ? d.date <= options.to : true))
     .filter((d) =>
@@ -72,7 +87,9 @@ export async function compareRuleSets(
     )
     .sort((a, b) => a.date.localeCompare(b.date));
   const ran: string[] = [];
-  for (const day of days) {
+  for (const [index, day] of days.entries()) {
+    if (options.stopped?.()) break;
+    options.onDay?.(day.date, index, days.length);
     const stocks = day.instruments
       .map((i) => i.symbol)
       .filter((s) => s !== instrumentConfig.indexSymbol)
@@ -86,28 +103,38 @@ export async function compareRuleSets(
       );
       continue;
     }
-    const data = await loadSimDay(pool, day.date, stocks);
+    const data = await source.load(day.date, stocks);
     progress(
       `${day.date}: ${stocks.length} stocks, ${data.ticks.length} ticks`,
     );
-    ran.push(day.date);
+    const finished: Array<() => void> = [];
     for (const set of sets) {
       const runner = new SimRunner({
         data,
         speed: 'max',
+        ...(source.config ? { config: source.config } : {}),
         ...(set.config ? { rulesConfig: set.config, whatIf: set.applied } : {}),
         createLogger: () => quietLogger(problems),
         wait: async () => undefined,
         yieldToHost: () => new Promise((done) => setImmediate(done)),
       });
+      options.onRunner?.(runner);
       const report = await runner.run();
+      if (options.stopped?.()) break;
+      const { status, error } = runner.state();
+      if (status === 'error' && options.onReport) {
+        throw new Error(`${day.date}: ${error ?? 'the simulation failed'}`);
+      }
       const result = dayResult(
         day.date,
         stocks.length,
         report,
         funnelBreak(report.funnel),
       );
-      results.get(set.label)?.push(result);
+      finished.push(() => {
+        results.get(set.label)?.push(result);
+        options.onReport?.(set.label, day.date, report);
+      });
       progress(
         `  ${set.label.padEnd(26)} signals ${result.signals}, trades ${
           result.trades.length
@@ -117,6 +144,9 @@ export async function compareRuleSets(
             .toFixed(2)}`,
       );
     }
+    if (finished.length < sets.length) break;
+    ran.push(day.date);
+    for (const keep of finished) keep();
   }
   return { results, problems, days: ran };
 }

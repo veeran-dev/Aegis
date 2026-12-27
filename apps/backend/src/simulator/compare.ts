@@ -17,6 +17,11 @@ export interface TradeResult {
   netPnl: number;
   /** Net P&L in units of the initial risk (|entry - stop| x quantity). */
   r: number;
+  /** IST times, HH:MM. */
+  entryTime?: string;
+  exitTime?: string;
+  /** The stop the signal started with. */
+  initialStop?: number;
 }
 
 /** A signal the risk manager refused, with the checks it failed. */
@@ -62,6 +67,7 @@ export interface RunTotals {
   maxDrawdown: number;
 }
 
+const hhmm = (date: Date): string => formatIst(date).slice(11, 16);
 const round2 = (value: number): number => Math.round(value * 100) / 100;
 
 /**
@@ -99,6 +105,9 @@ export function tradeResults(date: string, report: SimReport): TradeResult[] {
         charges,
         netPnl,
         r: risk > 0 ? round2(netPnl / risk) : 0,
+        entryTime: hhmm(p.openedAt),
+        ...(p.closedAt ? { exitTime: hhmm(p.closedAt) } : {}),
+        ...(signal ? { initialStop: signal.stopLoss } : {}),
       };
     });
 }
@@ -113,7 +122,7 @@ function rejectedSignals(report: SimReport): RejectedSignal[] {
     );
     return [
       {
-        time: formatIst(s.createdAt).slice(11, 16),
+        time: hhmm(s.createdAt),
         symbol: s.symbol,
         side: s.side,
         setup: s.setup,

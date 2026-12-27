@@ -89,7 +89,8 @@ sectors and the event calendar are static config (`config/instruments.ts`).
 ## Risk manager (M4)
 - **All checks always run**; a rejection lists every failed check, and `QTY_POSITIVE` is the last one.
   Checks: KILL_SWITCH, DAILY_LOSS_LIMIT, MAX_TRADES_DAY, MAX_OPEN_POSITIONS, ONE_POSITION_PER_SYMBOL,
-  SECTOR_LIMIT (open or pending; the engine's F6 cannot see two signals of one candle),
+  SECTOR_LIMIT (open or pending, same sector or business group, unknown sector = related; the engine's
+  F6 cannot see two signals of one candle), CAPITAL_AVAILABLE and TOTAL_OPEN_RISK (`portfolio.ts`),
   LOSS_STREAK, TIME_WINDOW, STOP_LOSS_PRESENT, MIN/MAX_STOP_DISTANCE, MIN_REWARD_RISK, COST_TO_RISK, RISK_PER_TRADE,
   MAX_POSITION_VALUE, MARGIN_AVAILABLE, PRICE_SANITY, SPREAD_CHECK, DEPTH_CHECK, CIRCUIT_CHECK,
   ASM_GSM, HIGH_IMPACT_NEWS, SIGNAL_FRESH, COOLDOWN, FEED_HEALTH.
@@ -161,3 +162,9 @@ Not done in M8 (needs M7 schema work): domain table writers (signals, risk_decis
 - Decisions: gross P&L is the executor's `realizedPnl` (it already handles partial exits); regime and news bucket come from the stored signal, so there is no look-ahead; the STOP exit slippage uses the stop in force at close, so breakeven stops are not counted as slippage.
 - Verify `config/costs.ts` against your broker's charges page before reading net P&L.
 - Not built: Fastify/React/Vite (Nest + a static page instead), read-only DB role, `signal_facts` funnel, trade replay chart, backtest runs, daily_state cash-flow rows, materialised views.
+
+## Practice mode
+
+- `signal-engine/practice.ts` (pure) runs after `evaluateStock` when it gave no signal and `rules.practice.enabled`; it writes its own `rule_evaluations` row (P1–P6), so the funnel's "Checked" count is slightly higher on days it looks at an entry.
+- Switched on by `PRACTICE_MODE=on` (runtime) or the `practice` experiment (replays). `loadTradingEnv` and `createTradingSystem` both refuse it in live mode.
+- Contract change: `SetupName` gains `PRACTICE_GAP` and `PRACTICE_ORB`; `Position.setup` is optional and only set by `PgExecutionStore.loadOpen`, so a restored practice trade keeps its fixed exits (`PositionCtx.fixedExits`).

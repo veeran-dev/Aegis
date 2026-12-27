@@ -1,4 +1,4 @@
-import { FUNNEL_STAGES, type LogLine, type SimReport, type SimState } from './types';
+import { FUNNEL_STAGES, type LogLine, type SimReport, type SimState, type TestState } from './types';
 
 export const MAX_LOG_LINES = 5_000;
 
@@ -7,16 +7,18 @@ export interface SimView {
   report: SimReport | null;
   logs: LogLine[];
   connected: boolean;
+  test: TestState;
 }
 
 export type SimAction =
   | { type: 'connected'; connected: boolean }
   | { type: 'reset' }
+  | { type: 'test'; test: TestState }
   | { type: 'state'; state: SimState }
   | { type: 'report'; report: SimReport | null }
   | { type: 'logs'; lines: LogLine[] };
 
-export const initialView: SimView = { state: null, report: null, logs: [], connected: false };
+export const initialView: SimView = { state: null, report: null, logs: [], connected: false, test: { status: 'idle' } };
 
 /** Applies one server-sent event. Log lines are de-duplicated by `seq` and capped. */
 export function reduce(view: SimView, action: SimAction): SimView {
@@ -25,6 +27,8 @@ export function reduce(view: SimView, action: SimAction): SimView {
       return { ...view, connected: action.connected };
     case 'reset':
       return { ...view, report: null, logs: [] };
+    case 'test':
+      return { ...view, test: action.test };
     case 'state':
       return { ...view, state: action.state };
     case 'report':

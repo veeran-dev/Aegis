@@ -17,6 +17,7 @@ and the nightly comparison. It changes nothing live: the live rules stay in
   `src/simulator/ruleOverrides.ts`): `orbTrendGate`, `volByTimeOfDay`, `orbLite`,
   `sidewaysAllSetups`, `scoring`, `practice`.
 - `overrides`: numeric thresholds from the allowlist (`orb.*`, `breakout.*`,
-  `pullback.*`, `filters.*`, `stop.*`, `targets.*`, `scoring.*`, `regime.minNiftyMovePct`, ...).
+  `pullback.*`, `filters.*`, `stop.*`, `targets.*`, `manage.*`, `practice.*`, `scoring.*`,
+  `regime.minNiftyMovePct`, ...). The simulator screen can write such a file for you.
 - Keep 2-4 configs at a time, and decide them before looking at results: with
   many configs one always wins by luck.

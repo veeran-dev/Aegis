@@ -2,7 +2,7 @@ import type { Bus } from '../bus/bus';
 import type { Clock } from '../clock/clock';
 import { istDate } from '../clock/ist';
 import { marketConfig, type MarketConfig } from '../config/market';
-import { rules } from '../config/rules';
+import { rules, type RulesConfig } from '../config/rules';
 import type { AppLogger } from '../logger/appLogger';
 import type {
   CandleReader,
@@ -32,6 +32,8 @@ export interface LevelsServiceDeps {
   store: LevelsStore;
   logger: AppLogger;
   config?: MarketConfig;
+  /** Day-type thresholds; defaults to config/rules.ts. */
+  cpr?: RulesConfig['cpr'];
 }
 
 /**
@@ -151,7 +153,11 @@ export class LevelsService {
         `${symbol}: ${intraday.length} 5m candles on ${previous.tradeDate}, need ${rules.atr.period}`,
       );
     }
-    return buildLevelsSnapshot({ symbol, tradeDate, daily, atr5 }, this.config);
+    return buildLevelsSnapshot(
+      { symbol, tradeDate, daily, atr5 },
+      this.config,
+      this.deps.cpr,
+    );
   }
 
   private openingWindow(): { start: Date; end: Date } {

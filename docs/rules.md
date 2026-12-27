@@ -328,6 +328,26 @@ function setupPullback(s: StockState, w: Candle[] /* last 12, oldest first */): 
 
 Counter-trend reversals, VWAP fades, gap fills and range scalps. They need different risk handling; add them only after v1 has data.
 
+### 6.5 Practice mode (paper only)
+
+Off by default. `PRACTICE_MODE=on` adds two simple entries so the paper system has trades to learn from. **They lose a little on past data and are not a strategy.** They run only when the rule set above gave no signal, and never in live mode (startup is refused).
+
+| Entry | Condition |
+|----|------|
+| `PRACTICE_GAP` | Opened more than 1% from the previous close and, at 09:45, still beyond its open in the gap's direction |
+| `PRACTICE_ORB` | First 15-minute close beyond the high or low of 09:15–09:45, up to 12:00 |
+
+| Check | Rule |
+|----|------|
+| P1 | One of the two entries happened |
+| P2 | No candle is missing since the open |
+| P3 | Nifty is beyond both its previous close and today's open, in the trade's direction |
+| P4 | The stop is at the structure (opposite side of the range, or the day's extreme so far), but never closer than the charges need; more than 1.5% away is skipped |
+| P5 | News is not against the trade (same limit as F4) |
+| P6 | No other open or waiting trade in the sector |
+
+Gates G1–G8 and every risk-manager check apply unchanged; the lunch restriction does not matter because entries end at 12:00. One practice signal per stock per day (a restart forgets this). Exits: stop, half at 1R then breakeven, the rest at 2R, adverse news, kill switch and square-off. The VWAP exit (M5), time stop (M6) and trailing (M8, M9) are not used, because these wide stops need the day to play out.
+
 ---
 
 ## 7. Layer 4: Confirmation filters

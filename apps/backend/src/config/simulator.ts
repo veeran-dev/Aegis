@@ -24,6 +24,11 @@ export const simulatorConfig = deepFreeze({
   logBufferLines: 20_000,
   /** Directory of the simulator log files. */
   logDir: 'logs/sim',
+  /**
+   * Downloaded 1-minute candles (*.json.gz), for days without recorded ticks.
+   * `npm run sim:download` writes them.
+   */
+  candleDir: 'data/sim-candles',
   /** Near-miss list length kept for the report. */
   maxNearMisses: 200,
   /**

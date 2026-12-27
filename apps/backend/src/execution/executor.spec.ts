@@ -3,6 +3,7 @@ import type { AnyEnvelope, TypedEnvelope } from '../bus/envelope';
 import type { BusEventType } from '../bus/events';
 import { SimClock } from '../clock/simClock';
 import { executionConfig, type MarketProtection } from '../config/execution';
+import { rules, type RulesConfig } from '../config/rules';
 import type { Position } from '../types/order';
 import type { RiskDecision } from '../types/risk';
 import type { Signal } from '../types/signal';
@@ -45,6 +46,7 @@ function setup(
     recovery?: OpenPositionReader;
     tagStore?: SignalTagStore;
     marketProtection?: MarketProtection;
+    rulesConfig?: RulesConfig;
   } = {},
 ) {
   const clock = new SimClock(istTime('10:30:00'));
@@ -79,6 +81,7 @@ function setup(
     config: options.marketProtection
       ? { ...executionConfig, marketProtection: options.marketProtection }
       : executionConfig,
+    ...(options.rulesConfig ? { rulesConfig: options.rulesConfig } : {}),
   });
   executor.start();
 
@@ -386,6 +389,29 @@ describe('Executor: the full trade (paper)', () => {
     await h.price(502.4); // stop out
     expect(h.ofType('position.closed')[0].payload.exitReason).toBe('STOP');
     expect(h.ofType('position.closed')[0].payload.realizedPnl).toBeLessThan(0);
+  });
+});
+
+describe('Executor: what-if exit rules (simulator)', () => {
+  it.each([
+    [undefined, 25],
+    [0.2, 10],
+  ])('sells the configured share at T1 (%s)', async (t1ExitFrac, sold) => {
+    const h = setup(
+      t1ExitFrac === undefined
+        ? {}
+        : {
+            rulesConfig: {
+              ...rules,
+              targets: { ...rules.targets, t1ExitFrac: t1ExitFrac as 0.5 },
+            },
+          },
+    );
+    await h.approve(longSignal());
+    await h.price(500.7);
+    await h.price(503.6);
+    const exit = (await h.bookOf()).find((o) => parseTag(o.tag)?.kind === 'T');
+    expect(exit?.quantity).toBe(sold);
   });
 });
 

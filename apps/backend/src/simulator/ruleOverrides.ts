@@ -14,6 +14,8 @@ const ALLOWED_SECTIONS = [
   'stop',
   'targets',
   'scoring',
+  'manage',
+  'practice',
 ] as const;
 const ALLOWED_KEYS = new Set(['regime.minNiftyMovePct']);
 

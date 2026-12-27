@@ -60,7 +60,7 @@ export interface SimRunnerDeps {
   /** Lets other work (HTTP, SSE) run between steps; setImmediate in the server. */
   yieldToHost?: () => Promise<void>;
   speed?: SimSpeed;
-  /** What-if rules for the signal engine; undefined = live rules. */
+  /** What-if rules for signals, levels and exits; undefined = live rules. */
   rulesConfig?: RulesConfig;
   whatIf?: RuleOverride[];
   /** Every bus event, after the observer saw it (for streaming). */

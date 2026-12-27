@@ -110,8 +110,8 @@ export interface TradingSystemDeps {
   /** Overrides config/scanner.ts (tests, replays). */
   scannerConfig?: ScannerConfig;
   /**
-   * Overrides config/rules.ts for the signal engine. Simulator what-if runs
-   * only: the live runtime never passes it. Risk limits cannot be overridden.
+   * Overrides config/rules.ts for signals, levels and exits. Simulator what-if
+   * runs only: the live runtime never passes it. Risk limits cannot be overridden.
    */
   rulesConfig?: RulesConfig;
   /** Switches on the practice entries; refused in live mode. */
@@ -228,6 +228,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     intraday: deps.candles,
     store: deps.levelsStore,
     logger,
+    cpr: rulesConfig.cpr,
   });
   const indicators = new IndicatorEngine({
     clock,
@@ -291,6 +292,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     newId: deps.newId,
     recovery: deps.recovery,
     tagStore: deps.tagStore,
+    rulesConfig,
   });
 
   const scanner = new Scanner({

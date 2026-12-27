@@ -1,4 +1,4 @@
-import type { SimOptions, SimState } from './types';
+import type { SetupChoice, SimOptions, SimState, SourceName, TestState } from './types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
@@ -13,6 +13,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const getOptions = () => request<SimOptions>('/sim/options');
 
 export const startSim = (body: {
+  source: SourceName;
   date: string;
   symbols: string[];
   speed: string;
@@ -24,3 +25,13 @@ export const control = (action: 'pause' | 'resume' | 'step' | 'stop') =>
 
 export const setSpeed = (speed: string) =>
   request<{ state: SimState }>('/sim/speed', { method: 'POST', body: JSON.stringify({ speed }) });
+
+export const startTest = (body: {
+  source: SourceName;
+  dates: string[];
+  symbols: string[];
+  setup: SetupChoice;
+  against: SetupChoice;
+}) => request<{ state: TestState }>('/sim/test', { method: 'POST', body: JSON.stringify(body) });
+
+export const stopTest = () => request<{ state: TestState }>('/sim/test/stop', { method: 'POST' });

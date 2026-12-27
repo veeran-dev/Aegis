@@ -26,6 +26,9 @@ export interface RunConfig {
   name: string;
   description?: string;
   file: string;
+  /** As written in the file, so the simulator screen can load it for editing. */
+  experiments: string[];
+  overrides: Record<string, number>;
   config: RulesConfig;
   applied: RuleOverride[];
 }
@@ -79,6 +82,8 @@ export function loadRunConfig(
         ? { description: parsed.data.description }
         : {}),
       file,
+      experiments: parsed.data.experiments,
+      overrides: parsed.data.overrides,
       config,
       applied,
     };

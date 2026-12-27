@@ -1,0 +1,1494 @@
+diff --git a/apps/backend/package.json b/apps/backend/package.json
+index 7ea8229..e1e0d1f 100644
+--- a/apps/backend/package.json
++++ b/apps/backend/package.json
+@@ -28,7 +28,9 @@
+     "sim:compare": "ts-node scripts/sim-compare.ts",
+     "sim:nightly": "ts-node scripts/sim-nightly.ts",
+     "sim:scorecard": "ts-node scripts/sim-scorecard.ts",
+-    "scanner:scorecard": "ts-node scripts/scanner-scorecard.ts"
++    "scanner:scorecard": "ts-node scripts/scanner-scorecard.ts",
++    "research:in-play": "ts-node scripts/research-in-play.ts",
++    "research:slippage": "ts-node scripts/research-slippage.ts"
+   },
+   "dependencies": {
+     "@modelcontextprotocol/sdk": "^1.32.2",
+diff --git a/apps/backend/scripts/research-in-play.ts b/apps/backend/scripts/research-in-play.ts
+new file mode 100644
+index 0000000..a9f047f
+--- /dev/null
++++ b/apps/backend/scripts/research-in-play.ts
+@@ -0,0 +1,215 @@
++import 'dotenv/config';
++import { existsSync, readFileSync, writeFileSync } from 'node:fs';
++import { createServer } from 'node:http';
++import { join } from 'node:path';
++import { REFERENCE_DATA_DIR } from '../src/config/referenceData';
++import { riskConfig } from '../src/config/risk';
++import {
++  KiteAuthService,
++  type MarketDataClient,
++} from '../src/market-data/kite-auth/kite-auth.service';
++import { CandleCache, LoginExpiredError } from '../src/research/candleCache';
++import { inPlayPlan as plan } from '../src/research/plan';
++import {
++  findTrades,
++  formatReport,
++  netRows,
++  type Trade,
++} from '../src/research/stocksInPlay';
++import { parseConstituentsCsv } from '../src/scanner/universe';
++
++// Test 1 of docs/research/stocks-in-play.md. Reads candles from Kite, writes
++// only to data/research/, and has no options for the rules on purpose.
++// Stop Aegis first: a second Kite login ends the first one, and the login
++// page needs the same port.
++//
++//   npm run research:in-play            download what is missing, then report
++//   npm run research:in-play -- --check  try the login and 3 stocks, no results
++
++const DATA_DIR = join(__dirname, '../data/research');
++const INDEX = 'NIFTY 50';
++const PORT = 3000;
++
++const say = (text: string) => process.stdout.write(`${text}\n`);
++const wait = (ms: number) =>
++  new Promise<void>((resolve) => setTimeout(resolve, ms));
++
++/** Same login as the app, on the redirect address Kite already knows. */
++function login(): Promise<MarketDataClient> {
++  const auth = new KiteAuthService();
++  return new Promise((resolve, reject) => {
++    const server = createServer((req, res) => {
++      const url = new URL(req.url ?? '/', `http://127.0.0.1:${PORT}`);
++      const reply = (status: number, text: string) => {
++        res.writeHead(status, {
++          'Content-Type': 'text/plain',
++          'Cache-Control': 'no-store',
++          'Referrer-Policy': 'no-referrer',
++        });
++        res.end(text);
++      };
++      const handle = async () => {
++        if (url.pathname === '/kite/login') {
++          res.writeHead(302, {
++            Location: auth.loginUrl(),
++            'Cache-Control': 'no-store',
++          });
++          res.end();
++        } else if (url.pathname === '/kite/callback') {
++          await auth.completeLogin(
++            url.searchParams.get('state'),
++            url.searchParams.get('request_token'),
++            url.searchParams.get('status'),
++          );
++          reply(200, 'Kite login completed. Go back to the terminal.');
++          server.close();
++          resolve(auth.marketDataClient());
++        } else {
++          reply(404, 'Not found');
++        }
++      };
++      handle().catch((error: unknown) =>
++        reply(400, error instanceof Error ? error.message : 'Login failed'),
++      );
++    });
++    server.on('error', (error: NodeJS.ErrnoException) =>
++      reject(
++        error.code === 'EADDRINUSE'
++          ? new Error(`Port ${PORT} is in use. Stop Aegis first, then retry.`)
++          : error,
++      ),
++    );
++    server.listen(PORT, '127.0.0.1', () =>
++      say(`Open http://127.0.0.1:${PORT}/kite/login and log in to Kite.`),
++    );
++  });
++}
++
++async function instrumentTokens(
++  client: MarketDataClient,
++): Promise<Map<string, number>> {
++  const rows = await client.getInstruments('NSE');
++  return new Map(
++    rows.map((r) => [String(r.tradingsymbol), Number(r.instrument_token)]),
++  );
++}
++
++function universe(): string[] {
++  const file = join(REFERENCE_DATA_DIR, plan.universeFile);
++  if (!existsSync(file)) {
++    throw new Error(
++      `${file} is missing. Download "Index Constituent" from https://www.niftyindices.com/indices/equity/broad-based-indices/Nifty-500 and save it there.`,
++    );
++  }
++  const symbols = parseConstituentsCsv(readFileSync(file, 'utf8')).symbols.map(
++    (s) => s.replace(/^NSE:/, ''),
++  );
++  if (symbols.length < 400)
++    throw new Error(`${file} lists only ${symbols.length} stocks.`);
++  const seen = new Set<string>(plan.alreadySeen);
++  return symbols.filter((s) => !seen.has(s));
++}
++
++async function main(): Promise<void> {
++  const args = process.argv.slice(2);
++  const check = args.length === 1 && args[0] === '--check';
++  if (args.length > 0 && !check)
++    throw new Error('usage: npm run research:in-play [-- --check]');
++  const all = universe();
++  const stocks = check ? all.slice(0, 3) : all;
++  const directory = join(DATA_DIR, 'candles');
++  const load = (cache: CandleCache, symbol: string, token?: number) =>
++    cache.days(symbol, token, plan.from, plan.to);
++
++  const stored = new CandleCache({ directory, client: undefined, wait });
++  const missing: string[] = [];
++  for (const symbol of [INDEX, ...stocks]) {
++    if (!(await load(stored, symbol))) missing.push(symbol);
++  }
++  const failed: string[] = [];
++  if (missing.length > 0) {
++    say(`${missing.length} of ${stocks.length + 1} downloads left.`);
++    const client = await login();
++    const tokens = await instrumentTokens(client);
++    const cache = new CandleCache({ directory, client, wait });
++    for (const [i, symbol] of missing.entries()) {
++      try {
++        const token = tokens.get(symbol);
++        if (token === undefined) throw new Error('not in the instrument list');
++        await load(cache, symbol, token);
++      } catch (error) {
++        if (error instanceof LoginExpiredError) throw error;
++        failed.push(symbol);
++        say(
++          `  ${symbol} skipped: ${
++            error instanceof Error ? error.message : 'request failed'
++          }`,
++        );
++      }
++      if ((i + 1) % 25 === 0) say(`  ${i + 1} of ${missing.length} done`);
++    }
++  }
++
++  const index = await load(stored, INDEX);
++  if (!index) throw new Error('Nifty candles are missing; run it again.');
++  if (check) {
++    for (const symbol of stocks) {
++      const days = await load(stored, symbol);
++      say(`${symbol}: ${days ? Object.keys(days).length : 0} days`);
++    }
++    say(
++      'Check finished. Run it without --check for the full download and result.',
++    );
++    return;
++  }
++  if (failed.length > stocks.length * 0.1) {
++    throw new Error(
++      `${failed.length} stocks failed, too many for a fair result. Run it again; finished downloads are kept.`,
++    );
++  }
++
++  const trades: Trade[] = [];
++  for (const symbol of stocks) {
++    const days = await load(stored, symbol);
++    if (days) trades.push(...findTrades(symbol, days, index, plan));
++  }
++  const report = formatReport(trades, riskConfig, plan);
++  say(`\n${report}`);
++  if (failed.length > 0) say(`Stocks without data: ${failed.join(', ')}`);
++  writeFileSync(join(DATA_DIR, 'in-play-report.txt'), `${report}\n`);
++  const inPlay = trades.filter((t) => t.inPlay);
++  const net = netRows(inPlay, plan.costs.slippagePct, plan);
++  writeFileSync(
++    join(DATA_DIR, 'in-play-trades.csv'),
++    [
++      'symbol,date,time,side,opening_volume_ratio,strength_pct,entry,stop,exit,exit_time,gross_pct,net_pct',
++      ...inPlay.map((t, i) =>
++        [
++          t.symbol,
++          t.date,
++          t.time,
++          t.side,
++          t.openingVolumeRatio.toFixed(2),
++          t.strengthPct.toFixed(2),
++          t.entry,
++          t.stop,
++          t.exit,
++          t.exitTime,
++          t.grossPct.toFixed(3),
++          net[i].pct.toFixed(3),
++        ].join(','),
++      ),
++    ].join('\n') + '\n',
++  );
++  say(`Saved in ${DATA_DIR}`);
++}
++
++main().then(
++  () => process.exit(0),
++  (error: unknown) => {
++    process.stderr.write(
++      `${error instanceof Error ? error.message : String(error)}\n`,
++    );
++    process.exit(1);
++  },
++);
+diff --git a/apps/backend/scripts/research-slippage.ts b/apps/backend/scripts/research-slippage.ts
+new file mode 100644
+index 0000000..a86119e
+--- /dev/null
++++ b/apps/backend/scripts/research-slippage.ts
+@@ -0,0 +1,72 @@
++import 'dotenv/config';
++import { mkdirSync, writeFileSync } from 'node:fs';
++import { join } from 'node:path';
++import { Pool } from 'pg';
++import { inPlayPlan as plan } from '../src/research/plan';
++import {
++  formatSlippage,
++  roundTripPct,
++  type Book,
++  type SlippageSample,
++} from '../src/research/slippage';
++
++// Test 2 of docs/research/stocks-in-play.md: what a round trip costs at the
++// bid and ask prices Aegis recorded. The database is opened read-only.
++//
++//   npm run research:slippage
++
++const DATA_DIR = join(__dirname, '../data/research');
++
++async function main(): Promise<void> {
++  const connectionString = process.env.DATABASE_URL;
++  if (!connectionString) throw new Error('DATABASE_URL is not set');
++  const pool = new Pool({
++    connectionString,
++    max: 1,
++    options: '-c default_transaction_read_only=on',
++  });
++  const samples: SlippageSample[] = [];
++  try {
++    const days = await pool.query<{ day: string }>(
++      `SELECT DISTINCT to_char(received_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') AS day
++       FROM market_ticks ORDER BY 1`,
++    );
++    for (const { day } of days.rows) {
++      // The first tick of every minute that carries an order book.
++      const { rows } = await pool.query<{ instrument: string; depth: Book }>(
++        `SELECT DISTINCT ON (instrument, date_trunc('minute', received_at))
++                instrument, market_data->'depth' AS depth
++         FROM market_ticks
++         WHERE received_at >= $1::timestamptz AND received_at < $2::timestamptz
++           AND jsonb_typeof(market_data->'depth') = 'object'
++         ORDER BY instrument, date_trunc('minute', received_at), received_at`,
++        [
++          `${day}T${plan.slippage.from}:00+05:30`,
++          `${day}T${plan.slippage.to}:00+05:30`,
++        ],
++      );
++      process.stdout.write(`${day}: ${rows.length} stock-minutes\n`);
++      for (const { instrument, depth } of rows) {
++        samples.push({
++          symbol: instrument.replace(/^NSE:/, ''),
++          pct: roundTripPct(depth, plan.costs.tradeValue),
++        });
++      }
++    }
++  } finally {
++    await pool.end();
++  }
++  if (samples.length === 0)
++    throw new Error('No recorded ticks with bid and ask prices were found.');
++  const report = formatSlippage(samples, plan.costs.slippagePct);
++  process.stdout.write(`\n${report}\n`);
++  mkdirSync(DATA_DIR, { recursive: true });
++  writeFileSync(join(DATA_DIR, 'slippage-report.txt'), `${report}\n`);
++}
++
++main().catch((error: unknown) => {
++  process.stderr.write(
++    `${error instanceof Error ? error.message : String(error)}\n`,
++  );
++  process.exit(1);
++});
+diff --git a/apps/backend/src/research/candleCache.spec.ts b/apps/backend/src/research/candleCache.spec.ts
+new file mode 100644
+index 0000000..461934d
+--- /dev/null
++++ b/apps/backend/src/research/candleCache.spec.ts
+@@ -0,0 +1,100 @@
++import { mkdtemp, rm } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import {
++  CandleCache,
++  dateChunks,
++  groupByDay,
++  LoginExpiredError,
++} from './candleCache';
++
++const row = (date: string) => ({
++  date,
++  open: 1,
++  high: 2,
++  low: 0.5,
++  close: 1.5,
++  volume: 10,
++});
++
++describe('dateChunks', () => {
++  it('covers the period without gaps, 200 days at a time', () => {
++    expect(dateChunks('2024-10-17', '2025-05-05')).toEqual([
++      ['2024-10-17', '2025-05-04'],
++      ['2025-05-05', '2025-05-05'],
++    ]);
++  });
++});
++
++describe('groupByDay', () => {
++  it('groups by IST day and drops candles outside the session', () => {
++    expect(
++      groupByDay([
++        row('2026-12-22T09:00:00+0530'),
++        row('2026-12-22T09:15:00+0530'),
++        row('2026-12-22T15:30:00+0530'),
++        row('2026-12-23T09:15:00+0530'),
++      ]),
++    ).toEqual({
++      '2026-12-22': [['09:15', 1, 2, 0.5, 1.5, 10]],
++      '2026-12-23': [['09:15', 1, 2, 0.5, 1.5, 10]],
++    });
++  });
++
++  it('rejects invalid answers', () => {
++    expect(() => groupByDay({})).toThrow('invalid candles');
++    expect(() => groupByDay([{ date: 'x' }])).toThrow('invalid candle');
++  });
++});
++
++describe('CandleCache', () => {
++  let directory: string;
++  beforeEach(async () => {
++    directory = await mkdtemp(join(tmpdir(), 'candles-'));
++  });
++  afterEach(() => rm(directory, { recursive: true, force: true }));
++  const wait = async () => undefined;
++
++  it('downloads once, then reads from disk', async () => {
++    const getHistoricalData = jest.fn(async () => [
++      row('2026-12-22T09:15:00+0530'),
++    ]);
++    const online = new CandleCache({
++      directory,
++      client: { getHistoricalData },
++      wait,
++    });
++    const offline = new CandleCache({ directory, client: undefined, wait });
++    const read = (cache: CandleCache) =>
++      cache.days('M&M', 1, '2026-12-01', '2026-12-23');
++
++    expect(await read(offline)).toBeUndefined();
++    const days = await read(online);
++    expect(Object.keys(days ?? {})).toEqual(['2026-12-22']);
++    expect(await read(offline)).toEqual(days);
++    await read(online);
++    expect(getHistoricalData).toHaveBeenCalledTimes(1);
++  });
++
++  it('retries a failed request, but not an expired login', async () => {
++    const flaky = jest
++      .fn()
++      .mockRejectedValueOnce(new Error('timeout'))
++      .mockResolvedValue([]);
++    const expired = jest
++      .fn()
++      .mockRejectedValue({ error_type: 'TokenException' });
++    const load = (getHistoricalData: jest.Mock, symbol: string) =>
++      new CandleCache({ directory, client: { getHistoricalData }, wait }).days(
++        symbol,
++        1,
++        '2026-12-01',
++        '2026-12-23',
++      );
++
++    expect(await load(flaky, 'A')).toEqual({});
++    expect(flaky).toHaveBeenCalledTimes(2);
++    await expect(load(expired, 'B')).rejects.toThrow(LoginExpiredError);
++    expect(expired).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/apps/backend/src/research/candleCache.ts b/apps/backend/src/research/candleCache.ts
+new file mode 100644
+index 0000000..0f9566a
+--- /dev/null
++++ b/apps/backend/src/research/candleCache.ts
+@@ -0,0 +1,152 @@
++import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
++import { dirname, join } from 'node:path';
++import { formatIst } from '../clock/ist';
++import type { Bar, Days } from './stocksInPlay';
++
++const DAY_MS = 86_400_000;
++/** Kite's limit for one 15-minute history request. */
++const MAX_DAYS_PER_REQUEST = 200;
++const SESSION = { from: '09:15', to: '15:15' };
++
++/** The one read-only Kite call this needs. */
++export interface CandleClient {
++  getHistoricalData(
++    token: number,
++    interval: '15minute',
++    from: string,
++    to: string,
++  ): Promise<unknown>;
++}
++
++export class LoginExpiredError extends Error {}
++
++export interface CandleCacheDeps {
++  /** Folder for the downloaded candles; a second run reads them from here. */
++  directory: string;
++  /** Undefined: only read what is already downloaded. */
++  client: CandleClient | undefined;
++  wait: (ms: number) => Promise<void>;
++  /** Pause between requests (Kite allows 3 a second). */
++  pauseMs?: number;
++  retries?: number;
++}
++
++/** Inclusive date ranges of at most 200 days that cover `from` to `to`. */
++export function dateChunks(from: string, to: string): Array<[string, string]> {
++  const chunks: Array<[string, string]> = [];
++  const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
++  const end = Date.parse(to);
++  for (let at = Date.parse(from); at <= end; ) {
++    const last = Math.min(end, at + (MAX_DAYS_PER_REQUEST - 1) * DAY_MS);
++    chunks.push([day(at), day(last)]);
++    at = last + DAY_MS;
++  }
++  return chunks;
++}
++
++/** Downloads 15-minute candles once and keeps them on disk. */
++export class CandleCache {
++  constructor(private readonly deps: CandleCacheDeps) {}
++
++  /** Candles of the regular session by IST date; undefined when not available. */
++  async days(
++    symbol: string,
++    token: number | undefined,
++    from: string,
++    to: string,
++  ): Promise<Days | undefined> {
++    const days: Record<string, readonly Bar[]> = {};
++    for (const [start, end] of dateChunks(from, to)) {
++      const path = join(
++        this.deps.directory,
++        encodeURIComponent(symbol),
++        `${start}_${end}.json`,
++      );
++      let chunk = await readJson(path);
++      if (!chunk) {
++        if (!this.deps.client || token === undefined) return undefined;
++        chunk = groupByDay(
++          await this.request(this.deps.client, token, start, end),
++        );
++        await writeJson(path, chunk);
++      }
++      Object.assign(days, chunk);
++    }
++    return days;
++  }
++
++  private async request(
++    client: CandleClient,
++    token: number,
++    from: string,
++    to: string,
++  ): Promise<unknown> {
++    const { wait, pauseMs = 400, retries = 5 } = this.deps;
++    for (let attempt = 1; ; attempt += 1) {
++      await wait(attempt === 1 ? pauseMs : 2_000 * attempt);
++      try {
++        return await client.getHistoricalData(
++          token,
++          '15minute',
++          `${from} 00:00:00`,
++          `${to} 23:59:59`,
++        );
++      } catch (error) {
++        const type = (error as { error_type?: unknown } | null)?.error_type;
++        if (type === 'TokenException') {
++          throw new LoginExpiredError('The Kite login is no longer valid.');
++        }
++        if (type === 'InputException' || attempt > retries) throw error;
++      }
++    }
++  }
++}
++
++export function groupByDay(rows: unknown): Record<string, Bar[]> {
++  if (!Array.isArray(rows)) throw new Error('Kite returned invalid candles');
++  const days: Record<string, Bar[]> = {};
++  for (const row of rows as Array<Record<string, unknown>>) {
++    const start =
++      row.date instanceof Date
++        ? row.date
++        : new Date(String(row.date).replace(/([+-]\d\d)(\d\d)$/, '$1:$2'));
++    const values = [row.open, row.high, row.low, row.close, row.volume];
++    if (
++      Number.isNaN(start.getTime()) ||
++      !values.every((v) => typeof v === 'number' && Number.isFinite(v))
++    ) {
++      throw new Error('Kite returned an invalid candle');
++    }
++    const ist = formatIst(start);
++    const time = ist.slice(11, 16);
++    if (time < SESSION.from || time > SESSION.to) continue;
++    const [open, high, low, close, volume] = values as number[];
++    (days[ist.slice(0, 10)] ??= []).push([
++      time,
++      open,
++      high,
++      low,
++      close,
++      volume,
++    ]);
++  }
++  return days;
++}
++
++async function readJson(
++  path: string,
++): Promise<Record<string, Bar[]> | undefined> {
++  try {
++    return JSON.parse(await readFile(path, 'utf8')) as Record<string, Bar[]>;
++  } catch (error) {
++    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
++    throw error;
++  }
++}
++
++/** Written aside first, so a stopped download never leaves half a file. */
++async function writeJson(path: string, value: unknown): Promise<void> {
++  await mkdir(dirname(path), { recursive: true });
++  await writeFile(`${path}.part`, JSON.stringify(value));
++  await rename(`${path}.part`, path);
++}
+diff --git a/apps/backend/src/research/plan.ts b/apps/backend/src/research/plan.ts
+new file mode 100644
+index 0000000..27472b8
+--- /dev/null
++++ b/apps/backend/src/research/plan.ts
+@@ -0,0 +1,53 @@
++import { deepFreeze } from '../config/deepFreeze';
++
++/**
++ * Test plan for "stocks in play", fixed before any result was seen
++ * (docs/research/stocks-in-play.md). Changing a value after a run makes that
++ * run's result worthless; write a new plan with unseen data instead.
++ */
++export const inPlayPlan = deepFreeze({
++  universeFile: 'ind_nifty500list.csv',
++  from: '2024-10-17',
++  to: '2026-12-23',
++  /** First day of the second half. */
++  secondHalfFrom: '2025-11-20',
++  /** Stocks the idea was found on: never part of the test. */
++  alreadySeen: [
++    ...['ADANIENSOL', 'ADANIPOWER', 'DMART', 'BAJFINANCE', 'BEL', 'BRITANNIA'],
++    ...['CIPLA', 'DIVISLAB', 'GAIL', 'HDFCAMC', 'HAL', 'HYUNDAI', 'LT'],
++    ...['JINDALSTEL', 'MAZDOCK', 'ONGC', 'SOLARINDS', 'TMPV', 'TITAN'],
++    ...['POWERGRID', 'MOTHERSON', 'UNIONBANK', 'ADANIENT', 'APOLLOHOSP'],
++    ...['ASIANPAINT', 'AXISBANK', 'BANKBARODA', 'BHARTIARTL', 'BPCL', 'DLF'],
++    ...['EICHERMOT', 'HCLTECH', 'HINDALCO', 'SBIN', 'ANGELONE', 'BLUESTARCO'],
++    ...['BSE', 'CDSL', 'COFORGE', 'DIXON', 'FEDERALBNK', 'HINDCOPPER'],
++    ...['KAYNES', 'RBLBANK', 'SUZLON', 'TATAELXSI'],
++  ],
++  eligible: {
++    minHistoryDays: 20,
++    minPreviousClose: 100,
++    turnoverDays: 20,
++    /** Rupees a day: 25 crore. */
++    minAvgTurnover: 25e7,
++    maxGapPct: 20,
++    /** Shorter sessions (Muhurat trading, missing data) are skipped. */
++    minCandles: 24,
++  },
++  signal: {
++    rangeCandles: 2,
++    volumeDays: 14,
++    minOpeningVolumeRatio: 1.5,
++    minStrengthPct: 1,
++    /** Start of the last 15-minute candle whose close may trigger an entry. */
++    lastCandleStart: '11:45',
++  },
++  exitAt: '15:15',
++  costs: {
++    tradeValue: 50_000,
++    slippagePct: 0.15,
++    alsoShowSlippagePct: [0.05, 0.1, 0.25],
++  },
++  pass: { minTrades: 500, minT: 3, bestDaysRemoved: 5 },
++  slippage: { from: '09:45', to: '15:15' },
++});
++
++export type InPlayPlan = typeof inPlayPlan;
+diff --git a/apps/backend/src/research/slippage.spec.ts b/apps/backend/src/research/slippage.spec.ts
+new file mode 100644
+index 0000000..43a4928
+--- /dev/null
++++ b/apps/backend/src/research/slippage.spec.ts
+@@ -0,0 +1,45 @@
++import { formatSlippage, quantile, roundTripPct } from './slippage';
++
++const book = (bid: number, ask: number, quantity = 1_000) => ({
++  buy: [{ price: bid, quantity }],
++  sell: [{ price: ask, quantity }],
++});
++
++describe('roundTripPct', () => {
++  it('is the spread when the best level is deep enough', () => {
++    expect(roundTripPct(book(99.95, 100.05), 50_000)).toBeCloseTo(0.1, 5);
++  });
++
++  it('walks to worse prices when the best level is too small', () => {
++    const thin = {
++      buy: [{ price: 100, quantity: 1_000 }],
++      sell: [
++        { price: 100.1, quantity: 250 },
++        { price: 100.5, quantity: 1_000 },
++      ],
++    };
++    expect(roundTripPct(thin, 50_000)).toBeCloseTo(0.3, 2);
++  });
++
++  it.each([
++    ['too little visible quantity', book(99, 100, 10)],
++    ['an empty book', { buy: [], sell: [] }],
++    ['zero prices after the close', book(0, 100)],
++    ['a crossed book', book(100, 100)],
++  ])('is undefined with %s', (_, value) => {
++    expect(roundTripPct(value, 50_000)).toBeUndefined();
++  });
++});
++
++it('reports the typical cost, the worst tenth and thin books per stock', () => {
++  const samples = [
++    ...[0.02, 0.02, 0.04].map((pct) => ({ symbol: 'AAA', pct })),
++    { symbol: 'BBB', pct: 0.2 },
++    { symbol: 'BBB', pct: undefined },
++  ];
++  const lines = formatSlippage(samples, 0.15).split('\n');
++
++  expect(quantile([3, 1, 2], 0.5)).toBe(2);
++  expect(lines[1]).toMatch(/BBB .*0\.200%.*too thin 50%/);
++  expect(lines[2]).toMatch(/AAA .*typical 0\.020%.*worst tenth 0\.040%/);
++});
+diff --git a/apps/backend/src/research/slippage.ts b/apps/backend/src/research/slippage.ts
+new file mode 100644
+index 0000000..6dc69bb
+--- /dev/null
++++ b/apps/backend/src/research/slippage.ts
+@@ -0,0 +1,100 @@
++export interface DepthLevel {
++  price: number;
++  quantity: number;
++}
++
++export interface Book {
++  buy: readonly DepthLevel[];
++  sell: readonly DepthLevel[];
++}
++
++/** Average price for `value` rupees taken from the best level onwards. */
++function averagePrice(
++  levels: readonly DepthLevel[],
++  value: number,
++): number | undefined {
++  let left = value;
++  let shares = 0;
++  for (const { price, quantity } of levels) {
++    if (!(price > 0) || !(quantity > 0)) continue;
++    const take = Math.min(left, price * quantity);
++    shares += take / price;
++    left -= take;
++    if (left <= 1e-6) return value / shares;
++  }
++  return undefined;
++}
++
++/**
++ * Cost of buying and selling `value` rupees at once, in percent of the mid
++ * price: the spread plus walking the book. Undefined when the book is empty,
++ * crossed, or its visible levels are too thin.
++ */
++export function roundTripPct(book: Book, value: number): number | undefined {
++  const ask = averagePrice(book.sell, value);
++  const bid = averagePrice(book.buy, value);
++  const bestAsk = book.sell[0]?.price;
++  const bestBid = book.buy[0]?.price;
++  if (ask === undefined || bid === undefined) return undefined;
++  if (!(bestAsk > bestBid)) return undefined;
++  return ((ask - bid) / ((bestAsk + bestBid) / 2)) * 100;
++}
++
++/** The value below which `q` (0-1) of the sorted sample lies. */
++export function quantile(values: readonly number[], q: number): number {
++  if (values.length === 0) return Number.NaN;
++  const sorted = [...values].sort((a, b) => a - b);
++  return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
++}
++
++export interface SlippageSample {
++  symbol: string;
++  /** Undefined when the visible book could not fill the trade. */
++  pct: number | undefined;
++}
++
++export function formatSlippage(
++  samples: readonly SlippageSample[],
++  assumedPct: number,
++): string {
++  const bySymbol = new Map<string, Array<number | undefined>>();
++  for (const { symbol, pct } of samples) {
++    const list = bySymbol.get(symbol);
++    if (list) list.push(pct);
++    else bySymbol.set(symbol, [pct]);
++  }
++  const filled = (list: ReadonlyArray<number | undefined>) =>
++    list.filter((v): v is number => v !== undefined);
++  const show = (value: number) =>
++    Number.isNaN(value) ? '    n/a' : `${value.toFixed(3)}%`;
++  const row = (label: string, list: ReadonlyArray<number | undefined>) => {
++    const ok = filled(list);
++    return `  ${label.padEnd(20)} ${String(list.length).padStart(
++      7,
++    )} minutes  typical ${show(quantile(ok, 0.5))}  worst tenth ${show(
++      quantile(ok, 0.9),
++    )}  too thin ${((100 * (list.length - ok.length)) / list.length).toFixed(
++      0,
++    )}%`;
++  };
++  const rows = [...bySymbol]
++    .map(([symbol, list]) => ({
++      symbol,
++      list,
++      typical: quantile(filled(list), 0.5),
++    }))
++    .sort(
++      (a, b) =>
++        (Number.isNaN(b.typical) ? Infinity : b.typical) -
++        (Number.isNaN(a.typical) ? Infinity : a.typical),
++    );
++  return [
++    'Round-trip slippage from recorded bid and ask prices',
++    ...rows.map((r) => row(r.symbol, r.list)),
++    row(
++      'All stocks',
++      samples.map((s) => s.pct),
++    ),
++    `  Test 1 assumes ${assumedPct}%.`,
++  ].join('\n');
++}
+diff --git a/apps/backend/src/research/stocksInPlay.spec.ts b/apps/backend/src/research/stocksInPlay.spec.ts
+new file mode 100644
+index 0000000..8b71745
+--- /dev/null
++++ b/apps/backend/src/research/stocksInPlay.spec.ts
+@@ -0,0 +1,269 @@
++import { riskConfig } from '../config/risk';
++import { inPlayPlan, type InPlayPlan } from './plan';
++import {
++  chargesPct,
++  findTrades,
++  netRows,
++  summarise,
++  verdict,
++  withinRiskLimits,
++  type Bar,
++  type Days,
++  type Trade,
++} from './stocksInPlay';
++
++const PLAN: InPlayPlan = inPlayPlan;
++
++const time = (i: number): string => {
++  const minutes = 9 * 60 + 15 + i * 15;
++  return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(
++    minutes % 60,
++  ).padStart(2, '0')}`;
++};
++
++/** 25 quiet candles at `price`; `changes` replaces some of them. */
++const session = (
++  price: number,
++  changes: Record<number, [number, number, number, number]> = {},
++  firstVolume = 200_000,
++): Bar[] =>
++  Array.from({ length: 25 }, (_, i) => {
++    const [o, h, l, c] = changes[i] ?? [price, price + 1, price - 1, price];
++    return [time(i), o, h, l, c, i === 0 ? firstVolume : 200_000];
++  });
++
++const DAY = '2026-02-02';
++const history = (price: number): Record<string, Bar[]> =>
++  Object.fromEntries(
++    Array.from({ length: 21 }, (_, i) => [
++      `2026-01-${String(i + 1).padStart(2, '0')}`,
++      session(price),
++    ]),
++  );
++const index: Days = { ...history(25_000), [DAY]: session(25_000) };
++const stock = (today: Bar[]): Days => ({ ...history(500), [DAY]: today });
++
++/** Breaks out at the 10:00 close (candle 3) and then trades at 510. */
++const breakout = (volume = 300_000, close = 510): Bar[] =>
++  session(
++    510,
++    {
++      0: [500, 502, 498, 500],
++      1: [500, 502, 498, 500],
++      2: [500, 501, 499, 500],
++      3: [500, close, 500, close],
++    },
++    volume,
++  );
++
++describe('findTrades', () => {
++  it('enters on the next open and holds to 15:15', () => {
++    const [trade, ...others] = findTrades('ABC', stock(breakout()), index);
++
++    expect(others).toEqual([]);
++    expect(trade).toMatchObject({
++      date: DAY,
++      time: '10:15',
++      side: 'BUY',
++      inPlay: true,
++      openingVolumeRatio: 1.5,
++      entry: 510,
++      stop: 498,
++      exit: 510,
++      exitTime: '15:15',
++      grossPct: 0,
++    });
++    expect(trade.strengthPct).toBeCloseTo(2, 5);
++  });
++
++  it.each([
++    ['opening volume just below 1.5 times normal', breakout(299_000)],
++    ['a move of exactly 1% against a flat Nifty', breakout(300_000, 505)],
++  ])('is not in play with %s', (_, today) => {
++    expect(findTrades('ABC', stock(today), index)[0].inPlay).toBe(false);
++  });
++
++  it('measures strength against Nifty, in the direction of the trade', () => {
++    const rising = {
++      ...index,
++      [DAY]: session(25_000, { 3: [25_000, 25_300, 25_000, 25_300] }),
++    };
++    const [trade] = findTrades('ABC', stock(breakout()), rising);
++    expect(trade.strengthPct).toBeCloseTo(0.8, 5);
++
++    const down = breakout().map(
++      ([t, o, h, l, c, v]): Bar => [
++        t,
++        1000 - o,
++        1000 - l,
++        1000 - h,
++        1000 - c,
++        v,
++      ],
++    );
++    const [short] = findTrades('ABC', stock(down), index);
++    expect(short).toMatchObject({ side: 'SELL', stop: 502, inPlay: true });
++  });
++
++  it('exits at the stop, or at the open when it gaps past it', () => {
++    const hit = [...breakout()];
++    hit[10] = [time(10), 505, 505, 497, 499, 1];
++    const gapped = [...breakout()];
++    gapped[10] = [time(10), 495, 499, 494, 499, 1];
++
++    expect(findTrades('ABC', stock(hit), index)[0]).toMatchObject({
++      exit: 498,
++      exitTime: '11:45',
++    });
++    expect(findTrades('ABC', stock(gapped), index)[0].exit).toBe(495);
++  });
++
++  it('takes the 12:00 close but nothing later', () => {
++    const at = (i: number) =>
++      session(500, {
++        [i]: [500, 510, 500, 510],
++        [i + 1]: [510, 510, 509, 510],
++      });
++
++    expect(findTrades('ABC', stock(at(10)), index)).toHaveLength(1);
++    expect(findTrades('ABC', stock(at(11)), index)).toHaveLength(0);
++  });
++
++  it('skips days that are not eligible', () => {
++    const cheap = Object.fromEntries(
++      Object.entries(stock(breakout())).map(([d, bars]) => [
++        d,
++        bars.map(
++          ([t, o, h, l, c, v]): Bar => [t, o / 6, h / 6, l / 6, c / 6, v],
++        ),
++      ]),
++    );
++    const thin = Object.fromEntries(
++      Object.entries(stock(breakout())).map(([d, bars]) => [
++        d,
++        bars.map(([t, o, h, l, c, v]): Bar => [t, o, h, l, c, v / 100]),
++      ]),
++    );
++    const split = breakout().map(
++      ([t, o, h, l, c, v]): Bar => [t, o / 2, h / 2, l / 2, c / 2, v],
++    );
++
++    expect(findTrades('ABC', cheap, index)).toEqual([]);
++    expect(findTrades('ABC', thin, index)).toEqual([]);
++    expect(findTrades('ABC', stock(split), index)).toEqual([]);
++    expect(findTrades('ABC', stock(breakout().slice(0, 20)), index)).toEqual(
++      [],
++    );
++  });
++});
++
++const trade = (overrides: Partial<Trade> = {}): Trade => ({
++  symbol: 'ABC',
++  date: '2026-02-02',
++  time: '10:15',
++  side: 'BUY',
++  inPlay: true,
++  openingVolumeRatio: 2,
++  strengthPct: 2,
++  entry: 500,
++  stop: 495,
++  exit: 505,
++  exitTime: '15:15',
++  grossPct: 1,
++  ...overrides,
++});
++
++describe('costs and statistics', () => {
++  it('takes real charges and slippage off every trade', () => {
++    expect(chargesPct(trade(), 50_000)).toBeCloseTo(0.107, 2);
++    expect(netRows([trade()], 0.15)[0].pct).toBeCloseTo(0.743, 2);
++  });
++
++  it('counts days, not trades, as independent', () => {
++    const spread = Array.from({ length: 40 }, (_, i) => ({
++      date: `d${i}`,
++      pct: i % 2 ? 1 : 0,
++    }));
++    const clustered = spread.map((r, i) => ({ ...r, date: `d${i % 2}` }));
++
++    expect(summarise(spread).average).toBeCloseTo(0.5);
++    expect(summarise(clustered).t).toBeLessThan(summarise(spread).t / 3);
++    expect(summarise([])).toEqual({ trades: 0, average: 0, t: 0, winPct: 0 });
++  });
++});
++
++describe('verdict', () => {
++  /** One trade a day over both halves, alternating around `grossPct`. */
++  const many = (count: number, grossPct: number): Trade[] =>
++    Array.from({ length: count }, (_, i) =>
++      trade({
++        date: new Date(Date.parse('2024-11-01') + i * 86_400_000)
++          .toISOString()
++          .slice(0, 10),
++        grossPct: grossPct + (i % 2 ? 0.5 : -0.5),
++      }),
++    );
++  const failedChecks = (trades: Trade[]) =>
++    verdict(trades)
++      .checks.map((c, i) => (c.passed ? -1 : i))
++      .filter((i) => i >= 0);
++
++  it('passes only when every check passes', () => {
++    expect(verdict(many(600, 0.6)).passed).toBe(true);
++    expect(failedChecks(many(499, 0.6))).toEqual([0]);
++    expect(verdict(many(600, 0.2)).passed).toBe(false);
++  });
++
++  it('fails when one half loses or a few days make all the profit', () => {
++    const oneHalf = many(600, 0.8).map((t) =>
++      t.date >= PLAN.secondHalfFrom ? { ...t, grossPct: 0.1 } : t,
++    );
++    const lucky = many(600, 0.24).map((t, i) =>
++      i % 120 === 0 ? { ...t, grossPct: 20 } : t,
++    );
++
++    expect(failedChecks(oneHalf)).toEqual([2]);
++    expect(failedChecks(lucky)).toContain(3);
++  });
++
++  it('ignores trades that were not in play', () => {
++    const others = many(600, 0.6).map((t) => ({ ...t, inPlay: false }));
++    expect(verdict(others).passed).toBe(false);
++  });
++});
++
++describe('withinRiskLimits', () => {
++  const at = (symbol: string, overrides: Partial<Trade> = {}) =>
++    trade({ symbol, ...overrides });
++
++  it('prefers the highest opening volume and frees a place after an exit', () => {
++    const taken = withinRiskLimits(
++      [
++        at('LOW', { openingVolumeRatio: 1.6 }),
++        at('HIGH', { openingVolumeRatio: 5, exitTime: '10:30' }),
++        at('MID', { openingVolumeRatio: 3 }),
++        at('FULL', { time: '10:30' }),
++        at('LATER', { time: '10:45' }),
++      ],
++      riskConfig,
++    );
++    expect(taken.map((t) => t.symbol)).toEqual(['HIGH', 'MID', 'LATER']);
++  });
++
++  it('drops stops outside the limits', () => {
++    const list = [
++      at('WIDE', { stop: 492 }),
++      at('TIGHT', { stop: 499 }),
++      at('EDGE', { stop: 492.5 }),
++    ];
++    expect(withinRiskLimits(list, riskConfig).map((t) => t.symbol)).toEqual([
++      'EDGE',
++    ]);
++  });
++});
++
++describe('the plan', () => {
++  it('leaves out all 46 stocks the idea was found on', () => {
++    expect(new Set(PLAN.alreadySeen).size).toBe(46);
++  });
++});
+diff --git a/apps/backend/src/research/stocksInPlay.ts b/apps/backend/src/research/stocksInPlay.ts
+new file mode 100644
+index 0000000..3a9cb0e
+--- /dev/null
++++ b/apps/backend/src/research/stocksInPlay.ts
+@@ -0,0 +1,346 @@
++import { parseHhmm } from '../clock/ist';
++import type { RiskConfig } from '../config/risk';
++import { computeCharges, ratesFor } from '../shared/charges';
++import { directionOf } from '../shared/direction';
++import type { Side } from '../types/core';
++import { inPlayPlan, type InPlayPlan } from './plan';
++
++/** [start "HH:MM", open, high, low, close, volume] of a 15-minute candle. */
++export type Bar = readonly [string, number, number, number, number, number];
++/** IST date -> that day's candles, oldest first. */
++export type Days = Readonly<Record<string, readonly Bar[]>>;
++
++export interface Trade {
++  symbol: string;
++  date: string;
++  /** Start of the candle the trade entered on. */
++  time: string;
++  side: Side;
++  inPlay: boolean;
++  openingVolumeRatio: number;
++  strengthPct: number;
++  entry: number;
++  stop: number;
++  exit: number;
++  exitTime: string;
++  /** Result before any cost, percent of the entry price. */
++  grossPct: number;
++}
++
++/** Absorbs floating-point noise on a move of exactly the limit. */
++const EPSILON = 1e-9;
++
++const mean = (values: readonly number[]): number =>
++  values.reduce((sum, v) => sum + v, 0) / values.length;
++
++/** Every first break of the 30-minute range on eligible days, filter or not. */
++export function findTrades(
++  symbol: string,
++  days: Days,
++  index: Days,
++  plan: InPlayPlan = inPlayPlan,
++): Trade[] {
++  const { eligible, signal } = plan;
++  const dates = Object.keys(days).sort();
++  const indexDates = Object.keys(index).sort();
++  const indexBefore = new Map(
++    indexDates.map((date, i) => [date, indexDates[i - 1]]),
++  );
++  const trades: Trade[] = [];
++  for (let k = eligible.minHistoryDays; k < dates.length; k += 1) {
++    const date = dates[k];
++    const bars = days[date];
++    const previous = days[dates[k - 1]];
++    const previousClose = previous[previous.length - 1][4];
++    const indexBars = index[date];
++    const indexPrevious = index[indexBefore.get(date) ?? ''];
++    if (bars.length < eligible.minCandles || !indexBars || !indexPrevious)
++      continue;
++    if (previousClose < eligible.minPreviousClose) continue;
++    const gapPct = (bars[0][1] / previousClose - 1) * 100;
++    if (Math.abs(gapPct) >= eligible.maxGapPct) continue;
++    const turnover = mean(
++      dates
++        .slice(k - eligible.turnoverDays, k)
++        .map((d) => days[d].reduce((sum, b) => sum + b[4] * b[5], 0)),
++    );
++    if (turnover < eligible.minAvgTurnover) continue;
++    const usualVolume = mean(
++      dates.slice(k - signal.volumeDays, k).map((d) => days[d][0][5]),
++    );
++    if (!(usualVolume > 0)) continue;
++
++    const found = firstBreak(bars, plan);
++    if (!found) continue;
++    const { at, side, stop } = found;
++    const indexBar = indexBars.find((b) => b[0] === bars[at][0]);
++    if (!indexBar) continue;
++    const dir = directionOf(side);
++    const indexClose = indexPrevious[indexPrevious.length - 1][4];
++    const strengthPct =
++      dir.sign * (bars[at][4] / previousClose - indexBar[4] / indexClose) * 100;
++    const result = holdToClose(bars, at + 1, side, stop, plan.exitAt);
++    if (!result) continue;
++    const openingVolumeRatio = bars[0][5] / usualVolume;
++    trades.push({
++      symbol,
++      date,
++      time: bars[at + 1][0],
++      side,
++      openingVolumeRatio,
++      strengthPct,
++      inPlay:
++        openingVolumeRatio >= signal.minOpeningVolumeRatio &&
++        strengthPct > signal.minStrengthPct + EPSILON,
++      stop,
++      ...result,
++    });
++  }
++  return trades;
++}
++
++function firstBreak(
++  bars: readonly Bar[],
++  plan: InPlayPlan,
++): { at: number; side: Side; stop: number } | undefined {
++  const { rangeCandles, lastCandleStart } = plan.signal;
++  const range = bars.slice(0, rangeCandles);
++  const high = Math.max(...range.map((b) => b[2]));
++  const low = Math.min(...range.map((b) => b[3]));
++  for (let i = rangeCandles; i < bars.length - 1; i += 1) {
++    if (parseHhmm(bars[i][0]) > parseHhmm(lastCandleStart)) return undefined;
++    if (bars[i][4] > high) return { at: i, side: 'BUY', stop: low };
++    if (bars[i][4] < low) return { at: i, side: 'SELL', stop: high };
++  }
++  return undefined;
++}
++
++function holdToClose(
++  bars: readonly Bar[],
++  from: number,
++  side: Side,
++  stop: number,
++  exitAt: string,
++):
++  | { entry: number; exit: number; exitTime: string; grossPct: number }
++  | undefined {
++  const dir = directionOf(side);
++  const entry = bars[from][1];
++  // The next candle opened beyond the stop already: no trade.
++  if (!dir.beyond(entry, stop)) return undefined;
++  const done = (exit: number, exitTime: string) => ({
++    entry,
++    exit,
++    exitTime,
++    grossPct: (dir.distance(exit, entry) / entry) * 100,
++  });
++  let last = bars[from];
++  for (const bar of bars.slice(from)) {
++    if (parseHhmm(bar[0]) >= parseHhmm(exitAt)) break;
++    const worst = side === 'BUY' ? bar[3] : bar[2];
++    if (!dir.beyond(worst, stop)) {
++      return done(dir.beyond(bar[1], stop) ? stop : bar[1], bar[0]);
++    }
++    last = bar;
++  }
++  return done(last[4], exitAt);
++}
++
++/** Charges of the trade as a percentage of its value. */
++export function chargesPct(trade: Trade, tradeValue: number): number {
++  const exitValue = (tradeValue * trade.exit) / trade.entry;
++  const [buy, sell] =
++    trade.side === 'BUY' ? [tradeValue, exitValue] : [exitValue, tradeValue];
++  return (
++    (computeCharges(buy, sell, ratesFor(trade.date)).total / tradeValue) * 100
++  );
++}
++
++export interface Summary {
++  trades: number;
++  /** Average percent per trade. */
++  average: number;
++  /** t-value with whole days as the independent unit. */
++  t: number;
++  winPct: number;
++}
++
++export function summarise(
++  rows: ReadonlyArray<{ date: string; pct: number }>,
++): Summary {
++  if (rows.length === 0) return { trades: 0, average: 0, t: 0, winPct: 0 };
++  const average = mean(rows.map((r) => r.pct));
++  const perDay = new Map<string, number>();
++  for (const { date, pct } of rows) {
++    perDay.set(date, (perDay.get(date) ?? 0) + pct - average);
++  }
++  const error =
++    Math.sqrt([...perDay.values()].reduce((sum, v) => sum + v * v, 0)) /
++    rows.length;
++  return {
++    trades: rows.length,
++    average,
++    t: error > 0 ? average / error : 0,
++    winPct: (100 * rows.filter((r) => r.pct > 0).length) / rows.length,
++  };
++}
++
++export interface NetRow {
++  date: string;
++  pct: number;
++}
++
++export function netRows(
++  trades: readonly Trade[],
++  slippagePct: number,
++  plan: InPlayPlan = inPlayPlan,
++): NetRow[] {
++  return trades.map((t) => ({
++    date: t.date,
++    pct: t.grossPct - chargesPct(t, plan.costs.tradeValue) - slippagePct,
++  }));
++}
++
++export interface Check {
++  name: string;
++  passed: boolean;
++  detail: string;
++}
++
++const pct = (value: number): string =>
++  `${value >= 0 ? '+' : ''}${value.toFixed(3)}%`;
++
++/** The pass mark written down in the plan. */
++export function verdict(
++  trades: readonly Trade[],
++  plan: InPlayPlan = inPlayPlan,
++): { passed: boolean; checks: Check[] } {
++  const rows = netRows(
++    trades.filter((t) => t.inPlay),
++    plan.costs.slippagePct,
++    plan,
++  );
++  const all = summarise(rows);
++  const first = summarise(rows.filter((r) => r.date < plan.secondHalfFrom));
++  const second = summarise(rows.filter((r) => r.date >= plan.secondHalfFrom));
++  const days = new Map<string, number>();
++  for (const r of rows) days.set(r.date, (days.get(r.date) ?? 0) + r.pct);
++  const best = new Set(
++    [...days]
++      .sort((a, b) => b[1] - a[1])
++      .slice(0, plan.pass.bestDaysRemoved)
++      .map(([date]) => date),
++  );
++  const trimmed = summarise(rows.filter((r) => !best.has(r.date)));
++  const checks: Check[] = [
++    {
++      name: `At least ${plan.pass.minTrades} trades`,
++      passed: all.trades >= plan.pass.minTrades,
++      detail: String(all.trades),
++    },
++    {
++      name: `Average above zero after costs, t at least ${plan.pass.minT}`,
++      passed: all.average > 0 && all.t >= plan.pass.minT,
++      detail: `${pct(all.average)}, t ${all.t.toFixed(1)}`,
++    },
++    {
++      name: 'Above zero in both halves',
++      passed: first.average > 0 && second.average > 0,
++      detail: `${pct(first.average)} (${first.trades}), ${pct(
++        second.average,
++      )} (${second.trades})`,
++    },
++    {
++      name: `Above zero without the ${plan.pass.bestDaysRemoved} best days`,
++      passed: trimmed.average > 0,
++      detail: pct(trimmed.average),
++    },
++  ];
++  return { passed: checks.every((c) => c.passed), checks };
++}
++
++/** In-play trades that fit the risk limits, highest opening volume first. */
++export function withinRiskLimits(
++  trades: readonly Trade[],
++  risk: Pick<
++    RiskConfig,
++    | 'maxOpenPositions'
++    | 'maxTradesPerDay'
++    | 'maxStopDistancePct'
++    | 'minStopDistancePct'
++  >,
++): Trade[] {
++  const byDay = new Map<string, Trade[]>();
++  for (const trade of trades.filter((t) => t.inPlay)) {
++    const stopDistance = Math.abs(trade.entry - trade.stop) / trade.entry;
++    if (
++      stopDistance > risk.maxStopDistancePct ||
++      stopDistance < risk.minStopDistancePct
++    )
++      continue;
++    byDay.set(trade.date, [...(byDay.get(trade.date) ?? []), trade]);
++  }
++  const taken: Trade[] = [];
++  for (const day of byDay.values()) {
++    const today: Trade[] = [];
++    const queue = [...day].sort(
++      (a, b) =>
++        a.time.localeCompare(b.time) ||
++        b.openingVolumeRatio - a.openingVolumeRatio,
++    );
++    for (const trade of queue) {
++      if (today.length >= risk.maxTradesPerDay) break;
++      const open = today.filter((t) => t.exitTime >= trade.time).length;
++      if (open < risk.maxOpenPositions) today.push(trade);
++    }
++    taken.push(...today);
++  }
++  return taken;
++}
++
++const line = (label: string, s: Summary): string =>
++  `  ${label.padEnd(44)} ${String(s.trades).padStart(6)} trades  ${pct(
++    s.average,
++  ).padStart(8)}  t ${s.t.toFixed(1).padStart(5)}  wins ${s.winPct.toFixed(
++    0,
++  )}%`;
++
++export function formatReport(
++  trades: readonly Trade[],
++  risk: Parameters<typeof withinRiskLimits>[1],
++  plan: InPlayPlan = inPlayPlan,
++): string {
++  const inPlay = trades.filter((t) => t.inPlay);
++  const gross = (list: readonly Trade[]) =>
++    summarise(list.map((t) => ({ date: t.date, pct: t.grossPct })));
++  const net = (list: readonly Trade[], slippage = plan.costs.slippagePct) =>
++    summarise(netRows(list, slippage, plan));
++  const { passed, checks } = verdict(trades, plan);
++  return [
++    `Stocks in play, ${plan.from} to ${plan.to}, stocks traded: ${
++      new Set(inPlay.map((t) => t.symbol)).size
++    }`,
++    '',
++    'Before costs',
++    line('In play', gross(inPlay)),
++    line('All other breakouts', gross(trades.filter((t) => !t.inPlay))),
++    '',
++    `After charges and ${plan.costs.slippagePct}% slippage`,
++    line('In play', net(inPlay)),
++    line('  buys', net(inPlay.filter((t) => t.side === 'BUY'))),
++    line('  sells', net(inPlay.filter((t) => t.side === 'SELL'))),
++    line('  inside the risk.ts limits', net(withinRiskLimits(trades, risk))),
++    '',
++    'In play, after charges, at other slippage levels',
++    ...plan.costs.alsoShowSlippagePct.map((s) =>
++      line(`${s}% slippage`, net(inPlay, s)),
++    ),
++    '',
++    'Pass mark (fixed before the test)',
++    ...checks.map(
++      (c) => `  ${c.passed ? 'PASS' : 'FAIL'}  ${c.name}: ${c.detail}`,
++    ),
++    '',
++    `RESULT: ${passed ? 'PASSED' : 'FAILED'}`,
++  ].join('\n');
++}
+diff --git a/docs/research/stocks-in-play.md b/docs/research/stocks-in-play.md
+new file mode 100644
+index 0000000..02500fb
+--- /dev/null
++++ b/docs/research/stocks-in-play.md
+@@ -0,0 +1,54 @@
++# Test plan: stocks in play
++
++Written on 24 December 2026, **before** the test was run. The rules, costs and pass mark below are fixed in `src/research/plan.ts` and the script has no option to change them. If one changes after results are seen, the result no longer counts.
++
++## Why
++
++In earlier tests on 46 stocks, a break of the first 30 minutes' range made almost nothing on average. One filter looked better in every group: unusually high opening volume plus a move at least 1% stronger than Nifty. It was the best of about ten filters tried, so it may be luck. This test uses stocks that were not part of that search.
++
++## Test 1: does it make money on unseen stocks?
++
++| Item                  | Rule                                                                                                                                                                                                                                                             |
++| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
++| Stocks                | The Nifty 500 file, minus the 46 stocks already looked at                                                                                                                                                                                                        |
++| Period                | 17 October 2024 to 23 December 2026, 15-minute candles                                                                                                                                                                                                           |
++| Stock-day is eligible | 20 earlier sessions; previous close at least ₹100; average daily turnover over 20 sessions at least ₹25 crore; opening gap under 20% (bigger ones are treated as bad data)                                                                                       |
++| In play               | First 15-minute volume at least 1.5 times its average over the previous 14 sessions                                                                                                                                                                              |
++| Entry signal          | The first 15-minute close, from 10:00 to 12:00, beyond the high or low of 09:15–09:45. At that close the move since yesterday must beat Nifty's by more than 1%, in the trade's direction. If the first break does not qualify, the stock is skipped for the day |
++| Entry price           | Open of the next 15-minute candle                                                                                                                                                                                                                                |
++| Exit                  | Stop at the other side of the 30-minute range, otherwise 15:15. When a candle opens beyond the stop, the open is used                                                                                                                                            |
++| Costs                 | Actual charges for a ₹50,000 trade on that date, plus 0.15% slippage for the round trip                                                                                                                                                                          |
++
++**It passes only if all of these hold, after costs:**
++
++1. At least 500 trades.
++2. The average trade is above zero, with a t-value of at least 3 (days, not trades, count as independent).
++3. The average is above zero in both halves of the period.
++4. The average stays above zero without the five best days.
++
++The bar is higher than usual (t of 3, not 2) because this filter was picked from about ten.
++
++**Also reported, but not part of the pass mark:** buys and sells separately, other slippage levels, all breakouts without the filter, and the trades Aegis could take inside `risk.ts` (stop at most 1.5% away, 2 open positions, 5 trades a day, highest opening volume first).
++
++## Test 2: what does slippage really cost?
++
++From the bid and ask prices Aegis has recorded: once a minute per stock between 09:45 and 15:15, the cost of buying ₹50,000 at the ask side and selling it at the bid side at that moment, as a percentage of the mid price. If the typical cost for smaller stocks is above 0.15%, a pass in test 1 does not count.
++
++## Known weak points
++
++- The stock list is today's Nifty 500, so companies that did badly and dropped out are missing. That flatters buys more than sells.
++- 15-minute candles do not show the order of moves inside a candle. When the stop is touched, the test assumes it was hit.
++- Aegis has mostly recorded large companies, so test 2 may understate slippage for smaller ones.
++
++## After the result
++
++- **Pass:** build it in Aegis as a paper-only setup next.
++- **Fail:** stop looking for intraday entries based on price and volume.
++
++## Running it
++
++Run both in `apps/backend`. Neither places orders or changes the trading code; the first only writes to `data/research/`, the second also opens the database read-only.
++
++1. Save the Nifty 500 list as `data-ref/ind_nifty500list.csv` ("Index Constituent" on <https://www.niftyindices.com/indices/equity/broad-based-indices/Nifty-500>).
++2. `npm run research:slippage`
++3. **Stop Aegis** and wait until the market is closed: a second Kite login ends the first one. Then `npm run research:in-play -- --check` tries the login with 3 stocks, and `npm run research:in-play` runs the test. Log in when it prints the link. Downloads are kept, so it can be stopped and started again.
+diff --git a/docs/user-manual.md b/docs/user-manual.md
+index 6772943..41f1b17 100644
+--- a/docs/user-manual.md
++++ b/docs/user-manual.md
+@@ -551,6 +551,8 @@ Run npm commands in `apps/backend`.
+ | `npm run sim:scorecard -- ...`            | Running totals per config (11)         |
+ | `npm run scanner:scorecard -- ...`        | Check the scanner's picks (5.5)        |
+ | `npm run news:eval`                       | Measure news-scoring accuracy          |
++| `npm run research:in-play`                | Test plan 1, stop Aegis first          |
++| `npm run research:slippage`               | Test plan 2, reads recorded ticks      |
+ 
+ | Endpoint                                                 | Purpose                                                |
+ | -------------------------------------------------------- | ------------------------------------------------------ | --------- | ------- | -------------- |

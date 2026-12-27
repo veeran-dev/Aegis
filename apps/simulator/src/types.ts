@@ -4,8 +4,8 @@ export type SimStatus = 'starting' | 'running' | 'paused' | 'finished' | 'stoppe
 
 export interface RuleOverride {
   key: string;
-  from: number;
-  to: number;
+  from: number | string;
+  to: number | string;
 }
 
 export interface SimState {
@@ -128,8 +128,143 @@ export interface SimReport {
   breaksAt: FunnelStage | null;
 }
 
+export type SourceName = 'recorded' | 'candles';
+
+export interface DayOption {
+  date: string;
+  instruments: Array<{ symbol: string; ticks: number }>;
+}
+
+export interface Setting {
+  key: string;
+  value: number;
+  label: string;
+  help: string;
+  min: number;
+  max: number;
+  whole: boolean;
+}
+
+export interface SettingGroup {
+  id: string;
+  title: string;
+  /** The switch these settings depend on. */
+  needs?: string;
+  note?: string;
+  settings: Setting[];
+}
+
+/** Rule changes on top of the current rules; empty means the current rules. */
+export interface SetupChoice {
+  name: string;
+  experiments: string[];
+  overrides: Record<string, number>;
+}
+
 export interface SimOptions {
-  days: Array<{ date: string; instruments: Array<{ symbol: string; ticks: number }> }>;
+  /** Newest day first. */
+  recorded: { days: DayOption[]; error?: string };
+  candles: { days: DayOption[]; error?: string };
   speeds: string[];
   rules: Array<{ key: string; value: number }>;
+  settings: SettingGroup[];
+  experiments: Array<{ name: string; description: string }>;
+  configs: Array<SetupChoice & { description: string }>;
+  risk: {
+    capital: number;
+    riskPerTradePct: number;
+    maxPositionValuePct: number;
+    maxOpenPositions: number;
+    maxTradesPerDay: number;
+    dailyLossLimitPct: number;
+    minStopDistancePct: number;
+    maxStopDistancePct: number;
+    minRewardRisk: number;
+    maxCostToRiskR: number;
+  };
 }
+
+export interface RunTotals {
+  days: number;
+  signals: number;
+  approved: number;
+  trades: number;
+  wins: number;
+  grossPnl: number;
+  charges: number;
+  netPnl: number;
+  totalR: number;
+  maxDrawdown: number;
+}
+
+export interface TradeRow {
+  date: string;
+  symbol: string;
+  side: string;
+  setupLabel: string;
+  quantity: number;
+  entry: number;
+  exit?: number;
+  exitReason?: string;
+  entryTime?: string;
+  exitTime?: string;
+  initialStop?: number;
+  grossPnl: number;
+  charges: number;
+  netPnl: number;
+  r: number;
+}
+
+export interface RejectedRow {
+  date: string;
+  time: string;
+  symbol: string;
+  side: string;
+  setupLabel: string;
+  entry: number;
+  stopLoss: number;
+  failed: string[];
+}
+
+export interface GroupRow {
+  name: string;
+  trades: number;
+  wins: number;
+  netPnl: number;
+  r: number;
+}
+
+export interface CountRow {
+  label: string;
+  setup?: string;
+  count: number;
+}
+
+export interface SetupAnalysis {
+  totals: RunTotals;
+  averageR: number;
+  averageWin: number;
+  averageLoss: number;
+  unfilled: number;
+  days: Array<{ date: string; trades: number; netPnl: number }>;
+  trades: TradeRow[];
+  bySetup: GroupRow[];
+  bySymbol: GroupRow[];
+  byExit: GroupRow[];
+  rejected: RejectedRow[];
+  rejectReasons: CountRow[];
+  blockers: CountRow[];
+  findings: string[];
+}
+
+export interface TestSide {
+  name: string;
+  applied: RuleOverride[];
+  analysis: SetupAnalysis;
+}
+
+export type TestState =
+  | { status: 'idle' }
+  | { status: 'running'; date?: string; done: number; total: number }
+  | { status: 'finished' | 'stopped'; days: string[]; symbols: string[]; setup: TestSide; against: TestSide }
+  | { status: 'error'; error: string };

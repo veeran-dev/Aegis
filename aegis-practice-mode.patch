@@ -1,0 +1,1430 @@
+diff --git a/apps/backend/.env.example b/apps/backend/.env.example
+index 075d319..b3ec434 100644
+--- a/apps/backend/.env.example
++++ b/apps/backend/.env.example
+@@ -10,5 +10,7 @@ EVENT_SPILL_DIR=data/event-spill
+ 
+ # Trading pipeline (paper). Include NSE:NIFTY 50 in the watchlist for the market regime.
+ TRADING_ENABLED=false
++# on: also take the simple practice trades (paper only, see docs/user-manual.md).
++PRACTICE_MODE=off
+ # Optional: enables news scoring with Claude (billed API key, not a Pro plan).
+ # ANTHROPIC_API_KEY=
+diff --git a/apps/backend/configs/README.md b/apps/backend/configs/README.md
+index edb9819..2f386c6 100644
+--- a/apps/backend/configs/README.md
++++ b/apps/backend/configs/README.md
+@@ -15,7 +15,7 @@ and the nightly comparison. It changes nothing live: the live rules stay in
+ 
+ - `experiments`: named switches (see `RULE_EXPERIMENTS` in
+   `src/simulator/ruleOverrides.ts`): `orbTrendGate`, `volByTimeOfDay`, `orbLite`,
+-  `sidewaysAllSetups`, `scoring`.
++  `sidewaysAllSetups`, `scoring`, `practice`.
+ - `overrides`: numeric thresholds from the allowlist (`orb.*`, `breakout.*`,
+   `pullback.*`, `filters.*`, `stop.*`, `targets.*`, `scoring.*`, `regime.minNiftyMovePct`, ...).
+ - Keep 2-4 configs at a time, and decide them before looking at results: with
+diff --git a/apps/backend/configs/practice.json b/apps/backend/configs/practice.json
+new file mode 100644
+index 0000000..646ac7d
+--- /dev/null
++++ b/apps/backend/configs/practice.json
+@@ -0,0 +1,5 @@
++{
++  "name": "practice",
++  "description": "What PRACTICE_MODE=on trades on paper: gap that keeps going and first 30-minute breakout, both with Nifty.",
++  "experiments": ["practice"]
++}
+diff --git a/apps/backend/src/analytics/ruleGlossary.ts b/apps/backend/src/analytics/ruleGlossary.ts
+index 0668bb5..e4f2be9 100644
+--- a/apps/backend/src/analytics/ruleGlossary.ts
++++ b/apps/backend/src/analytics/ruleGlossary.ts
+@@ -60,6 +60,13 @@ export const RULE_LABELS: Readonly<Record<string, string>> = {
+   C6_VOL: 'Trigger candle volume too low',
+   SCORE: 'Too many warning signs',
+   SCORE_SHADOW: 'Score (information only)',
++  // Practice mode
++  P1: 'Practice entry seen',
++  P2: 'Candles missing since the open',
++  P3: 'Nifty is not moving the same way',
++  P4: 'Stop would be too far away',
++  P5: 'News is against the trade',
++  P6: 'Another stock in this sector is open',
+   // Stop and targets (layers 5-6)
+   S1: 'Stop attached',
+   S2: 'Stop could not be placed beyond the structure',
+@@ -102,6 +109,9 @@ export const SETUP_LABELS: Readonly<Record<string, string>> = {
+   ORB: 'Opening range breakout',
+   LEVEL_BREAKOUT: 'Level breakout',
+   VWAP_PULLBACK: 'VWAP pullback',
++  PRACTICE: 'Practice',
++  PRACTICE_GAP: 'Practice: gap that keeps going',
++  PRACTICE_ORB: 'Practice: first 30-minute breakout',
+ };
+ 
+ export const ruleLabel = (id: string): string => RULE_LABELS[id] ?? id;
+diff --git a/apps/backend/src/config/config.spec.ts b/apps/backend/src/config/config.spec.ts
+index 56c29d9..51667cb 100644
+--- a/apps/backend/src/config/config.spec.ts
++++ b/apps/backend/src/config/config.spec.ts
+@@ -90,3 +90,23 @@ describe('config immutability', () => {
+     );
+   });
+ });
++
++describe('PRACTICE_MODE', () => {
++  it('is off unless switched on', () => {
++    expect(loadTradingEnv(VALID).practice).toBe(false);
++    expect(loadTradingEnv({ ...VALID, PRACTICE_MODE: 'on' }).practice).toBe(
++      true,
++    );
++  });
++
++  it('is refused outside paper mode', () => {
++    expect(() =>
++      loadTradingEnv({
++        ...VALID,
++        PRACTICE_MODE: 'on',
++        TRADING_MODE: 'live',
++        CONFIRM_LIVE: 'yes',
++      }),
++    ).toThrow(/PRACTICE_MODE/);
++  });
++});
+diff --git a/apps/backend/src/config/env.ts b/apps/backend/src/config/env.ts
+index f35c696..b2f50ab 100644
+--- a/apps/backend/src/config/env.ts
++++ b/apps/backend/src/config/env.ts
+@@ -11,6 +11,7 @@ const envSchema = z
+     DATABASE_URL: z.string().url(),
+     ANTHROPIC_API_KEY: z.string().min(1).optional(),
+     ANTHROPIC_MODEL: z.string().min(1).optional(),
++    PRACTICE_MODE: z.enum(['on', 'off']).default('off'),
+     TRADING_ENABLED: z.enum(['true', 'false']).default('false'),
+     MARKET_DATA_WATCHLIST: z.string().default('NSE:TCS'),
+     EVENT_SPILL_DIR: z.string().min(1).default('data/event-spill'),
+@@ -24,6 +25,13 @@ const envSchema = z
+         message: 'TRADING_MODE=live requires CONFIRM_LIVE=yes',
+       });
+     }
++    if (env.TRADING_MODE !== 'paper' && env.PRACTICE_MODE === 'on') {
++      ctx.addIssue({
++        code: z.ZodIssueCode.custom,
++        path: ['PRACTICE_MODE'],
++        message: 'PRACTICE_MODE=on only works with TRADING_MODE=paper',
++      });
++    }
+   });
+ 
+ export interface TradingEnv {
+@@ -35,6 +43,8 @@ export interface TradingEnv {
+   readonly logDir: string;
+   /** The trading pipeline only runs when explicitly enabled. */
+   readonly tradingEnabled: boolean;
++  /** Practice entries on top of the rule set; paper mode only. */
++  readonly practice: boolean;
+   /** News scoring runs only when a key is set; otherwise news stays neutral. */
+   readonly anthropicApiKey?: string;
+   readonly anthropicModel?: string;
+@@ -66,6 +76,7 @@ export function loadTradingEnv(
+     eventSpillDir: env.EVENT_SPILL_DIR,
+     logDir: env.LOG_DIR,
+     tradingEnabled: env.TRADING_ENABLED === 'true',
++    practice: env.PRACTICE_MODE === 'on',
+     ...(env.ANTHROPIC_API_KEY
+       ? { anthropicApiKey: env.ANTHROPIC_API_KEY }
+       : {}),
+diff --git a/apps/backend/src/config/rules.ts b/apps/backend/src/config/rules.ts
+index 1d81337..bd9462b 100644
+--- a/apps/backend/src/config/rules.ts
++++ b/apps/backend/src/config/rules.ts
+@@ -129,6 +129,28 @@ export const rules = deepFreeze({
+     /** Sessions a slot needs for the time-of-day ratio; fewer falls back to rolling. */
+     minProfileSessions: 5,
+   },
++  /**
++   * Practice mode (docs/rules.md): two simple entries that trade on most days,
++   * so there are paper trades to learn from. Not profitable in past data. Off
++   * here; PRACTICE_MODE=on switches it on in paper, and it can never run live.
++   */
++  practice: {
++    enabled: false as boolean,
++    /** A gap entry needs an open this far from the previous close. */
++    minGapPct: 1,
++    gapCheckAt: '09:45',
++    /** The first 30 minutes, in 5m candles. */
++    rangeCandles: 6,
++    /** Only every 15-minute close can break the range. */
++    closeMinutes: 15,
++    /** Last 15-minute close that may break the range. */
++    orbUntil: '12:00',
++    /** How far past the close the limit order may pay (a fraction). */
++    entryOffsetPct: 0.0005,
++    /** Room above the closest stop that still covers the charges. */
++    minStopMargin: 1.03,
++    validCandles: 1,
++  },
+   /**
+    * Penalty scoring: confirmations cost points instead of blocking the trade.
+    * - 'OFF': not computed.
+diff --git a/apps/backend/src/execution/executionStore.spec.ts b/apps/backend/src/execution/executionStore.spec.ts
+index c9033d5..dbcf255 100644
+--- a/apps/backend/src/execution/executionStore.spec.ts
++++ b/apps/backend/src/execution/executionStore.spec.ts
+@@ -51,4 +51,37 @@ describe('PgExecutionStore', () => {
+       'unique violation',
+     );
+   });
++
++  it('restores the setup, so a practice trade keeps its exits after a restart', async () => {
++    const row = {
++      id: 'p1',
++      signal_id: 's1',
++      symbol: 'NSE:TCS',
++      side: 'BUY',
++      state: 'OPEN_FULL',
++      quantity: 10,
++      entry_price: '500',
++      stop_loss: '496',
++      t1: '504',
++      t2: '508',
++      realized_pnl: '0',
++      opened_at: new Date(0),
++    };
++    const store = new PgExecutionStore(
++      {
++        query: (async () => ({
++          rows: [
++            { ...row, setup: 'PRACTICE_ORB' },
++            { ...row, setup: null },
++          ],
++        })) as never,
++      },
++      'paper',
++      async () => undefined,
++    );
++
++    const [practice, unknown] = await store.loadOpen();
++    expect(practice.setup).toBe('PRACTICE_ORB');
++    expect(unknown).not.toHaveProperty('setup');
++  });
+ });
+diff --git a/apps/backend/src/execution/executionStore.ts b/apps/backend/src/execution/executionStore.ts
+index 61186e8..ecc24d0 100644
+--- a/apps/backend/src/execution/executionStore.ts
++++ b/apps/backend/src/execution/executionStore.ts
+@@ -38,6 +38,7 @@ export class PgExecutionStore implements SignalTagStore, OpenPositionReader {
+     const result = await this.pool.query<{
+       id: string;
+       signal_id: string;
++      setup: Position['setup'] | null;
+       symbol: string;
+       side: Position['side'];
+       state: Position['state'];
+@@ -49,15 +50,19 @@ export class PgExecutionStore implements SignalTagStore, OpenPositionReader {
+       realized_pnl: string;
+       opened_at: Date;
+     }>(
+-      `SELECT id, signal_id, symbol, side, state, quantity, entry_price,
+-              stop_loss, t1, t2, realized_pnl, opened_at
+-       FROM positions WHERE mode = $1 AND closed_at IS NULL
+-         AND state IN ('ENTRY_PENDING', 'OPEN_FULL', 'OPEN_HALF_BE')`,
++      `SELECT p.id, p.signal_id, s.setup, p.symbol, p.side, p.state,
++              p.quantity, p.entry_price, p.stop_loss, p.t1, p.t2,
++              p.realized_pnl, p.opened_at
++       FROM positions p
++       LEFT JOIN signals s ON s.id = p.signal_id AND s.mode = p.mode
++       WHERE p.mode = $1 AND p.closed_at IS NULL
++         AND p.state IN ('ENTRY_PENDING', 'OPEN_FULL', 'OPEN_HALF_BE')`,
+       [this.mode],
+     );
+     return result.rows.map((row) => ({
+       id: row.id,
+       signalId: row.signal_id,
++      ...(row.setup ? { setup: row.setup } : {}),
+       symbol: row.symbol,
+       side: row.side,
+       state: row.state,
+diff --git a/apps/backend/src/execution/executor.ts b/apps/backend/src/execution/executor.ts
+index 85458a5..b240864 100644
+--- a/apps/backend/src/execution/executor.ts
++++ b/apps/backend/src/execution/executor.ts
+@@ -44,6 +44,7 @@ import {
+   type PositionCtx,
+   type PositionEvent,
+ } from './positionMachine';
++import { isPracticeSetup } from '../shared/practice';
+ import { planReconcile } from './reconcile';
+ 
+ export interface TickSizeSource {
+@@ -1182,6 +1183,7 @@ function newPositionFromSaved(
+   const risk = Math.abs(position.entryPrice - position.stopLoss);
+   return {
+     signalId: position.signalId,
++    fixedExits: isPracticeSetup(position.setup),
+     symbol: position.symbol,
+     side: position.side,
+     state: position.state === 'OPEN_HALF_BE' ? 'OPEN_HALF_BE' : 'OPEN_FULL',
+diff --git a/apps/backend/src/execution/positionMachine.spec.ts b/apps/backend/src/execution/positionMachine.spec.ts
+index fef07b7..30d9f59 100644
+--- a/apps/backend/src/execution/positionMachine.spec.ts
++++ b/apps/backend/src/execution/positionMachine.spec.ts
+@@ -741,3 +741,43 @@ describe('exit retries', () => {
+     );
+   });
+ });
++
++describe('practice trades', () => {
++  const practice = { ...signal, setup: 'PRACTICE_ORB' as const };
++  const open = () =>
++    run(newPosition(practice, 50, 0.05, RATES), [
++      { type: 'ENTRY_FILL', qty: 50, price: 500.65 },
++      { type: 'ENTRY_CLOSED' },
++    ]).ctx;
++
++  it('ignore the VWAP exit, the time stop and trailing', () => {
++    const slow = Array.from({ length: 15 }, () => ({
++      type: 'CANDLE' as const,
++      candle: candle({ close: 499.5, vwap: 505 }),
++    }));
++    expect(run(open(), slow).actions).toEqual([]);
++
++    const half = run(open(), [
++      { type: 'TICK', price: 503.7 },
++      { type: 'EXIT_FILL', qty: 25, price: 503.7, reason: 'T1' },
++    ]).ctx;
++    expect(half.state).toBe('OPEN_HALF_BE');
++    expect(
++      run(half, [
++        { type: 'CANDLE', candle: candle({ close: 505, recentLows: [504] }) },
++      ]).actions,
++    ).toEqual([]);
++  });
++
++  it('still close at the target, on the kill switch and at square-off', () => {
++    for (const [event, reason] of [
++      [{ type: 'TICK', price: 506 }, 'TARGET'],
++      [{ type: 'KILL_SWITCH' }, 'KILL_SWITCH'],
++      [{ type: 'SQUARE_OFF' }, 'SQUARE_OFF'],
++    ] as Array<[PositionEvent, string]>) {
++      expect(run(open(), [event]).actions).toEqual([
++        { type: 'EXIT', qty: 50, reason },
++      ]);
++    }
++  });
++});
+diff --git a/apps/backend/src/execution/positionMachine.ts b/apps/backend/src/execution/positionMachine.ts
+index 3f768ce..44dc880 100644
+--- a/apps/backend/src/execution/positionMachine.ts
++++ b/apps/backend/src/execution/positionMachine.ts
+@@ -2,6 +2,7 @@ import type { CostRates } from '../config/costs';
+ import { executionConfig, type ExecutionConfig } from '../config/execution';
+ import { rules, type RulesConfig } from '../config/rules';
+ import { computeCharges } from '../shared/charges';
++import { isPracticeSetup } from '../shared/practice';
+ import { directionOf, type Direction } from '../shared/direction';
+ import type { Side } from '../types/core';
+ import type { ExitReason, PositionState } from '../types/order';
+@@ -10,6 +11,11 @@ import { roundToTick } from '../signal-engine/tick';
+ 
+ export interface PositionCtx {
+   signalId: string;
++  /**
++   * Practice trades: only the stop, targets, breakeven move, news and square-off
++   * close them; no VWAP exit, time stop or trailing.
++   */
++  fixedExits: boolean;
+   symbol: string;
+   side: Side;
+   state: PositionState;
+@@ -91,6 +97,7 @@ export function newPosition(
+ ): PositionCtx {
+   return {
+     signalId: signal.id,
++    fixedExits: isPracticeSetup(signal.setup),
+     symbol: signal.symbol,
+     side: signal.side,
+     state: 'ENTRY_PENDING',
+@@ -271,6 +278,7 @@ function onCandle(
+     candlesOpen: ctx.candlesOpen + 1,
+     lastPrice: candle.close,
+   };
++  if (aged.fixedExits) return { ctx: aged, actions: [] };
+   const m = config.manage;
+ 
+   // M5: the close is beyond VWAP against the trade by more than 0.2 ATR5.
+diff --git a/apps/backend/src/orchestrator/trading.runtime.ts b/apps/backend/src/orchestrator/trading.runtime.ts
+index 0a9518c..cc33403 100644
+--- a/apps/backend/src/orchestrator/trading.runtime.ts
++++ b/apps/backend/src/orchestrator/trading.runtime.ts
+@@ -114,6 +114,11 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
+     });
+     this.nest.log(`Trading log file: ${logFile}`);
+     this.logger = logger;
++    if (env.practice) {
++      this.nest.log(
++        'Practice mode is ON: simple practice entries also trade on paper.',
++      );
++    }
+     const pool = new Pool({ connectionString: env.databaseUrl });
+     this.pool = pool;
+     const candles = new PgCandleRepository(pool);
+@@ -150,6 +155,7 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
+       },
+       logger,
+       mode: env.mode,
++      practice: env.practice,
+       watchlist,
+       candles,
+       history: this.history,
+diff --git a/apps/backend/src/orchestrator/tradingSystem.spec.ts b/apps/backend/src/orchestrator/tradingSystem.spec.ts
+index f1a2a25..494ffcc 100644
+--- a/apps/backend/src/orchestrator/tradingSystem.spec.ts
++++ b/apps/backend/src/orchestrator/tradingSystem.spec.ts
+@@ -1,3 +1,4 @@
++import { applyRuleExperiments } from '../simulator/ruleOverrides';
+ import type { MinuteBar } from '../market-data/backfill';
+ import { SimClock } from '../clock/simClock';
+ import { istTime } from '../../test/factories/risk';
+@@ -296,6 +297,25 @@ describe('createTradingSystem', () => {
+       }),
+     ).toThrow('Live mode needs an explicit broker');
+   });
++
++  it('refuses practice mode in live, however it is switched on', () => {
++    const live = {
++      ...({} as Parameters<typeof createTradingSystem>[0]),
++      mode: 'live' as const,
++      watchlist: [],
++      broker: {} as never,
++      tagStore: {} as never,
++      recovery: {} as never,
++    };
++    const { config } = applyRuleExperiments(['practice']);
++
++    expect(() => createTradingSystem({ ...live, practice: true })).toThrow(
++      'Practice mode is paper only',
++    );
++    expect(() => createTradingSystem({ ...live, rulesConfig: config })).toThrow(
++      'Practice mode is paper only',
++    );
++  });
+ });
+ 
+ describe('loadCircuits', () => {
+diff --git a/apps/backend/src/orchestrator/tradingSystem.ts b/apps/backend/src/orchestrator/tradingSystem.ts
+index 852fa86..7dcb30f 100644
+--- a/apps/backend/src/orchestrator/tradingSystem.ts
++++ b/apps/backend/src/orchestrator/tradingSystem.ts
+@@ -114,6 +114,8 @@ export interface TradingSystemDeps {
+    * only: the live runtime never passes it. Risk limits cannot be overridden.
+    */
+   rulesConfig?: RulesConfig;
++  /** Switches on the practice entries; refused in live mode. */
++  practice?: boolean;
+   newId: () => string;
+   /** Omit for the PaperBroker; a live broker is only accepted when mode is live. */
+   broker?: Broker;
+@@ -145,6 +147,13 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+   if (mode === 'live' && (!deps.tagStore || !deps.recovery)) {
+     throw new Error('Live mode requires durable execution recovery and tags.');
+   }
++  const baseRules = deps.rulesConfig ?? rules;
++  const rulesConfig: RulesConfig = deps.practice
++    ? { ...baseRules, practice: { ...baseRules.practice, enabled: true } }
++    : baseRules;
++  if (mode === 'live' && rulesConfig.practice.enabled) {
++    throw new Error('Practice mode is paper only and cannot run live.');
++  }
+   const referenceData = deps.referenceData ?? getReferenceData();
+   const indexSymbol = instrumentConfig.indexSymbol;
+   const withIndex = (stocks: readonly string[]) => [
+@@ -258,7 +267,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+     events: new ConfigEventCalendar(referenceData),
+     logger,
+     newId: deps.newId,
+-    ...(deps.rulesConfig ? { config: deps.rulesConfig } : {}),
++    config: rulesConfig,
+   });
+   const risk = new RiskManager({
+     clock,
+diff --git a/apps/backend/src/shared/practice.ts b/apps/backend/src/shared/practice.ts
+new file mode 100644
+index 0000000..1580ab0
+--- /dev/null
++++ b/apps/backend/src/shared/practice.ts
+@@ -0,0 +1,10 @@
++import type { SetupName } from '../types/signal';
++
++const PRACTICE_SETUPS: ReadonlySet<SetupName> = new Set([
++  'PRACTICE_GAP',
++  'PRACTICE_ORB',
++]);
++
++/** Setups that only exist in practice mode (paper trading). */
++export const isPracticeSetup = (setup: SetupName | undefined): boolean =>
++  setup !== undefined && PRACTICE_SETUPS.has(setup);
+diff --git a/apps/backend/src/signal-engine/engine.spec.ts b/apps/backend/src/signal-engine/engine.spec.ts
+index c451f4f..cc54975 100644
+--- a/apps/backend/src/signal-engine/engine.spec.ts
++++ b/apps/backend/src/signal-engine/engine.spec.ts
+@@ -12,6 +12,7 @@ import {
+   snapshot5m,
+ } from '../../test/factories/signals';
+ import { RecordingLogger } from '../../test/mocks/memoryEventStore';
++import { rules, type RulesConfig } from '../config/rules';
+ import { SignalEngine } from './engine';
+ import type { IndicatorHistory } from './ports';
+ import {
+@@ -50,6 +51,7 @@ function harness(
+     sectors?: SectorProvider;
+     stocks?: string[];
+     calendar?: EventCalendar;
++    config?: RulesConfig;
+   } = {},
+ ) {
+   const clock = new SimClock(istAt('08:30:00'));
+@@ -70,6 +72,7 @@ function harness(
+     sectors: options.sectors ?? new ConfigSectors(),
+     events: options.calendar ?? new ConfigEventCalendar(),
+     logger,
++    ...(options.config ? { config: options.config } : {}),
+     newId: () => `sig-${++counter}`,
+   });
+   const stocks = options.stocks ?? [TCS, INFY];
+@@ -657,3 +660,50 @@ describe('SignalEngine', () => {
+     expect(run()).toBe(run());
+   });
+ });
++
++describe('practice mode', () => {
++  const PRACTICE: RulesConfig = {
++    ...rules,
++    practice: { ...rules.practice, enabled: true },
++  };
++  /** Quiet from 09:15 to 10:55, then an 11:00 close above the first 30 minutes. */
++  const window = (symbol: string, last: number): IndicatorSnapshot[] =>
++    Array.from({ length: 21 }, (_, i) =>
++      snap(symbol, '09:20', '5m', {
++        ts: new Date(istAt('09:20:00').getTime() + i * 300_000),
++        ...(i === 20 ? { close: last, high: Math.max(501, last) } : {}),
++      }),
++    );
++  const day = (config?: RulesConfig) => {
++    const h = harness({ stocks: [TCS], ...(config ? { config } : {}) });
++    openDay(h, [TCS]);
++    h.history.bySymbol.set(
++      INDEX,
++      window(INDEX, 0).map((s) => ({ ...s, open: 24_050, close: 24_080 })),
++    );
++    closeCandle(h, '11:00', { [TCS]: window(TCS, 502) }, { quarter: true });
++    return h;
++  };
++
++  it('is off by default', () => {
++    expect(day().ofType('signal.created')).toHaveLength(0);
++  });
++
++  it('trades on its own row, and once per stock per day', () => {
++    const h = day(PRACTICE);
++
++    expect(h.ofType('signal.created').map((e) => e.payload)).toMatchObject([
++      { symbol: TCS, side: 'BUY', setup: 'PRACTICE_ORB' },
++    ]);
++    const rows = h
++      .ofType('rule.evaluated')
++      .map((e) => e.payload)
++      .filter((e) => e.ts.getTime() === istAt('11:00:00').getTime());
++    expect(rows.map((r) => r.outcome)).toEqual(['SKIPPED', 'SIGNAL']);
++
++    const { id } = h.ofType('signal.created')[0].payload;
++    h.exec.emit('signal.expired', { signalId: id, reason: 'expired' });
++    closeCandle(h, '11:15', { [TCS]: window(TCS, 503) }, { quarter: true });
++    expect(h.ofType('signal.created')).toHaveLength(1);
++  });
++});
+diff --git a/apps/backend/src/signal-engine/engine.ts b/apps/backend/src/signal-engine/engine.ts
+index e5c812f..fc743cc 100644
+--- a/apps/backend/src/signal-engine/engine.ts
++++ b/apps/backend/src/signal-engine/engine.ts
+@@ -10,7 +10,8 @@ import type { IndicatorSnapshot } from '../types/indicators';
+ import type { LevelsSnapshot } from '../types/levels';
+ import type { Bias, Signal } from '../types/signal';
+ import { ContextBuilder } from './contextBuilder';
+-import { evaluateStock } from './evaluate';
++import { evaluateStock, type EvaluationInput } from './evaluate';
++import { evaluatePractice } from './practice';
+ import { isNiftyShock } from './layers/gates';
+ import { stockBias } from './layers/bias';
+ import { niftyRegime, type NiftyState } from './layers/regime';
+@@ -57,6 +58,8 @@ interface SymbolRuntime {
+   /** Count of 5m candles seen today; used for the stop-out cooldown filter. */
+   candleIndex: number;
+   lastStopOutIndex?: number;
++  /** Practice mode takes one trade per stock per day. */
++  practiceTaken?: boolean;
+ }
+ 
+ interface Batch {
+@@ -351,7 +354,8 @@ export class SignalEngine {
+         noSnapshot.push(symbol);
+         continue;
+       }
+-      const result = this.evaluate(symbol, runtime, snapshot);
++      const input = this.inputFor(symbol, runtime, snapshot);
++      const result = evaluateStock(input, this.config);
+       const { evaluation } = result;
+       this.deps.bus.emit('rule.evaluated', evaluation);
+       const reason =
+@@ -374,6 +378,30 @@ export class SignalEngine {
+       });
+       if (result.signal && result.score !== undefined) {
+         candidates.push({ signal: result.signal, score: result.score });
++      } else if (this.config.practice.enabled) {
++        const practice = evaluatePractice(
++          {
++            ...input,
++            indexWindow: this.latestIndex5m
++              ? this.contexts.windowFor(this.indexSymbol, this.latestIndex5m)
++              : [],
++            indexPreviousClose: this.indexLevels?.pdc,
++            taken: runtime.practiceTaken === true,
++          },
++          this.config,
++        );
++        if (!practice) continue;
++        this.deps.bus.emit('rule.evaluated', practice.evaluation);
++        logger.info('Practice entry checked', {
++          candle,
++          symbol,
++          outcome: practice.evaluation.outcome,
++          reason: practice.evaluation.reason,
++        });
++        if (practice.signal) {
++          runtime.practiceTaken = true;
++          candidates.push({ signal: practice.signal, score: 0 });
++        }
+       }
+     }
+     logger.info('Candle evaluated', {
+@@ -390,11 +418,11 @@ export class SignalEngine {
+     this.emitRanked(candidates);
+   }
+ 
+-  private evaluate(
++  private inputFor(
+     symbol: string,
+     runtime: SymbolRuntime,
+     snapshot: IndicatorSnapshot,
+-  ) {
++  ): EvaluationInput {
+     runtime.candleIndex += 1;
+     runtime.machine = transition(runtime.machine, { type: 'CANDLE_CLOSED' });
+ 
+@@ -416,37 +444,34 @@ export class SignalEngine {
+         openSectors.add(otherSector);
+       }
+     }
+-    return evaluateStock(
+-      {
+-        symbol,
+-        machineState: runtime.machine.state,
+-        snapshot,
+-        window: this.contexts.windowFor(symbol, snapshot),
+-        levels: runtime.levels,
+-        tickSize: this.contexts.tickSize(symbol),
+-        newsScore: this.contexts.newsScore(symbol, snapshot.ts),
+-        bias: runtime.bias,
+-        regime: this.regime,
+-        gates: {
+-          killSwitch: this.killSwitch,
+-          feed: this.feed,
+-          tradesToday: this.tradesToday,
+-          maxTradesPerDay: this.maxTrades,
+-          upcomingEvent: this.deps.events.eventWithin(snapshot.ts, 15, symbol),
+-          niftyChange15mPct: this.niftyChange15mPct,
+-          niftyShockActive: snapshot.ts.getTime() < this.shockUntil,
+-        },
+-        sector,
+-        openSectors,
+-        candlesSinceStopOut:
+-          runtime.lastStopOutIndex === undefined
+-            ? undefined
+-            : runtime.candleIndex - runtime.lastStopOutIndex,
+-        newId: this.deps.newId,
+-        createdAt: this.deps.clock.now(),
++    return {
++      symbol,
++      machineState: runtime.machine.state,
++      snapshot,
++      window: this.contexts.windowFor(symbol, snapshot),
++      levels: runtime.levels,
++      tickSize: this.contexts.tickSize(symbol),
++      newsScore: this.contexts.newsScore(symbol, snapshot.ts),
++      bias: runtime.bias,
++      regime: this.regime,
++      gates: {
++        killSwitch: this.killSwitch,
++        feed: this.feed,
++        tradesToday: this.tradesToday,
++        maxTradesPerDay: this.maxTrades,
++        upcomingEvent: this.deps.events.eventWithin(snapshot.ts, 15, symbol),
++        niftyChange15mPct: this.niftyChange15mPct,
++        niftyShockActive: snapshot.ts.getTime() < this.shockUntil,
+       },
+-      this.config,
+-    );
++      sector,
++      openSectors,
++      candlesSinceStopOut:
++        runtime.lastStopOutIndex === undefined
++          ? undefined
++          : runtime.candleIndex - runtime.lastStopOutIndex,
++      newId: this.deps.newId,
++      createdAt: this.deps.clock.now(),
++    };
+   }
+ 
+   /** Layer 1: recomputed once per 15m candle from the Nifty. */
+diff --git a/apps/backend/src/signal-engine/practice.spec.ts b/apps/backend/src/signal-engine/practice.spec.ts
+new file mode 100644
+index 0000000..8c759bf
+--- /dev/null
++++ b/apps/backend/src/signal-engine/practice.spec.ts
+@@ -0,0 +1,219 @@
++import {
++  exampleOneInput,
++  levels,
++  snapshot5m,
++} from '../../test/factories/signals';
++import { deepFreeze } from '../config/deepFreeze';
++import { riskConfig } from '../config/risk';
++import { ratesFor } from '../shared/charges';
++import { costToRiskOf } from '../shared/tradeCost';
++import type { IndicatorSnapshot } from '../types/indicators';
++import { evaluatePractice, type PracticeInput } from './practice';
++
++type Bar = [open: number, high: number, low: number, close: number];
++
++/** 5m candles from 09:15, one per bar. */
++function candles(symbol: string, bars: Bar[]): IndicatorSnapshot[] {
++  return bars.map(([open, high, low, close], i) => {
++    const end = 9 * 60 + 20 + i * 5;
++    const hhmm = `${String(Math.floor(end / 60)).padStart(2, '0')}:${String(
++      end % 60,
++    ).padStart(2, '0')}`;
++    return snapshot5m(hhmm, { symbol, open, high, low, close });
++  });
++}
++
++const flat = (n: number, price = 500): Bar[] =>
++  Array.from({ length: n }, () => [price, price + 1, price - 1, price]);
++
++const INDEX = 'NSE:NIFTY 50';
++
++function input(
++  bars: Bar[],
++  overrides: Partial<PracticeInput> = {},
++  indexClose = 24_100,
++): PracticeInput {
++  const window = candles('NSE:TCS', bars);
++  return {
++    ...exampleOneInput(),
++    levels: levels({ pdc: 500 }),
++    window,
++    snapshot: window[window.length - 1],
++    indexWindow: candles(
++      INDEX,
++      bars.map(() => [24_050, 24_110, 24_000, indexClose]),
++    ),
++    indexPreviousClose: 24_020,
++    taken: false,
++    ...overrides,
++  };
++}
++
++const failed = (result: ReturnType<typeof evaluatePractice>) =>
++  result?.evaluation.results
++    .filter((r) => r.required && !r.passed)
++    .map((r) => r.id);
++
++/** 30 quiet minutes, then a 15-minute close at `close`. */
++const breakout = (close: number): Bar[] => [
++  ...flat(8),
++  [500, Math.max(500, close), Math.min(500, close), close],
++];
++/** Opens `open`, drifts to `close` by 09:45. */
++const gap = (open: number, close: number): Bar[] => [
++  ...flat(5, open),
++  [open, Math.max(open, close), Math.min(open, close), close],
++];
++
++describe('practice mode: first 30-minute breakout', () => {
++  it('trades the first 15-minute close beyond the range, in both directions', () => {
++    const long = evaluatePractice(input(breakout(502)));
++    const short = evaluatePractice(input(breakout(498), {}, 24_000));
++
++    expect(long?.signal).toMatchObject({
++      setup: 'PRACTICE_ORB',
++      side: 'BUY',
++      entryType: 'LIMIT',
++      entry: 502.25,
++      rulesVersion: 'v1+practice',
++      sizeMultiplier: 1,
++    });
++    expect(long?.score).toBe(0);
++    expect(short?.signal).toMatchObject({ side: 'SELL', entry: 497.75 });
++  });
++
++  it('widens a close stop until the charges fit the cost limit', () => {
++    const signal = evaluatePractice(input(breakout(502)))?.signal;
++    if (!signal) throw new Error('expected a signal');
++    const quantity = Math.floor(
++      (riskConfig.capital * riskConfig.maxPositionValuePct) / signal.entry,
++    );
++
++    expect(signal.stopLoss).toBeLessThan(499);
++    expect(signal.t1 - signal.entry).toBeCloseTo(signal.riskPerShare, 5);
++    expect(signal.t2 - signal.entry).toBeCloseTo(2 * signal.riskPerShare, 5);
++    expect(
++      costToRiskOf({ ...signal, quantity }, ratesFor('2026-12-17'))?.ratio,
++    ).toBeLessThanOrEqual(riskConfig.maxCostToRiskR);
++  });
++
++  it('skips a range too wide for the maximum stop', () => {
++    const bars = breakout(502);
++    bars[0] = [500, 501, 490, 500];
++
++    const result = evaluatePractice(input(bars));
++
++    expect(result?.signal).toBeUndefined();
++    expect(failed(result)).toEqual(['P4']);
++    expect(result?.evaluation.reason).toBe('practice failed: P4');
++  });
++
++  it.each([
++    ['a close exactly at the range high', breakout(501)],
++    ['a close that is not on a 15-minute mark', breakout(502).slice(1)],
++    [
++      'a second close outside the range',
++      [...breakout(502), ...flat(3, 503)] as Bar[],
++    ],
++  ])('ignores %s', (_, bars) => {
++    expect(evaluatePractice(input(bars))).toBeUndefined();
++  });
++
++  it('accepts the 12:00 close but nothing later', () => {
++    const at = (n: number): Bar[] => [...flat(n - 1), [500, 502, 500, 502]];
++
++    expect(evaluatePractice(input(at(33)))?.signal).toBeDefined();
++    expect(evaluatePractice(input(at(36)))).toBeUndefined();
++  });
++});
++
++describe('practice mode: gap that keeps going', () => {
++  it('trades with the gap, with the stop behind the day so far', () => {
++    const up = evaluatePractice(input(gap(506, 508)));
++    const down = evaluatePractice(input(gap(494, 492), {}, 24_000));
++
++    expect(up?.signal).toMatchObject({ setup: 'PRACTICE_GAP', side: 'BUY' });
++    expect(up?.signal?.stopLoss).toBeLessThanOrEqual(505);
++    expect(down?.signal).toMatchObject({ setup: 'PRACTICE_GAP', side: 'SELL' });
++  });
++
++  it.each([
++    ['a gap of exactly 1%', gap(505, 507)],
++    ['a gap that is fading', gap(506, 505.5)],
++  ])('ignores %s', (_, bars) => {
++    expect(evaluatePractice(input(bars))).toBeUndefined();
++  });
++});
++
++describe('practice mode: what still blocks it', () => {
++  it.each<[string, string, Partial<PracticeInput>, number]>([
++    ['P3', 'Nifty below its previous close', {}, 24_010],
++    ['P3', 'Nifty above its previous close but below its open', {}, 24_040],
++    [
++      'P3',
++      'an unknown previous close',
++      { indexPreviousClose: undefined },
++      24_100,
++    ],
++    ['P3', 'no Nifty candles', { indexWindow: [] }, 24_100],
++    ['P5', 'news against the trade', { newsScore: -0.3 }, 24_100],
++    [
++      'P6',
++      'an open position in the same sector',
++      { sector: 'IT', openSectors: new Set(['IT']) },
++      24_100,
++    ],
++  ])('%s: %s', (id, _, overrides, indexClose) => {
++    const result = evaluatePractice(
++      input(breakout(502), overrides, indexClose),
++    );
++
++    expect(result?.signal).toBeUndefined();
++    expect(failed(result)).toEqual([id]);
++  });
++
++  it('P2: a missing candle since the open', () => {
++    const base = input([...flat(9), ...breakout(502).slice(-3)]);
++    const window = base.window.filter((_, i) => i !== 7);
++
++    expect(failed(evaluatePractice({ ...base, window }))).toContain('P2');
++  });
++
++  it('keeps every safety gate', () => {
++    const { gates } = exampleOneInput();
++    const run = (change: Partial<typeof gates>) =>
++      evaluatePractice(
++        input(breakout(502), { gates: { ...gates, ...change } }),
++      );
++
++    expect(failed(run({ killSwitch: true }))).toEqual(['G1']);
++    expect(failed(run({ feed: undefined }))).toEqual(['G2']);
++    expect(failed(run({ tradesToday: 5 }))).toEqual(['G6']);
++    expect(failed(run({ niftyShockActive: true }))).toEqual(['G8']);
++    expect(run({ killSwitch: true })?.evaluation.layer).toBe(0);
++  });
++
++  it.each<[string, Partial<PracticeInput>]>([
++    ['already traded today', { taken: true }],
++    ['a live order or position', { machineState: 'IN_POSITION' }],
++    ['a cooldown', { machineState: 'COOLDOWN' }],
++    ['no levels', { levels: undefined }],
++    ['no regime yet', { regime: undefined }],
++  ])('does nothing with %s', (_, overrides) => {
++    expect(evaluatePractice(input(breakout(502), overrides))).toBeUndefined();
++  });
++
++  it('ignores a candle with missing ticks', () => {
++    const base = input(breakout(502));
++    const snapshot = { ...base.snapshot, dirty: true };
++
++    expect(evaluatePractice({ ...base, snapshot })).toBeUndefined();
++  });
++
++  it('never changes its input', () => {
++    const base = input(breakout(502));
++    deepFreeze(base.window);
++
++    expect(() => evaluatePractice(base)).not.toThrow();
++  });
++});
+diff --git a/apps/backend/src/signal-engine/practice.ts b/apps/backend/src/signal-engine/practice.ts
+new file mode 100644
+index 0000000..60cc53d
+--- /dev/null
++++ b/apps/backend/src/signal-engine/practice.ts
+@@ -0,0 +1,241 @@
++import { istDate, istMinutesOfDay, parseHhmm } from '../clock/ist';
++import { riskConfig } from '../config/risk';
++import { rules, type RulesConfig } from '../config/rules';
++import { ratesFor } from '../shared/charges';
++import { directionOf } from '../shared/direction';
++import { minimumMove } from '../shared/tradeCost';
++import type { Side } from '../types/core';
++import type { IndicatorSnapshot } from '../types/indicators';
++import type { RuleResult, SetupName, Signal } from '../types/signal';
++import type { EvaluationInput, EvaluationResult } from './evaluate';
++import { evaluateGates } from './layers/gates';
++import { failedRequired, fmt, rule } from './rule';
++import { roundToTick } from './tick';
++
++/** Absorbs floating-point noise on a gap of exactly the limit. */
++const EPSILON = 1e-9;
++const MINUTE_MS = 60_000;
++const FIVE_MINUTES = 5;
++const SESSION_OPEN = '09:15';
++
++const minutesSinceOpen = (ts: Date): number =>
++  istMinutesOfDay(ts) - parseHhmm(SESSION_OPEN);
++
++export interface PracticeInput extends EvaluationInput {
++  /** Today's closed 5m snapshots of the index, oldest first. */
++  indexWindow: readonly IndicatorSnapshot[];
++  indexPreviousClose: number | undefined;
++  /** This stock already had a practice signal today. */
++  taken: boolean;
++}
++
++/**
++ * Practice mode (docs/rules.md, "Practice mode"): two simple entries that
++ * trade on most days, so the paper system produces trades to learn from. It
++ * runs only against the in-process PaperBroker and only when the rule set
++ * itself gave no signal. The entries are not profitable in tests on past data.
++ *
++ * - PRACTICE_GAP: opened over `minGapPct` away from the previous close and, at
++ *   `gapCheckAt`, still beyond its open in the gap's direction.
++ * - PRACTICE_ORB: the first 15-minute close beyond the first 30 minutes' range.
++ *
++ * Both need the Nifty to be on the same side of its previous close and of
++ * today's open. The stop is the structure's, but never closer than the risk
++ * limits' cost check can accept. The risk manager still decides every trade.
++ *
++ * Returns undefined when it is not a moment practice mode looks at.
++ */
++export function evaluatePractice(
++  input: PracticeInput,
++  config: RulesConfig = rules,
++): EvaluationResult | undefined {
++  const { snapshot, levels, window } = input;
++  const p = config.practice;
++  const minutes = istMinutesOfDay(snapshot.ts);
++  if (snapshot.dirty || input.machineState !== 'IDLE' || input.taken) return;
++  if (!levels || !input.regime) return;
++  if (minutes < parseHhmm(p.gapCheckAt) || minutes > parseHhmm(p.orbUntil))
++    return;
++  const sinceOpen = minutesSinceOpen(snapshot.ts);
++  if (sinceOpen % p.closeMinutes !== 0) return;
++
++  const found =
++    minutes === parseHhmm(p.gapCheckAt)
++      ? gapEntry(window, levels.pdc, config)
++      : rangeEntry(window, config);
++  if (!found) return;
++
++  const { side, setup } = found;
++  const dir = directionOf(side);
++  const gates = evaluateGates({ ...input.gates, now: snapshot.ts }, config);
++  const index = input.indexWindow[input.indexWindow.length - 1];
++  const indexOpen = input.indexWindow[0]?.open;
++  const indexClose = index?.close;
++  const pdc = input.indexPreviousClose;
++  const results: RuleResult[] = [
++    ...gates.results,
++    rule('P1', true, found.detail),
++    rule(
++      'P2',
++      window.length * FIVE_MINUTES === sinceOpen,
++      `${window.length} of ${sinceOpen / FIVE_MINUTES} candles since the open`,
++    ),
++    rule(
++      'P3',
++      index?.ts.getTime() === snapshot.ts.getTime() &&
++        indexClose !== undefined &&
++        pdc !== undefined &&
++        dir.beyond(indexClose, pdc) &&
++        dir.beyond(indexClose, indexOpen),
++      `Nifty ${fmt(indexClose ?? Number.NaN)}, previous close ${fmt(
++        pdc ?? Number.NaN,
++      )}, open ${fmt(indexOpen ?? Number.NaN)}`,
++    ),
++  ];
++
++  const { sector } = input;
++  results.push(
++    rule(
++      'P5',
++      dir.sign * input.newsScore > -config.filters.newsBlock,
++      `news score ${fmt(input.newsScore)}`,
++    ),
++    rule(
++      'P6',
++      sector === undefined || !input.openSectors.has(sector),
++      sector === undefined ? 'sector unknown, not checked' : `sector ${sector}`,
++    ),
++  );
++
++  // A limit slightly beyond the close: fills now, never far from the price.
++  const entry = roundToTick(
++    dir.shift(snapshot.close, snapshot.close * p.entryOffsetPct),
++    input.tickSize,
++  );
++  const least =
++    (minimumMove(ratesFor(istDate(snapshot.ts))).stopPct / 100) *
++    p.minStopMargin *
++    entry;
++  const structure = dir.distance(entry, found.structure);
++  const stopLoss = roundToTick(
++    dir.back(entry, Math.max(structure, least)),
++    input.tickSize,
++  );
++  const risk = roundToTick(Math.abs(entry - stopLoss), input.tickSize);
++  results.push(
++    rule(
++      'P4',
++      risk > 0 && risk / entry <= riskConfig.maxStopDistancePct,
++      `stop ${fmt(stopLoss)} is ${fmt((risk / entry) * 100)}% away (${
++        structure < least ? 'widened to cover charges' : 'at the structure'
++      }), at most ${fmt(riskConfig.maxStopDistancePct * 100)}%`,
++    ),
++  );
++
++  const failed = failedRequired(results);
++  const base = {
++    symbol: input.symbol,
++    ts: snapshot.ts,
++    layer: gates.ok ? (3 as const) : (0 as const),
++    regime: input.regime,
++    bias: dir.bias,
++    setupTried: [setup],
++    results,
++  };
++  if (failed.length > 0) {
++    return {
++      evaluation: {
++        ...base,
++        outcome: 'SKIPPED',
++        reason: `practice failed: ${failed.map((r) => r.id).join(',')}`,
++      },
++    };
++  }
++
++  const signal: Signal = {
++    id: input.newId(),
++    symbol: input.symbol,
++    side,
++    setup,
++    entryType: 'LIMIT',
++    entry,
++    stopLoss,
++    riskPerShare: risk,
++    t1: roundToTick(
++      dir.shift(entry, config.targets.t1R * risk),
++      input.tickSize,
++    ),
++    t2: roundToTick(
++      dir.shift(entry, config.targets.t2R * risk),
++      input.tickSize,
++    ),
++    sizeMultiplier: 1,
++    validUntil: new Date(
++      snapshot.ts.getTime() + p.validCandles * FIVE_MINUTES * MINUTE_MS,
++    ),
++    newsScore: input.newsScore,
++    regime: input.regime,
++    rules: results,
++    rulesVersion: `${config.version}+practice`,
++    createdAt: input.createdAt,
++  };
++  // Practice signals rank below every signal of the rule set (score 0).
++  return { evaluation: { ...base, outcome: 'SIGNAL' }, signal, score: 0 };
++}
++
++interface Entry {
++  setup: SetupName;
++  side: Side;
++  /** Price that proves the idea wrong, before the minimum distance. */
++  structure: number;
++  detail: string;
++}
++
++function gapEntry(
++  window: readonly IndicatorSnapshot[],
++  previousClose: number,
++  config: RulesConfig,
++): Entry | undefined {
++  const { open } = window[0];
++  const { close } = window[window.length - 1];
++  const gapPct = (open / previousClose - 1) * 100;
++  if (Math.abs(gapPct) <= config.practice.minGapPct + EPSILON) return undefined;
++  const side: Side = gapPct > 0 ? 'BUY' : 'SELL';
++  const dir = directionOf(side);
++  if (!dir.beyond(close, open)) return undefined;
++  return {
++    setup: 'PRACTICE_GAP',
++    side,
++    structure: dir.worst(...window.map((c) => dir.adverse(c))),
++    detail: `gap ${fmt(gapPct)}%, open ${fmt(open)}, still beyond it at ${fmt(
++      close,
++    )}`,
++  };
++}
++
++function rangeEntry(
++  window: readonly IndicatorSnapshot[],
++  config: RulesConfig,
++): Entry | undefined {
++  const { rangeCandles, closeMinutes } = config.practice;
++  const range = window.slice(0, rangeCandles);
++  const later = window.slice(rangeCandles);
++  if (range.length < rangeCandles || later.length === 0) return undefined;
++  const high = Math.max(...range.map((c) => c.high));
++  const low = Math.min(...range.map((c) => c.low));
++  // Only 15-minute closes count, and only the first one outside the range.
++  const outside = later
++    .filter((c) => minutesSinceOpen(c.ts) % closeMinutes === 0)
++    .filter((c) => c.close > high || c.close < low);
++  const last = window[window.length - 1];
++  if (outside.length !== 1 || outside[0] !== last) return undefined;
++  const side: Side = last.close > high ? 'BUY' : 'SELL';
++  return {
++    setup: 'PRACTICE_ORB',
++    side,
++    structure: side === 'BUY' ? low : high,
++    detail: `close ${fmt(last.close)} outside the first ${
++      rangeCandles * FIVE_MINUTES
++    } minutes ${fmt(low)}-${fmt(high)}`,
++  };
++}
+diff --git a/apps/backend/src/signal-engine/ruleGroups.ts b/apps/backend/src/signal-engine/ruleGroups.ts
+index 7bfb8cb..ab1ce77 100644
+--- a/apps/backend/src/signal-engine/ruleGroups.ts
++++ b/apps/backend/src/signal-engine/ruleGroups.ts
+@@ -7,6 +7,7 @@ export const SETUP_OF: ReadonlyArray<readonly [RegExp, string]> = [
+   [/^A(\d|_)/, 'ORB'],
+   [/^B(\d|_)/, 'LEVEL_BREAKOUT'],
+   [/^C(\d|_)/, 'VWAP_PULLBACK'],
++  [/^P\d/, 'PRACTICE'],
+   [/^F\d/, 'FILTERS'],
+   [/^SCORE$/, 'FILTERS'],
+ ];
+diff --git a/apps/backend/src/simulator/compare.spec.ts b/apps/backend/src/simulator/compare.spec.ts
+index 2b8b6d9..9f91723 100644
+--- a/apps/backend/src/simulator/compare.spec.ts
++++ b/apps/backend/src/simulator/compare.spec.ts
+@@ -48,6 +48,7 @@ function report(positions: Position[]): SimReport {
+     ],
+     riskDecisions: [{ approved: true }, { approved: false }],
+     positions,
++    orders: [],
+   } as unknown as SimReport;
+ }
+ 
+@@ -114,7 +115,7 @@ describe('compare', () => {
+     expect(trade.netPnl).toBeLessThan(-400);
+   });
+ 
+-  it('counts only closed positions as trades, and cancelled entries as unfilled', () => {
++  it('counts only closed positions as trades', () => {
+     const day = dayResult(
+       DATE,
+       6,
+@@ -126,7 +127,6 @@ describe('compare', () => {
+       undefined,
+     );
+     expect(day.trades).toHaveLength(1);
+-    expect(day.unfilled).toBe(1);
+     expect(day.approved).toBe(1);
+     expect(day.signals).toBe(1);
+   });
+@@ -166,3 +166,21 @@ describe('compare', () => {
+     );
+   });
+ });
++
++describe('unfilled entries', () => {
++  it('counts each entry order that ended without a fill once', () => {
++    const order = (id: string, kind: string, status: string, filledQty = 0) =>
++      ({ id, kind, status, filledQty } as unknown as SimReport['orders'][0]);
++    const orders = [
++      order('a', 'ENTRY', 'OPEN'),
++      order('a', 'ENTRY', 'CANCELLED'),
++      order('b', 'ENTRY', 'CANCELLED', 5),
++      order('c', 'ENTRY', 'COMPLETE', 10),
++      order('d', 'STOP', 'CANCELLED'),
++    ];
++
++    expect(
++      dayResult(DATE, 1, { ...report([]), orders }, undefined).unfilled,
++    ).toBe(1);
++  });
++});
+diff --git a/apps/backend/src/simulator/compare.ts b/apps/backend/src/simulator/compare.ts
+index 7ca7c28..4d5a577 100644
+--- a/apps/backend/src/simulator/compare.ts
++++ b/apps/backend/src/simulator/compare.ts
+@@ -138,6 +138,16 @@ export function formatRejected(date: string, r: RejectedSignal): string {
+   ].join('\n');
+ }
+ 
++/** Approved entries that expired or were cancelled without any fill. */
++function unfilledEntries(report: SimReport): number {
++  const entries = new Map(
++    report.orders.filter((o) => o.kind === 'ENTRY').map((o) => [o.id, o]),
++  );
++  return [...entries.values()].filter(
++    (o) => o.status === 'CANCELLED' && o.filledQty === 0,
++  ).length;
++}
++
+ export function dayResult(
+   date: string,
+   symbols: number,
+@@ -149,7 +159,7 @@ export function dayResult(
+     symbols,
+     signals: report.signals.length,
+     approved: report.riskDecisions.filter((d) => d.approved).length,
+-    unfilled: report.positions.filter((p) => p.state === 'CANCELLED').length,
++    unfilled: unfilledEntries(report),
+     trades: tradeResults(date, report),
+     rejected: rejectedSignals(report),
+     ...(breaksAt ? { breaksAt } : {}),
+diff --git a/apps/backend/src/simulator/ruleOverrides.ts b/apps/backend/src/simulator/ruleOverrides.ts
+index 66041c1..9356408 100644
+--- a/apps/backend/src/simulator/ruleOverrides.ts
++++ b/apps/backend/src/simulator/ruleOverrides.ts
+@@ -116,6 +116,11 @@ export const RULE_EXPERIMENTS = {
+       'Confirmations cost penalty points instead of blocking; trend signals are grouped and capped, and size follows the score',
+     changes: [{ key: 'scoring.mode', value: 'ON' }],
+   },
++  practice: {
++    description:
++      'Practice mode: a gap that keeps going and the first 30-minute breakout, with Nifty, when the rule set gives no signal',
++    changes: [{ key: 'practice.enabled', value: true }],
++  },
+ } as const satisfies Record<
+   string,
+   {
+diff --git a/apps/backend/src/simulator/runConfigs.spec.ts b/apps/backend/src/simulator/runConfigs.spec.ts
+index 2352832..a0d16f4 100644
+--- a/apps/backend/src/simulator/runConfigs.spec.ts
++++ b/apps/backend/src/simulator/runConfigs.spec.ts
+@@ -75,6 +75,7 @@ describe('run configs (configs/*.json)', () => {
+     expect(shipped.map((c) => c.name).sort()).toEqual([
+       'combined',
+       'orb-lite',
++      'practice',
+       'scoring',
+       'sideways-breakouts',
+       'volume-time-of-day',
+diff --git a/apps/backend/src/types/order.ts b/apps/backend/src/types/order.ts
+index ffd1816..8c47d19 100644
+--- a/apps/backend/src/types/order.ts
++++ b/apps/backend/src/types/order.ts
+@@ -1,3 +1,4 @@
++import type { SetupName } from './signal';
+ import type { Side } from './core';
+ 
+ export type OrderKind = 'ENTRY' | 'STOP' | 'TARGET' | 'SQUARE_OFF';
+@@ -52,6 +53,8 @@ export type ExitReason =
+ export interface Position {
+   id: string;
+   signalId: string;
++  /** Set on positions restored after a restart: decides how they are managed. */
++  setup?: SetupName;
+   symbol: string;
+   side: Side;
+   state: PositionState;
+diff --git a/apps/backend/src/types/signal.ts b/apps/backend/src/types/signal.ts
+index 479d22f..98eb8e2 100644
+--- a/apps/backend/src/types/signal.ts
++++ b/apps/backend/src/types/signal.ts
+@@ -1,6 +1,12 @@
+ import type { Regime, Side } from './core';
+ 
+-export type SetupName = 'ORB' | 'LEVEL_BREAKOUT' | 'VWAP_PULLBACK';
++export type SetupName =
++  | 'ORB'
++  | 'LEVEL_BREAKOUT'
++  | 'VWAP_PULLBACK'
++  /** Practice mode only (paper). */
++  | 'PRACTICE_GAP'
++  | 'PRACTICE_ORB';
+ export type EntryType = 'STOP' | 'LIMIT';
+ export type Bias = 'LONG' | 'SHORT' | 'NONE';
+ export type RuleLayer = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+diff --git a/docs/implementation-notes.md b/docs/implementation-notes.md
+index 5dc8f46..91b9de1 100644
+--- a/docs/implementation-notes.md
++++ b/docs/implementation-notes.md
+@@ -161,3 +161,9 @@ Not done in M8 (needs M7 schema work): domain table writers (signals, risk_decis
+ - Decisions: gross P&L is the executor's `realizedPnl` (it already handles partial exits); regime and news bucket come from the stored signal, so there is no look-ahead; the STOP exit slippage uses the stop in force at close, so breakeven stops are not counted as slippage.
+ - Verify `config/costs.ts` against your broker's charges page before reading net P&L.
+ - Not built: Fastify/React/Vite (Nest + a static page instead), read-only DB role, `signal_facts` funnel, trade replay chart, backtest runs, daily_state cash-flow rows, materialised views.
++
++## Practice mode
++
++- `signal-engine/practice.ts` (pure) runs after `evaluateStock` when it gave no signal and `rules.practice.enabled`; it writes its own `rule_evaluations` row (P1–P6), so the funnel's "Checked" count is slightly higher on days it looks at an entry.
++- Switched on by `PRACTICE_MODE=on` (runtime) or the `practice` experiment (replays). `loadTradingEnv` and `createTradingSystem` both refuse it in live mode.
++- Contract change: `SetupName` gains `PRACTICE_GAP` and `PRACTICE_ORB`; `Position.setup` is optional and only set by `PgExecutionStore.loadOpen`, so a restored practice trade keeps its fixed exits (`PositionCtx.fixedExits`).
+diff --git a/docs/rules.md b/docs/rules.md
+index 703b8c4..33b7fce 100644
+--- a/docs/rules.md
++++ b/docs/rules.md
+@@ -328,6 +328,26 @@ function setupPullback(s: StockState, w: Candle[] /* last 12, oldest first */):
+ 
+ Counter-trend reversals, VWAP fades, gap fills and range scalps. They need different risk handling; add them only after v1 has data.
+ 
++### 6.5 Practice mode (paper only)
++
++Off by default. `PRACTICE_MODE=on` adds two simple entries so the paper system has trades to learn from. **They lose a little on past data and are not a strategy.** They run only when the rule set above gave no signal, and never in live mode (startup is refused).
++
++| Entry | Condition |
++|----|------|
++| `PRACTICE_GAP` | Opened more than 1% from the previous close and, at 09:45, still beyond its open in the gap's direction |
++| `PRACTICE_ORB` | First 15-minute close beyond the high or low of 09:15–09:45, up to 12:00 |
++
++| Check | Rule |
++|----|------|
++| P1 | One of the two entries happened |
++| P2 | No candle is missing since the open |
++| P3 | Nifty is beyond both its previous close and today's open, in the trade's direction |
++| P4 | The stop is at the structure (opposite side of the range, or the day's extreme so far), but never closer than the charges need; more than 1.5% away is skipped |
++| P5 | News is not against the trade (same limit as F4) |
++| P6 | No other open or waiting trade in the sector |
++
++Gates G1–G8 and every risk-manager check apply unchanged; the lunch restriction does not matter because entries end at 12:00. One practice signal per stock per day (a restart forgets this). Exits: stop, half at 1R then breakeven, the rest at 2R, adverse news, kill switch and square-off. The VWAP exit (M5), time stop (M6) and trailing (M8, M9) are not used, because these wide stops need the day to play out.
++
+ ---
+ 
+ ## 7. Layer 4: Confirmation filters
+diff --git a/docs/user-manual.md b/docs/user-manual.md
+index 58a38ba..6772943 100644
+--- a/docs/user-manual.md
++++ b/docs/user-manual.md
+@@ -91,6 +91,7 @@ Edit `.env`. Never commit it (it is git-ignored) and never share it.
+ | `MARKET_DATA_STALE_SECONDS`       | A symbol with no tick for this long is marked stale (default 60)                                                                                                                                                        |
+ | `TRADING_ENABLED`                 | `true` turns the trading pipeline on. Default `false`: the app then only records data                                                                                                                                   |
+ | `TRADING_MODE`                    | `paper` (default). Anything else is refused                                                                                                                                                                             |
++| `PRACTICE_MODE`                   | `on` also takes the simple practice trades (section 11). Default `off`; paper only                                                                                                                                      |
+ | `ANTHROPIC_API_KEY`               | Optional. Enables news scoring                                                                                                                                                                                          |
+ | `ANTHROPIC_MODEL`                 | Optional. Overrides the default `claude-haiku-4-5`                                                                                                                                                                      |
+ | `LOG_LEVEL`                       | `debug`, `info`, `warn` or `error`                                                                                                                                                                                      |
+@@ -224,16 +225,16 @@ running starts the new day by itself once the feed connects.
+ Each morning the scanner searches a **universe** and picks the day's stocks.
+ Settings are in `src/config/scanner.ts`:
+ 
+-| Setting        | Default                                           | Meaning                                                                                                                                              |
+-| -------------- | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+-| `universe`     | `NIFTY100`                                        | `NIFTY100` (from `data-ref/ind_nifty100list.csv`) or `FNO` (stocks with futures, from the Kite instrument list; trading is still cash intraday only) |
+-| `topN`         | 20                                                | Stocks picked per day                                                                                                                                |
+-| `maxPerSector` | 3                                                 | At most this many picks per sector                                                                                                                   |
+-| `maxPerGroup`  | 2                                                 | At most this many picks per business group (`data-ref/groups.json`)                                                                                  |
+-| `preOpenAt`    | 09:12                                             | When pre-open prices are read                                                                                                                        |
+-| `filters`      | price ≥ ₹100, average range ≥ 1%, gap ≤ 5%, and the cost checks below| Hard filters                                                                                                                                         |
+-| `weights`      | rel. volume 0.35, gap 0.25, range 0.20, news 0.20 | Ranking score                                                                                                                                        |
+-| `enabled`      | true                                              | `false` trades `MARKET_DATA_WATCHLIST` every day                                                                                                     |
++| Setting        | Default                                                               | Meaning                                                                                                                                              |
++| -------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
++| `universe`     | `NIFTY100`                                                            | `NIFTY100` (from `data-ref/ind_nifty100list.csv`) or `FNO` (stocks with futures, from the Kite instrument list; trading is still cash intraday only) |
++| `topN`         | 20                                                                    | Stocks picked per day                                                                                                                                |
++| `maxPerSector` | 3                                                                     | At most this many picks per sector                                                                                                                   |
++| `maxPerGroup`  | 2                                                                     | At most this many picks per business group (`data-ref/groups.json`)                                                                                  |
++| `preOpenAt`    | 09:12                                                                 | When pre-open prices are read                                                                                                                        |
++| `filters`      | price ≥ ₹100, average range ≥ 1%, gap ≤ 5%, and the cost checks below | Hard filters                                                                                                                                         |
++| `weights`      | rel. volume 0.35, gap 0.25, range 0.20, news 0.20                     | Ranking score                                                                                                                                        |
++| `enabled`      | true                                                                  | `false` trades `MARKET_DATA_WATCHLIST` every day                                                                                                     |
+ 
+ 1. **Pre-market** (at day start): daily candles for the universe are refreshed
+    (only missing days; the first day takes about a minute). Stocks in ASM/GSM,
+@@ -479,9 +480,20 @@ WHERE mode = 'paper' AND r->>'id' = 'SCORE_SHADOW'
+ ORDER BY ts DESC LIMIT 50;
+ ```
+ 
++### Practice mode
++
++The rule set trades very rarely. Practice mode adds two simple entries (a gap that keeps going, and a break of the first 30 minutes' range, both with Nifty) so there are paper trades to watch. Expect it to **lose a little on paper**: in a replay of 24 September to 23 December 2026 with 10 stocks it made 82 trades on 49 of 61 days, half of them winners, for ₹905 before and −₹3,336 after charges.
++
++- **On:** set `PRACTICE_MODE=on` in `apps/backend/.env` and restart. **Off:** `PRACTICE_MODE=off` and restart.
++- It works only with `TRADING_MODE=paper`; with any other mode the app refuses to start.
++- All gates and `risk.ts` limits apply. Its trades appear as `PRACTICE_GAP` and `PRACTICE_ORB`, so filter the analytics by setup to keep them apart from the rule set's own trades.
++- Replay it on recorded days with `npm run sim:compare -- --config practice`. The baseline there is always the rule set without practice.
++
++Do not use these entries with real money unless they show a net profit over at least 250 trades. The exact rules are in `docs/rules.md` section 6.5.
++
+ ### Rule configurations (configs/\*.json)
+ 
+-A configuration is a file in `apps/backend/configs/`: a name, a description, experiments and numeric overrides. It changes nothing live, and `risk.ts` can never be overridden. Five ship with the code:
++A configuration is a file in `apps/backend/configs/`: a name, a description, experiments and numeric overrides. It changes nothing live, and `risk.ts` can never be overridden. Six ship with the code:
+ 
+ | Config               | Tests                                                                                                |
+ | -------------------- | ---------------------------------------------------------------------------------------------------- |
+@@ -490,6 +502,7 @@ A configuration is a file in `apps/backend/configs/`: a name, a description, exp
+ | `orb-lite`           | `orbLite` + `sidewaysAllSetups` (compare with `sideways-breakouts` to see what ORB-lite itself adds) |
+ | `combined`           | the three above                                                                                      |
+ | `scoring`            | `scoring` alone                                                                                      |
++| `practice`           | `practice` alone: what `PRACTICE_MODE=on` trades                                                     |
+ 
+ ```bash
+ npm run sim:compare -- --all-configs --date 2026-12-23

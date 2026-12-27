@@ -1,0 +1,427 @@
+import { rules, type RulesConfig } from '../config/rules';
+import {
+  overridableRules,
+  RuleOverrideError,
+  type RuleExperiment,
+} from './ruleOverrides';
+
+/**
+ * Plain-language names and sensible limits of the settings on the simulator
+ * screen. Settings that cannot change a replay are left out on purpose:
+ * `filters.maxSpreadPct`, `filters.depthMult` (risk.ts decides those),
+ * `pullback.zoneAtr` (not read by the rule), `practice.closeMinutes`, and the
+ * news thresholds (a replay has no news).
+ *
+ * ATR is the usual size of a 5-minute candle; R is the amount risked.
+ */
+interface SettingText {
+  label: string;
+  help: string;
+  max: number;
+  min?: number;
+  /** Counts of candles and points. */
+  whole?: boolean;
+}
+
+export interface SettingGroup {
+  id: string;
+  title: string;
+  /** The switch that must be on before these settings do anything. */
+  needs?: RuleExperiment;
+  note?: string;
+  settings: Record<string, SettingText>;
+}
+
+const points = (label: string): SettingText => ({
+  label,
+  help: 'Penalty points.',
+  max: 100,
+});
+const candles = (
+  label: string,
+  help: string,
+  max: number,
+  min = 1,
+): SettingText => ({ label, help, max, min, whole: true });
+
+export const SETTING_GROUPS: readonly SettingGroup[] = [
+  {
+    id: 'targets',
+    title: 'Targets and reward ratio',
+    settings: {
+      'targets.t1R': {
+        label: 'First target (R)',
+        help: '1 = as far as the stop is.',
+        min: 0.1,
+        max: 10,
+      },
+      'targets.t1ExitFrac': {
+        label: 'Share sold at the first target',
+        help: '0.5 = half. The stop then moves to breakeven.',
+        max: 1,
+      },
+      'targets.t2R': {
+        label: 'Final target (R)',
+        help: '2 = twice the risk. risk.ts rejects trades below 1.5.',
+        min: 0.1,
+        max: 20,
+      },
+      'targets.levelOffsetR': {
+        label: 'Stop short of the next level by (R)',
+        help: 'The final target sits this far before a price level.',
+        max: 2,
+      },
+      'filters.minRoomR': {
+        label: 'Least room to the final target (R)',
+        help: 'Skips a trade when a level is closer than this.',
+        max: 10,
+      },
+    },
+  },
+  {
+    id: 'stop',
+    title: 'Stop loss',
+    settings: {
+      'stop.bufferAtr': {
+        label: 'Gap behind the chart level (ATR)',
+        help: 'Bigger = wider stop.',
+        max: 5,
+      },
+      'stop.bufferTicks': {
+        label: 'Least gap, in price steps',
+        help: 'Used when the ATR gap is smaller.',
+        max: 100,
+        whole: true,
+      },
+      'stop.minRiskAtr': {
+        label: 'Narrowest stop (ATR)',
+        help: 'A closer stop is widened to this.',
+        max: 20,
+      },
+      'stop.maxRiskAtr': {
+        label: 'Widest stop (ATR)',
+        help: 'A wider stop skips the trade.',
+        min: 0.1,
+        max: 30,
+      },
+    },
+  },
+  {
+    id: 'manage',
+    title: 'While a trade is open',
+    note: 'Practice trades ignore these: only their stop, targets and the 15:15 close end them.',
+    settings: {
+      'manage.vwapExitAtr': {
+        label: 'Exit when past VWAP by (ATR)',
+        help: 'Closes a trade that ends a candle on the wrong side of VWAP.',
+        max: 20,
+      },
+      'manage.timeStopCandles': candles(
+        'Time stop after (5-minute candles)',
+        '12 = one hour without progress.',
+        75,
+      ),
+      'manage.timeStopMinR': {
+        label: 'Progress that avoids the time stop (R)',
+        help: 'At least this much profit keeps the trade open.',
+        max: 5,
+      },
+      'manage.trailCandles': candles(
+        'Trail behind the last (candles)',
+        'More = looser trailing stop after the first target.',
+        30,
+      ),
+      'manage.trailEmaAtr': {
+        label: 'Trail behind EMA 9 by (ATR)',
+        help: 'Bigger = looser.',
+        max: 5,
+      },
+    },
+  },
+  {
+    id: 'orb',
+    title: 'Opening range breakout',
+    settings: {
+      'orb.minVolRatio': {
+        label: 'Breakout volume (times usual)',
+        help: 'Lower = more trades.',
+        max: 20,
+      },
+      'orb.maxGapPct': {
+        label: 'Largest opening gap (%)',
+        help: 'Bigger gaps are skipped.',
+        max: 20,
+      },
+      'orb.minOrAtrFrac': {
+        label: 'Smallest opening range (of the daily ATR)',
+        help: '0.125 = an eighth of a normal day.',
+        max: 2,
+      },
+      'orb.maxOrAtrFrac': {
+        label: 'Largest opening range (of the daily ATR)',
+        help: '0.3 = 30% of a normal day.',
+        max: 5,
+      },
+      'orb.maxChaseAtr': {
+        label: 'Furthest entry past the range (ATR)',
+        help: 'Later breakouts are skipped.',
+        max: 10,
+      },
+      'orb.validCandles': candles(
+        'Entry order stays open (candles)',
+        'Cancelled when not filled by then.',
+        20,
+      ),
+    },
+  },
+  {
+    id: 'breakout',
+    title: 'Level breakout',
+    settings: {
+      'breakout.minVolRatio': {
+        label: 'Breakout volume (times usual)',
+        help: 'Lower = more trades.',
+        max: 20,
+      },
+      'breakout.closeBeyondAtr': {
+        label: 'Close past the level by (ATR)',
+        help: 'Bigger = clearer breaks only.',
+        max: 5,
+      },
+      'breakout.minBodyPct': {
+        label: 'Candle body (share of its range)',
+        help: '0.5 = the body is half the candle.',
+        max: 1,
+      },
+      'breakout.testToleranceAtr': {
+        label: 'Counts as an earlier test within (ATR)',
+        help: 'How close price must have come before.',
+        max: 5,
+      },
+      'breakout.retestOffsetAtr': {
+        label: 'Entry past the level on the retest (ATR)',
+        help: 'Bigger = filled more often, at a worse price.',
+        max: 5,
+      },
+      'breakout.retestCandles': candles(
+        'Wait for the retest (candles)',
+        'Cancelled when price does not come back by then.',
+        20,
+      ),
+      'breakout.stopAtr': {
+        label: 'Stop behind the level (ATR)',
+        help: 'Bigger = wider stop.',
+        max: 10,
+      },
+    },
+  },
+  {
+    id: 'pullback',
+    title: 'VWAP pullback',
+    settings: {
+      'pullback.trendCandles': candles(
+        'Steady trend for (candles)',
+        'EMA 9 beyond EMA 20 for this long.',
+        40,
+      ),
+      'pullback.lookback': candles(
+        'Look for the pullback in the last (candles)',
+        '12 = one hour.',
+        60,
+        4,
+      ),
+      'pullback.maxPbVolRatio': {
+        label: 'Highest pullback volume (times usual)',
+        help: 'A pullback should be quiet.',
+        max: 20,
+      },
+      'pullback.triggerVolRatio': {
+        label: 'Trigger candle volume (times usual)',
+        help: 'Lower = more trades.',
+        max: 20,
+      },
+      'pullback.maxBelowVwapAtr': {
+        label: 'Deepest close past VWAP (ATR)',
+        help: 'A deeper pullback is skipped.',
+        max: 10,
+      },
+      'pullback.rsiMin': { label: 'Lowest RSI', help: '0 to 100.', max: 100 },
+      'pullback.rsiMax': { label: 'Highest RSI', help: '0 to 100.', max: 100 },
+      'pullback.validCandles': candles(
+        'Entry order stays open (candles)',
+        'Cancelled when not filled by then.',
+        20,
+      ),
+    },
+  },
+  {
+    id: 'filters',
+    title: 'Final filters',
+    settings: {
+      'filters.rsiMax': {
+        label: 'Highest RSI for a buy',
+        help: 'Above this the move is stretched.',
+        max: 100,
+      },
+      'filters.rsiMinShort': {
+        label: 'Lowest RSI for a short',
+        help: 'Below this the move is stretched.',
+        max: 100,
+      },
+      'filters.maxVwapDistAtr': {
+        label: 'Furthest from VWAP (ATR)',
+        help: 'Later entries are skipped.',
+        max: 50,
+      },
+      'filters.spikeAtr': {
+        label: 'Largest signal candle (ATR)',
+        help: 'A bigger candle is a spike.',
+        max: 50,
+      },
+      'filters.cooldownCandles': candles(
+        'Wait after a stop-out (candles)',
+        'Per stock. risk.ts also waits 15 minutes.',
+        75,
+        0,
+      ),
+    },
+  },
+  {
+    id: 'market',
+    title: 'Market and day type',
+    settings: {
+      'regime.minNiftyMovePct': {
+        label: 'Nifty move that counts as a trend (%)',
+        help: 'Lower = more trending days, so more setups may run.',
+        max: 5,
+      },
+      'cpr.narrowPct': {
+        label: 'CPR width of a trend day, below (%)',
+        help: 'From the previous day’s prices.',
+        max: 10,
+      },
+      'cpr.widePct': {
+        label: 'CPR width of a range day, above (%)',
+        help: 'Range days block opening range breakouts.',
+        max: 10,
+      },
+    },
+  },
+  {
+    id: 'practice',
+    title: 'Practice entries',
+    needs: 'practice',
+    settings: {
+      'practice.minGapPct': {
+        label: 'Smallest opening gap (%)',
+        help: 'For the entry on a gap that keeps going.',
+        max: 20,
+      },
+      'practice.rangeCandles': candles(
+        'Opening range length (5-minute candles)',
+        '6 = the first 30 minutes.',
+        24,
+      ),
+      'practice.minStopMargin': {
+        label: 'Room above the closest stop that covers charges',
+        help: '1.03 = 3% wider than the minimum.',
+        min: 1,
+        max: 5,
+      },
+      'practice.entryOffsetPct': {
+        label: 'Pay up to this far past the close (fraction)',
+        help: '0.0005 = 0.05%.',
+        max: 0.005,
+      },
+      'practice.validCandles': candles(
+        'Entry order stays open (candles)',
+        'Cancelled when not filled by then.',
+        20,
+      ),
+    },
+  },
+  {
+    id: 'scoring',
+    title: 'Penalty scoring',
+    needs: 'scoring',
+    settings: {
+      'scoring.skipAt': {
+        label: 'Skip the trade from (points)',
+        help: 'Higher = more trades.',
+        max: 200,
+      },
+      'scoring.halfSizeFrom': {
+        label: 'Reduce the size from (points)',
+        help: 'Below this the size is full.',
+        max: 200,
+      },
+      'scoring.borderlineSizeMult': {
+        label: 'Reduced size (share of full)',
+        help: '0.5 = half.',
+        min: 0.05,
+        max: 1,
+      },
+      'scoring.regimePts': points('Nifty is not trending'),
+      'scoring.noDirectionPts': points('Stock has no direction'),
+      'scoring.vwapEmaPts': points('VWAP and EMAs not aligned'),
+      'scoring.trendCap': points('Most points for the trend group'),
+      'scoring.volumePts': points('Volume below the rule'),
+      'scoring.veryLowVolumePts': points('Volume very low'),
+      'scoring.veryLowVolumeFrac': {
+        label: 'Very low means below (share of the rule)',
+        help: '0.5 = half of what the rule asks.',
+        max: 1,
+      },
+      'scoring.pullbackVolumePts': points('Pullback volume high'),
+      'scoring.volumeCap': points('Most points for the volume group'),
+      'scoring.extendedPts': points('Price stretched'),
+      'scoring.extendedCap': points('Most points for stretched price'),
+      'scoring.dayTypePts': points('CPR says range day'),
+      'scoring.weakCandlePts': points('Weak breakout candle'),
+    },
+  },
+];
+
+/** The groups with today's rule values, for the screen. */
+export function settingsForScreen(base: RulesConfig = rules) {
+  const live = new Map(overridableRules(base).map((r) => [r.key, r.value]));
+  return SETTING_GROUPS.map(({ settings, ...group }) => ({
+    ...group,
+    settings: Object.entries(settings).map(([key, s]) => {
+      const value = live.get(key);
+      if (value === undefined) throw new Error(`Unknown setting ${key}`);
+      return {
+        key,
+        value,
+        label: s.label,
+        help: s.help,
+        min: s.min ?? 0,
+        max: s.max,
+        whole: s.whole ?? false,
+      };
+    }),
+  }));
+}
+
+/** Rejects settings that are not on the screen or outside their limits. */
+export function checkSettings(overrides: Readonly<Record<string, unknown>>) {
+  const known = new Map(
+    SETTING_GROUPS.flatMap((g) => Object.entries(g.settings)),
+  );
+  for (const [key, value] of Object.entries(overrides)) {
+    const setting = known.get(key);
+    if (!setting) throw new RuleOverrideError(`${key} is not a setting`);
+    const min = setting.min ?? 0;
+    if (
+      typeof value !== 'number' ||
+      !(value >= min && value <= setting.max) ||
+      (setting.whole && !Number.isInteger(value))
+    ) {
+      throw new RuleOverrideError(
+        `${setting.label} must be ${
+          setting.whole ? 'a whole number' : 'a number'
+        } from ${min} to ${setting.max}`,
+      );
+    }
+  }
+}

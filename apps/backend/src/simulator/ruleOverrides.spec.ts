@@ -66,7 +66,7 @@ describe('applyRuleOverrides', () => {
     const keys = overridableRules().map((r) => r.key);
     for (const key of keys) {
       expect(key).toMatch(
-        /^(orb|breakout|pullback|filters|cpr|stop|targets|scoring)\.|^regime\.minNiftyMovePct$/,
+        /^(orb|breakout|pullback|filters|cpr|stop|targets|scoring|manage|practice)\.|^regime\.minNiftyMovePct$/,
       );
     }
     expect(keys).toContain('pullback.triggerVolRatio');

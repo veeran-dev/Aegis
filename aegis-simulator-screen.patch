@@ -1,0 +1,4719 @@
+diff --git a/apps/backend/configs/README.md b/apps/backend/configs/README.md
+index 2f386c6..fed495d 100644
+--- a/apps/backend/configs/README.md
++++ b/apps/backend/configs/README.md
+@@ -17,6 +17,7 @@ and the nightly comparison. It changes nothing live: the live rules stay in
+   `src/simulator/ruleOverrides.ts`): `orbTrendGate`, `volByTimeOfDay`, `orbLite`,
+   `sidewaysAllSetups`, `scoring`, `practice`.
+ - `overrides`: numeric thresholds from the allowlist (`orb.*`, `breakout.*`,
+-  `pullback.*`, `filters.*`, `stop.*`, `targets.*`, `scoring.*`, `regime.minNiftyMovePct`, ...).
++  `pullback.*`, `filters.*`, `stop.*`, `targets.*`, `manage.*`, `practice.*`, `scoring.*`,
++  `regime.minNiftyMovePct`, ...). The simulator screen can write such a file for you.
+ - Keep 2-4 configs at a time, and decide them before looking at results: with
+   many configs one always wins by luck.
+diff --git a/apps/backend/package.json b/apps/backend/package.json
+index 6c2e815..c1cf2e7 100644
+--- a/apps/backend/package.json
++++ b/apps/backend/package.json
+@@ -25,6 +25,7 @@
+     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
+     "test:e2e": "jest --config ./test/jest-e2e.json",
+     "sim": "ts-node scripts/sim-server.ts",
++    "sim:download": "ts-node scripts/sim-download.ts",
+     "sim:compare": "ts-node scripts/sim-compare.ts",
+     "sim:nightly": "ts-node scripts/sim-nightly.ts",
+     "sim:scorecard": "ts-node scripts/sim-scorecard.ts",
+diff --git a/apps/backend/scripts/kiteLogin.ts b/apps/backend/scripts/kiteLogin.ts
+new file mode 100644
+index 0000000..3efd654
+--- /dev/null
++++ b/apps/backend/scripts/kiteLogin.ts
+@@ -0,0 +1,73 @@
++import { createServer } from 'node:http';
++import {
++  KiteAuthService,
++  type MarketDataClient,
++} from '../src/market-data/kite-auth/kite-auth.service';
++
++const PORT = 3000;
++
++/**
++ * Same login as the app, on the redirect address Kite already knows. Stop Aegis
++ * first: this needs its port, and a second Kite login ends the first one.
++ */
++export function login(): Promise<MarketDataClient> {
++  const auth = new KiteAuthService();
++  return new Promise((resolve, reject) => {
++    const server = createServer((req, res) => {
++      const url = new URL(req.url ?? '/', `http://127.0.0.1:${PORT}`);
++      const reply = (status: number, text: string) => {
++        res.writeHead(status, {
++          'Content-Type': 'text/plain',
++          'Cache-Control': 'no-store',
++          'Referrer-Policy': 'no-referrer',
++        });
++        res.end(text);
++      };
++      const handle = async () => {
++        if (url.pathname === '/kite/login') {
++          res.writeHead(302, {
++            Location: auth.loginUrl(),
++            'Cache-Control': 'no-store',
++          });
++          res.end();
++        } else if (url.pathname === '/kite/callback') {
++          await auth.completeLogin(
++            url.searchParams.get('state'),
++            url.searchParams.get('request_token'),
++            url.searchParams.get('status'),
++          );
++          reply(200, 'Kite login completed. Go back to the terminal.');
++          server.close();
++          resolve(auth.marketDataClient());
++        } else {
++          reply(404, 'Not found');
++        }
++      };
++      handle().catch((error: unknown) =>
++        reply(400, error instanceof Error ? error.message : 'Login failed'),
++      );
++    });
++    server.on('error', (error: NodeJS.ErrnoException) =>
++      reject(
++        error.code === 'EADDRINUSE'
++          ? new Error(`Port ${PORT} is in use. Stop Aegis first, then retry.`)
++          : error,
++      ),
++    );
++    server.listen(PORT, '127.0.0.1', () =>
++      process.stdout.write(
++        `Open http://127.0.0.1:${PORT}/kite/login and log in to Kite.\n`,
++      ),
++    );
++  });
++}
++
++/** NSE trading symbol (without "NSE:") -> Kite instrument token. */
++export async function instrumentTokens(
++  client: MarketDataClient,
++): Promise<Map<string, number>> {
++  const rows = await client.getInstruments('NSE');
++  return new Map(
++    rows.map((r) => [String(r.tradingsymbol), Number(r.instrument_token)]),
++  );
++}
+diff --git a/apps/backend/scripts/research-in-play.ts b/apps/backend/scripts/research-in-play.ts
+index a9f047f..bde7c06 100644
+--- a/apps/backend/scripts/research-in-play.ts
++++ b/apps/backend/scripts/research-in-play.ts
+@@ -1,13 +1,8 @@
+ import 'dotenv/config';
+ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+-import { createServer } from 'node:http';
+ import { join } from 'node:path';
+ import { REFERENCE_DATA_DIR } from '../src/config/referenceData';
+ import { riskConfig } from '../src/config/risk';
+-import {
+-  KiteAuthService,
+-  type MarketDataClient,
+-} from '../src/market-data/kite-auth/kite-auth.service';
+ import { CandleCache, LoginExpiredError } from '../src/research/candleCache';
+ import { inPlayPlan as plan } from '../src/research/plan';
+ import {
+@@ -17,6 +12,7 @@ import {
+   type Trade,
+ } from '../src/research/stocksInPlay';
+ import { parseConstituentsCsv } from '../src/scanner/universe';
++import { instrumentTokens, login } from './kiteLogin';
+ 
+ // Test 1 of docs/research/stocks-in-play.md. Reads candles from Kite, writes
+ // only to data/research/, and has no options for the rules on purpose.
+@@ -28,72 +24,11 @@ import { parseConstituentsCsv } from '../src/scanner/universe';
+ 
+ const DATA_DIR = join(__dirname, '../data/research');
+ const INDEX = 'NIFTY 50';
+-const PORT = 3000;
+ 
+ const say = (text: string) => process.stdout.write(`${text}\n`);
+ const wait = (ms: number) =>
+   new Promise<void>((resolve) => setTimeout(resolve, ms));
+ 
+-/** Same login as the app, on the redirect address Kite already knows. */
+-function login(): Promise<MarketDataClient> {
+-  const auth = new KiteAuthService();
+-  return new Promise((resolve, reject) => {
+-    const server = createServer((req, res) => {
+-      const url = new URL(req.url ?? '/', `http://127.0.0.1:${PORT}`);
+-      const reply = (status: number, text: string) => {
+-        res.writeHead(status, {
+-          'Content-Type': 'text/plain',
+-          'Cache-Control': 'no-store',
+-          'Referrer-Policy': 'no-referrer',
+-        });
+-        res.end(text);
+-      };
+-      const handle = async () => {
+-        if (url.pathname === '/kite/login') {
+-          res.writeHead(302, {
+-            Location: auth.loginUrl(),
+-            'Cache-Control': 'no-store',
+-          });
+-          res.end();
+-        } else if (url.pathname === '/kite/callback') {
+-          await auth.completeLogin(
+-            url.searchParams.get('state'),
+-            url.searchParams.get('request_token'),
+-            url.searchParams.get('status'),
+-          );
+-          reply(200, 'Kite login completed. Go back to the terminal.');
+-          server.close();
+-          resolve(auth.marketDataClient());
+-        } else {
+-          reply(404, 'Not found');
+-        }
+-      };
+-      handle().catch((error: unknown) =>
+-        reply(400, error instanceof Error ? error.message : 'Login failed'),
+-      );
+-    });
+-    server.on('error', (error: NodeJS.ErrnoException) =>
+-      reject(
+-        error.code === 'EADDRINUSE'
+-          ? new Error(`Port ${PORT} is in use. Stop Aegis first, then retry.`)
+-          : error,
+-      ),
+-    );
+-    server.listen(PORT, '127.0.0.1', () =>
+-      say(`Open http://127.0.0.1:${PORT}/kite/login and log in to Kite.`),
+-    );
+-  });
+-}
+-
+-async function instrumentTokens(
+-  client: MarketDataClient,
+-): Promise<Map<string, number>> {
+-  const rows = await client.getInstruments('NSE');
+-  return new Map(
+-    rows.map((r) => [String(r.tradingsymbol), Number(r.instrument_token)]),
+-  );
+-}
+-
+ function universe(): string[] {
+   const file = join(REFERENCE_DATA_DIR, plan.universeFile);
+   if (!existsSync(file)) {
+diff --git a/apps/backend/scripts/sim-download.ts b/apps/backend/scripts/sim-download.ts
+new file mode 100644
+index 0000000..b9d8a8b
+--- /dev/null
++++ b/apps/backend/scripts/sim-download.ts
+@@ -0,0 +1,99 @@
++import 'dotenv/config';
++import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
++import { join, resolve } from 'node:path';
++import { gzipSync } from 'node:zlib';
++import { formatIst } from '../src/clock/ist';
++import { instrumentConfig } from '../src/config/instruments';
++import { simulatorConfig } from '../src/config/simulator';
++import { readCandleFolder } from '../src/simulator/candleDays';
++import { downloadCandles } from '../src/simulator/candleDownload';
++import { instrumentTokens, login } from './kiteLogin';
++
++// Downloads 1-minute candles for the simulator, for days Aegis did not record.
++// Reads market data only. Stop Aegis first: a second Kite login ends the first
++// one, and the login page needs the same port.
++//
++//   npm run sim:download -- --symbol NSE:TCS --symbol NSE:INFY [--days 90]
++//   npm run sim:download                 the stocks downloaded before, 90 days
++
++const DAY_MS = 86_400_000;
++/** Earlier sessions the first simulated day needs, in calendar days. */
++const WARM_UP_DAYS = 21;
++const USAGE =
++  'usage: npm run sim:download -- --symbol NSE:TCS [--symbol ...] [--days 90]';
++
++function parseArgs(argv: string[]): { symbols: string[]; days: number } {
++  const symbols: string[] = [];
++  let days = 90;
++  for (let i = 0; i < argv.length; i += 2) {
++    const value = argv[i + 1];
++    if (argv[i] === '--symbol' && /^NSE:[A-Z0-9&._-]+$/.test(value ?? '')) {
++      symbols.push(value);
++    } else if (argv[i] === '--days' && /^\d{1,3}$/.test(value ?? '')) {
++      days = Number(value);
++    } else throw new Error(USAGE);
++  }
++  return { symbols, days };
++}
++
++async function main(): Promise<void> {
++  const args = parseArgs(process.argv.slice(2));
++  const directory = resolve(simulatorConfig.candleDir);
++  const index = instrumentConfig.indexSymbol;
++  const stocks =
++    args.symbols.length > 0
++      ? args.symbols
++      : Object.keys(readCandleFolder(directory)).filter((s) => s !== index);
++  if (stocks.length === 0) throw new Error(USAGE);
++
++  // Today counts only once its session is over.
++  const now = new Date();
++  const over = formatIst(now).slice(11, 16) >= '15:30';
++  const to = formatIst(over ? now : new Date(now.getTime() - DAY_MS)).slice(
++    0,
++    10,
++  );
++  const from = new Date(Date.parse(to) - (args.days + WARM_UP_DAYS) * DAY_MS)
++    .toISOString()
++    .slice(0, 10);
++
++  const client = await login();
++  const known = await instrumentTokens(client);
++  const symbols = [...new Set([index, ...stocks])];
++  const tokens = new Map<string, number>();
++  for (const symbol of symbols) {
++    const token = known.get(symbol.replace('NSE:', ''));
++    if (token === undefined) throw new Error(`${symbol} is not on Kite's list`);
++    tokens.set(symbol, token);
++  }
++  const file = await downloadCandles({
++    client,
++    tokens,
++    from,
++    to,
++    wait: (ms) => new Promise((done) => setTimeout(done, ms)),
++    onSymbol: (symbol) => process.stdout.write(`  ${symbol}\n`),
++  });
++
++  mkdirSync(directory, { recursive: true });
++  const name = `${to}_${args.days}-days_${stocks.length}-stocks_${formatIst(now)
++    .slice(11, 19)
++    .replace(/:/g, '')}.json.gz`;
++  // Written aside first, so a stopped run never leaves half a file.
++  const path = join(directory, name);
++  writeFileSync(`${path}.part`, gzipSync(JSON.stringify(file)));
++  renameSync(`${path}.part`, path);
++  process.stdout.write(
++    `Saved ${path}. Reload the simulator page to see the days.\n`,
++  );
++}
++
++main().then(
++  () => process.exit(0),
++  (error: unknown) => {
++    process.stderr.write(
++      `${error instanceof Error ? error.message : String(error)}\n`,
++    );
++    process.exit(1);
++  },
++);
+diff --git a/apps/backend/scripts/sim-server.ts b/apps/backend/scripts/sim-server.ts
+index e565b90..6be5036 100644
+--- a/apps/backend/scripts/sim-server.ts
++++ b/apps/backend/scripts/sim-server.ts
+@@ -1,5 +1,5 @@
+ import 'dotenv/config';
+-import { createReadStream, existsSync } from 'node:fs';
++import { createReadStream, existsSync, readdirSync, statSync } from 'node:fs';
+ import {
+   createServer,
+   type IncomingMessage,
+@@ -8,9 +8,12 @@ import {
+ import { join, resolve } from 'node:path';
+ import { Pool } from 'pg';
+ import { formatIst } from '../src/clock/ist';
++import { riskConfig } from '../src/config/risk';
+ import { simulatorConfig, type SimSpeed } from '../src/config/simulator';
+ import { createAppLogger, type LogFields } from '../src/logger/appLogger';
+-import { listSimDays, loadSimDay } from '../src/simulator/dbDayLoader';
++import { CandleDays, readCandleFolder } from '../src/simulator/candleDays';
++import { recordedDays, type DaySource } from '../src/simulator/daySource';
++import type { SimDayOption } from '../src/simulator/dbDayLoader';
+ import { funnelBreak } from '../src/simulator/observer';
+ import {
+   buildRunRules,
+@@ -18,10 +21,17 @@ import {
+   RULE_EXPERIMENTS,
+   RuleOverrideError,
+ } from '../src/simulator/ruleOverrides';
++import { loadAllRunConfigs } from '../src/simulator/runConfigs';
++import { settingsForScreen } from '../src/simulator/settingsCatalog';
++import {
++  parseSetupTest,
++  SetupTester,
++  type SetupTestState,
++} from '../src/simulator/setupTest';
+ import { SimRunner, type SimState } from '../src/simulator/simRunner';
+ 
+-// Simulator: replays one recorded day through the whole trading pipeline in
+-// memory (PaperBroker, no broker, no DB writes) and serves a control API +
++// Simulator: replays recorded or downloaded days through the whole trading
++// pipeline in memory (PaperBroker, no broker, no DB writes) and serves a control API +
+ // live log stream for apps/simulator.
+ //
+ //   npm run sim                                   # server on 127.0.0.1:3100
+@@ -65,6 +75,54 @@ function safeName(value: string): string {
+   return value.replace(/[^A-Za-z0-9_-]+/g, '_');
+ }
+ 
++type SourceName = 'recorded' | 'candles';
++type Sources = Record<SourceName, () => DaySource>;
++
++/** The candle folder, read again only when its files change. */
++function candleDays(): () => CandleDays {
++  const directory = resolve(simulatorConfig.candleDir);
++  let cached: { key: string; days: CandleDays } | undefined;
++  return () => {
++    const key = existsSync(directory)
++      ? readdirSync(directory)
++          .sort()
++          .map((name) => {
++            const { mtimeMs, size } = statSync(join(directory, name));
++            return `${name}:${mtimeMs}:${size}`;
++          })
++          .join('|')
++      : '';
++    if (cached?.key !== key) {
++      cached = { key, days: new CandleDays(readCandleFolder(directory)) };
++    }
++    return cached.days;
++  };
++}
++
++function daySources(pool: Pool): Sources {
++  const recorded = recordedDays(pool);
++  return { recorded: () => recorded, candles: candleDays() };
++}
++
++function pickSource(sources: Sources, name: unknown): DaySource {
++  if (name === undefined || name === 'recorded') return sources.recorded();
++  if (name === 'candles') return sources.candles();
++  throw new RuleOverrideError(`Unknown data source ${String(name)}`);
++}
++
++/** A source that cannot be read must not hide the other one. */
++async function listDays(
++  source: () => DaySource,
++): Promise<{ days: SimDayOption[]; error?: string }> {
++  try {
++    return { days: await source().list() };
++  } catch (error) {
++    // A refused database connection has an empty message and only a code.
++    const { message, code } = error as { message?: string; code?: string };
++    return { days: [], error: message || code || 'Could not be read' };
++  }
++}
++
+ class Session {
+   runner?: SimRunner;
+   logFile?: string;
+@@ -73,6 +131,7 @@ class Session {
+   private pendingLogs: LogLine[] = [];
+   private readonly clients = new Set<ServerResponse>();
+   private lastState?: SimState;
++  readonly tester = new SetupTester((state) => this.onTest(state));
+   private reportDirty = false;
+ 
+   constructor() {
+@@ -126,6 +185,22 @@ class Session {
+     if (this.lastState) this.send(res, 'state', this.lastState);
+     if (this.runner) this.send(res, 'report', this.reportPayload());
+     this.send(res, 'logs', this.lines.slice(-MAX_LOG_BATCH));
++    this.send(res, 'test', this.tester.state());
++  }
++
++  /** A replay or a setup test is using the simulator. */
++  get busy(): boolean {
++    const status = this.runner?.state().status;
++    return (
++      this.tester.running ||
++      status === 'running' ||
++      status === 'paused' ||
++      status === 'starting'
++    );
++  }
++
++  private onTest(state: SetupTestState): void {
++    this.broadcast('test', state);
+   }
+ 
+   onState(state: SimState): void {
+@@ -175,13 +250,15 @@ interface StartRequest {
+   date: string;
+   symbols: string[];
+   speed?: SimSpeed;
++  /** Default: recorded ticks. */
++  source?: SourceName;
+   overrides?: Record<string, unknown>;
+   /** Named experiments (RULE_EXPERIMENTS), applied before the overrides. */
+   experiments?: unknown[];
+ }
+ 
+ async function startRun(
+-  pool: Pool,
++  sources: Sources,
+   session: Session,
+   request: StartRequest,
+   options: { consoleLevel: string; startPaused?: boolean },
+@@ -202,9 +279,10 @@ async function startRun(
+     request.experiments ?? [],
+     request.overrides ?? {},
+   );
+-  const data = await loadSimDay(pool, request.date, request.symbols);
++  const source = pickSource(sources, request.source);
++  const data = await source.load(request.date, request.symbols);
+   if (data.ticks.length === 0) {
+-    throw new RuleOverrideError(`No recorded ticks on ${request.date}`);
++    throw new RuleOverrideError(`No data on ${request.date}`);
+   }
+   const logFile = resolve(
+     simulatorConfig.logDir,
+@@ -217,6 +295,7 @@ async function startRun(
+   const runner = new SimRunner({
+     data,
+     speed: request.speed ?? 'max',
++    ...(source.config ? { config: source.config } : {}),
+     ...(applied.length > 0 ? { rulesConfig: config, whatIf: applied } : {}),
+     createLogger: (clock) =>
+       createAppLogger({
+@@ -257,7 +336,7 @@ function json(res: ServerResponse, status: number, body: unknown): void {
+ }
+ 
+ async function serve(): Promise<void> {
+-  const pool = readOnlyPool();
++  const sources = daySources(readOnlyPool());
+   const session = new Session();
+ 
+   const server = createServer((req, res) => {
+@@ -268,9 +347,32 @@ async function serve(): Promise<void> {
+       try {
+         if (req.method === 'GET' && path === '/sim/options') {
+           return json(res, 200, {
+-            days: await listSimDays(pool),
++            recorded: await listDays(sources.recorded),
++            candles: await listDays(sources.candles),
+             speeds: SPEEDS,
+             rules: overridableRules(),
++            settings: settingsForScreen(),
++            configs: loadAllRunConfigs().map(
++              ({ name, description, experiments, overrides }) => ({
++                name,
++                description: description ?? '',
++                experiments,
++                overrides,
++              }),
++            ),
++            // Shown for information; nothing here can change them.
++            risk: {
++              capital: riskConfig.capital,
++              riskPerTradePct: riskConfig.riskPerTradePct,
++              maxPositionValuePct: riskConfig.maxPositionValuePct,
++              maxOpenPositions: riskConfig.maxOpenPositions,
++              maxTradesPerDay: riskConfig.maxTradesPerDay,
++              dailyLossLimitPct: riskConfig.dailyLossLimitPct,
++              minStopDistancePct: riskConfig.minStopDistancePct,
++              maxStopDistancePct: riskConfig.maxStopDistancePct,
++              minRewardRisk: riskConfig.minRewardRisk,
++              maxCostToRiskR: riskConfig.maxCostToRiskR,
++            },
+             experiments: Object.entries(RULE_EXPERIMENTS).map(([name, e]) => ({
+               name,
+               description: e.description,
+@@ -308,23 +410,34 @@ async function serve(): Promise<void> {
+           return;
+         }
+         if (req.method === 'POST' && path === '/sim/start') {
+-          const status = runner?.state().status;
+-          if (
+-            status === 'running' ||
+-            status === 'paused' ||
+-            status === 'starting'
+-          ) {
++          if (session.busy) {
+             return json(res, 409, {
+               error: 'A simulation is already running; stop it first',
+             });
+           }
+           const body = (await readJson(req)) as unknown as StartRequest;
+-          await startRun(pool, session, body, { consoleLevel: 'info' });
++          await startRun(sources, session, body, { consoleLevel: 'info' });
+           return json(res, 200, {
+             state: session.runner?.state(),
+             logFile: session.logFile,
+           });
+         }
++        if (req.method === 'POST' && path === '/sim/test') {
++          if (session.busy) {
++            return json(res, 409, {
++              error: 'A simulation is already running; stop it first',
++            });
++          }
++          const body = await readJson(req);
++          const request = parseSetupTest(body);
++          const source = pickSource(sources, body.source);
++          void session.tester.run(source, request);
++          return json(res, 200, { state: session.tester.state() });
++        }
++        if (req.method === 'POST' && path === '/sim/test/stop') {
++          session.tester.stop();
++          return json(res, 200, { state: session.tester.state() });
++        }
+         if (req.method === 'POST' && runner) {
+           if (path === '/sim/pause') runner.pause();
+           else if (path === '/sim/resume') runner.resume();
+@@ -368,7 +481,7 @@ async function headless(args: Map<string, string[]>): Promise<void> {
+   }
+   try {
+     const { done } = await startRun(
+-      pool,
++      daySources(pool),
+       session,
+       {
+         date: args.get('date')?.[0] ?? '',
+diff --git a/apps/backend/src/config/simulator.ts b/apps/backend/src/config/simulator.ts
+index ee68f18..f35b559 100644
+--- a/apps/backend/src/config/simulator.ts
++++ b/apps/backend/src/config/simulator.ts
+@@ -24,6 +24,11 @@ export const simulatorConfig = deepFreeze({
+   logBufferLines: 20_000,
+   /** Directory of the simulator log files. */
+   logDir: 'logs/sim',
++  /**
++   * Downloaded 1-minute candles (*.json.gz), for days without recorded ticks.
++   * `npm run sim:download` writes them.
++   */
++  candleDir: 'data/sim-candles',
+   /** Near-miss list length kept for the report. */
+   maxNearMisses: 200,
+   /**
+diff --git a/apps/backend/src/execution/executor.spec.ts b/apps/backend/src/execution/executor.spec.ts
+index 90df30b..2ea2db5 100644
+--- a/apps/backend/src/execution/executor.spec.ts
++++ b/apps/backend/src/execution/executor.spec.ts
+@@ -3,6 +3,7 @@ import type { AnyEnvelope, TypedEnvelope } from '../bus/envelope';
+ import type { BusEventType } from '../bus/events';
+ import { SimClock } from '../clock/simClock';
+ import { executionConfig, type MarketProtection } from '../config/execution';
++import { rules, type RulesConfig } from '../config/rules';
+ import type { Position } from '../types/order';
+ import type { RiskDecision } from '../types/risk';
+ import type { Signal } from '../types/signal';
+@@ -45,6 +46,7 @@ function setup(
+     recovery?: OpenPositionReader;
+     tagStore?: SignalTagStore;
+     marketProtection?: MarketProtection;
++    rulesConfig?: RulesConfig;
+   } = {},
+ ) {
+   const clock = new SimClock(istTime('10:30:00'));
+@@ -79,6 +81,7 @@ function setup(
+     config: options.marketProtection
+       ? { ...executionConfig, marketProtection: options.marketProtection }
+       : executionConfig,
++    ...(options.rulesConfig ? { rulesConfig: options.rulesConfig } : {}),
+   });
+   executor.start();
+ 
+@@ -389,6 +392,29 @@ describe('Executor: the full trade (paper)', () => {
+   });
+ });
+ 
++describe('Executor: what-if exit rules (simulator)', () => {
++  it.each([
++    [undefined, 25],
++    [0.2, 10],
++  ])('sells the configured share at T1 (%s)', async (t1ExitFrac, sold) => {
++    const h = setup(
++      t1ExitFrac === undefined
++        ? {}
++        : {
++            rulesConfig: {
++              ...rules,
++              targets: { ...rules.targets, t1ExitFrac: t1ExitFrac as 0.5 },
++            },
++          },
++    );
++    await h.approve(longSignal());
++    await h.price(500.7);
++    await h.price(503.6);
++    const exit = (await h.bookOf()).find((o) => parseTag(o.tag)?.kind === 'T');
++    expect(exit?.quantity).toBe(sold);
++  });
++});
++
+ describe('Executor: entry handling', () => {
+   it('cancels an unfilled entry at validUntil and emits signal.expired', async () => {
+     const h = setup();
+diff --git a/apps/backend/src/execution/executor.ts b/apps/backend/src/execution/executor.ts
+index b240864..3693e17 100644
+--- a/apps/backend/src/execution/executor.ts
++++ b/apps/backend/src/execution/executor.ts
+@@ -5,7 +5,7 @@ import {
+   marketProtectionValue,
+   type ExecutionConfig,
+ } from '../config/execution';
+-import { rules } from '../config/rules';
++import { rules, type RulesConfig } from '../config/rules';
+ import type { AppLogger } from '../logger/appLogger';
+ import { istDate } from '../clock/ist';
+ import type { CostRates } from '../config/costs';
+@@ -70,6 +70,8 @@ export interface ExecutorDeps {
+   logger: AppLogger;
+   newId: () => string;
+   config?: ExecutionConfig;
++  /** Exit rules (targets, trailing); defaults to config/rules.ts. */
++  rulesConfig?: RulesConfig;
+   recovery?: OpenPositionReader;
+   tagStore?: SignalTagStore;
+ }
+@@ -115,6 +117,7 @@ const matchesStop = (tag: string, signalId: string) =>
+  */
+ export class Executor {
+   private readonly config: ExecutionConfig;
++  private readonly rules: RulesConfig;
+   private readonly marketProtection: number;
+   private readonly positions = new Map<string, Managed>();
+   private readonly signalIds = new Map<string, string>();
+@@ -132,6 +135,7 @@ export class Executor {
+ 
+   constructor(private readonly deps: ExecutorDeps) {
+     this.config = deps.config ?? executionConfig;
++    this.rules = deps.rulesConfig ?? rules;
+     this.marketProtection = marketProtectionValue(this.config.marketProtection);
+   }
+ 
+@@ -376,7 +380,7 @@ export class Executor {
+     const recent = [
+       ...(this.recent.get(snapshot.symbol) ?? []),
+       snapshot,
+-    ].slice(-rules.manage.trailCandles);
++    ].slice(-this.rules.manage.trailCandles);
+     this.recent.set(snapshot.symbol, recent);
+     for (const managed of this.positions.values()) {
+       if (managed.ctx.symbol !== snapshot.symbol || !isOpen(managed.ctx))
+@@ -430,7 +434,7 @@ export class Executor {
+   /** Runs the machine, publishes lifecycle events, queues the broker actions. */
+   private apply(managed: Managed, event: PositionEvent): void {
+     const before = managed.ctx;
+-    const { ctx, actions } = step(before, event);
++    const { ctx, actions } = step(before, event, this.rules);
+     managed.ctx = ctx;
+     if (actions.length > 0 || before.state !== ctx.state) {
+       this.deps.logger.debug('Position machine step', {
+diff --git a/apps/backend/src/levels/calc.spec.ts b/apps/backend/src/levels/calc.spec.ts
+index 1821f44..9a5931a 100644
+--- a/apps/backend/src/levels/calc.spec.ts
++++ b/apps/backend/src/levels/calc.spec.ts
+@@ -55,6 +55,33 @@ describe('computePivots (hand-calculated)', () => {
+   });
+ });
+ 
++describe('buildLevelsSnapshot with what-if CPR widths', () => {
++  it('uses the given widths for the day type', () => {
++    const daily = Array.from({ length: 30 }, (_, i) => ({
++      symbol: 'NSE:TCS',
++      tradeDate: `2026-11-${String(i + 1).padStart(2, '0')}`,
++      open: 100,
++      high: 102,
++      low: 98,
++      close: 101.5,
++      volume: 1_000,
++    }));
++    const input = {
++      symbol: 'NSE:TCS',
++      tradeDate: '2026-12-01',
++      daily,
++      atr5: 1,
++    };
++    const { cprWidthPct, dayType } = buildLevelsSnapshot(input);
++    expect(cprWidthPct).toBeGreaterThan(0.75);
++    expect(dayType).toBe('RANGE_LIKELY');
++    expect(
++      buildLevelsSnapshot(input, undefined, { narrowPct: 5, widePct: 9 })
++        .dayType,
++    ).toBe('TREND_LIKELY');
++  });
++});
++
+ describe('dayTypeFromCpr (boundaries)', () => {
+   it.each([
+     [0.249, 'TREND_LIKELY'],
+diff --git a/apps/backend/src/levels/calc.ts b/apps/backend/src/levels/calc.ts
+index cb15fa2..0025192 100644
+--- a/apps/backend/src/levels/calc.ts
++++ b/apps/backend/src/levels/calc.ts
+@@ -161,6 +161,7 @@ function baseLevels(s: LevelsSnapshot): number[] {
+ export function buildLevelsSnapshot(
+   input: LevelsInput,
+   config: MarketConfig = marketConfig,
++  cpr: RulesConfig['cpr'] = rules.cpr,
+ ): LevelsSnapshot {
+   const { daily } = input;
+   const { minDailyCandles, swingSpan, zoneMergeAtrFraction } = config.levels;
+@@ -200,7 +201,7 @@ export function buildLevelsSnapshot(
+     atr5: input.atr5,
+     dailyEma20: ema.last,
+     dailyTrend: dailyTrendOf(previous.close, ema),
+-    dayType: dayTypeFromCpr(pivots.cprWidthPct),
++    dayType: dayTypeFromCpr(pivots.cprWidthPct, cpr),
+     zones: [],
+   };
+   return {
+diff --git a/apps/backend/src/levels/service.ts b/apps/backend/src/levels/service.ts
+index 54db522..9f8bb90 100644
+--- a/apps/backend/src/levels/service.ts
++++ b/apps/backend/src/levels/service.ts
+@@ -2,7 +2,7 @@ import type { Bus } from '../bus/bus';
+ import type { Clock } from '../clock/clock';
+ import { istDate } from '../clock/ist';
+ import { marketConfig, type MarketConfig } from '../config/market';
+-import { rules } from '../config/rules';
++import { rules, type RulesConfig } from '../config/rules';
+ import type { AppLogger } from '../logger/appLogger';
+ import type {
+   CandleReader,
+@@ -32,6 +32,8 @@ export interface LevelsServiceDeps {
+   store: LevelsStore;
+   logger: AppLogger;
+   config?: MarketConfig;
++  /** Day-type thresholds; defaults to config/rules.ts. */
++  cpr?: RulesConfig['cpr'];
+ }
+ 
+ /**
+@@ -151,7 +153,11 @@ export class LevelsService {
+         `${symbol}: ${intraday.length} 5m candles on ${previous.tradeDate}, need ${rules.atr.period}`,
+       );
+     }
+-    return buildLevelsSnapshot({ symbol, tradeDate, daily, atr5 }, this.config);
++    return buildLevelsSnapshot(
++      { symbol, tradeDate, daily, atr5 },
++      this.config,
++      this.deps.cpr,
++    );
+   }
+ 
+   private openingWindow(): { start: Date; end: Date } {
+diff --git a/apps/backend/src/orchestrator/tradingSystem.ts b/apps/backend/src/orchestrator/tradingSystem.ts
+index 80bdf8a..2dca3d0 100644
+--- a/apps/backend/src/orchestrator/tradingSystem.ts
++++ b/apps/backend/src/orchestrator/tradingSystem.ts
+@@ -110,8 +110,8 @@ export interface TradingSystemDeps {
+   /** Overrides config/scanner.ts (tests, replays). */
+   scannerConfig?: ScannerConfig;
+   /**
+-   * Overrides config/rules.ts for the signal engine. Simulator what-if runs
+-   * only: the live runtime never passes it. Risk limits cannot be overridden.
++   * Overrides config/rules.ts for signals, levels and exits. Simulator what-if
++   * runs only: the live runtime never passes it. Risk limits cannot be overridden.
+    */
+   rulesConfig?: RulesConfig;
+   /** Switches on the practice entries; refused in live mode. */
+@@ -228,6 +228,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+     intraday: deps.candles,
+     store: deps.levelsStore,
+     logger,
++    cpr: rulesConfig.cpr,
+   });
+   const indicators = new IndicatorEngine({
+     clock,
+@@ -291,6 +292,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+     newId: deps.newId,
+     recovery: deps.recovery,
+     tagStore: deps.tagStore,
++    rulesConfig,
+   });
+ 
+   const scanner = new Scanner({
+diff --git a/apps/backend/src/simulator/candleDays.spec.ts b/apps/backend/src/simulator/candleDays.spec.ts
+new file mode 100644
+index 0000000..1a22d47
+--- /dev/null
++++ b/apps/backend/src/simulator/candleDays.spec.ts
+@@ -0,0 +1,105 @@
++import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { gzipSync } from 'node:zlib';
++import { candleFile, lastDays } from '../../test/factories/candleFile';
++import { formatIst } from '../clock/ist';
++import { CandleDays, mergeCandleFiles, readCandleFolder } from './candleDays';
++
++const DATE = '2026-12-22';
++const STOCK = 'NSE:TCS';
++const INDEX = 'NSE:NIFTY 50';
++
++describe('CandleDays', () => {
++  it('offers only days with enough earlier sessions, newest first', async () => {
++    const days = await new CandleDays(candleFile(DATE, [STOCK], 12)).list();
++    // 12 sessions: the 11th and 12th have at least 10 before them.
++    expect(days.map((d) => d.date)).toEqual(lastDays(DATE, 2).reverse());
++    expect(days[0].instruments.map((i) => i.symbol)).toEqual([INDEX, STOCK]);
++  });
++
++  it('skips a short session and a stock without candles that day', async () => {
++    const file = candleFile(DATE, [STOCK, 'NSE:INFY'], 13);
++    const [, before] = lastDays(DATE, 2).reverse();
++    file[INDEX].min[before] = file[INDEX].min[before].slice(0, 60);
++    delete file['NSE:INFY'].min[DATE];
++    const days = await new CandleDays(file).list();
++    expect(days.map((d) => d.date)).not.toContain(before);
++    expect(days[0].instruments.map((i) => i.symbol)).toEqual([INDEX, STOCK]);
++    await expect(new CandleDays(file).load(DATE, ['NSE:INFY'])).rejects.toThrow(
++      'No candles on 2026-12-22 for NSE:INFY',
++    );
++  });
++
++  it('never gives a day anything from that day or later as history', async () => {
++    const data = await new CandleDays(candleFile(DATE, [STOCK], 12)).load(
++      DATE,
++      [STOCK],
++    );
++    expect(data.daily.every((d) => d.tradeDate < DATE)).toBe(true);
++    expect(
++      data.intraday.every((c) => formatIst(c.start).slice(0, 10) < DATE),
++    ).toBe(true);
++    // A tick must not reveal the day's final high or low.
++    expect(
++      data.ticks.every(
++        (t) => t.quote?.ohlc.high === 0 && t.quote.ohlc.low === 0,
++      ),
++    ).toBe(true);
++  });
++
++  it('plays each minute as four ordered ticks inside its range', async () => {
++    const file = candleFile(DATE, [STOCK], 12);
++    file[STOCK].min[DATE][0] = ['09:15', 100, 104, 98, 103, 400];
++    file[STOCK].min[DATE][1] = ['09:16', 103, 105, 99, 101, 800];
++    const { ticks } = await new CandleDays(file).load(DATE, [STOCK]);
++    const stock = ticks.filter((t) => t.instrument === STOCK);
++    expect(stock.slice(1, 9).map((t) => t.lastPrice)).toEqual([
++      100, 98, 104, 103, 103, 105, 99, 101,
++    ]);
++    expect(stock[4].quote?.volumeTraded).toBe(400);
++    expect(stock[8].quote?.volumeTraded).toBe(1_200);
++    const times = ticks.map((t) => Date.parse(t.receivedAt));
++    expect(times).toEqual([...times].sort((a, b) => a - b));
++  });
++
++  it('holds the last price on a day that stops at 15:15', async () => {
++    const file = candleFile(DATE, [STOCK], 12);
++    file[STOCK].min[DATE] = file[STOCK].min[DATE].slice(0, 360);
++    const close = file[STOCK].min[DATE][359][4];
++    const { ticks } = await new CandleDays(file).load(DATE, [STOCK]);
++    const last = ticks.filter((t) => t.instrument === STOCK).pop();
++    expect(formatIst(new Date(last?.receivedAt ?? 0)).slice(11, 16)).toBe(
++      '15:29',
++    );
++    expect(last?.lastPrice).toBe(close);
++  });
++});
++
++describe('candle files', () => {
++  let dir: string;
++  beforeEach(() => (dir = mkdtempSync(join(tmpdir(), 'candles-'))));
++  afterEach(() => rmSync(dir, { recursive: true, force: true }));
++
++  it('merges files; the later one wins for the same day', () => {
++    const a = candleFile(DATE, [STOCK], 2);
++    const b = candleFile(DATE, [STOCK, 'NSE:INFY'], 1);
++    b[STOCK].min[DATE] = [['09:15', 1, 1, 1, 1, 1]];
++    const merged = mergeCandleFiles([a, b]);
++    expect(Object.keys(merged[STOCK].min)).toHaveLength(2);
++    expect(merged[STOCK].min[DATE]).toHaveLength(1);
++    expect(merged['NSE:INFY']).toBeDefined();
++  });
++
++  it('reads json and json.gz, ignores other files, names a bad one', () => {
++    expect(readCandleFolder(join(dir, 'missing'))).toEqual({});
++    const file = candleFile(DATE, [STOCK], 1);
++    writeFileSync(join(dir, 'a.json.gz'), gzipSync(JSON.stringify(file)));
++    writeFileSync(join(dir, 'b.json.gz.part'), 'half');
++    expect(readCandleFolder(dir)).toEqual(file);
++    writeFileSync(join(dir, 'c.json'), '{"NSE:TCS": []}');
++    expect(() => readCandleFolder(dir)).toThrow(
++      'c.json is not a simulator candle file',
++    );
++  });
++});
+diff --git a/apps/backend/src/simulator/candleDays.ts b/apps/backend/src/simulator/candleDays.ts
+new file mode 100644
+index 0000000..07bc792
+--- /dev/null
++++ b/apps/backend/src/simulator/candleDays.ts
+@@ -0,0 +1,306 @@
++import { existsSync, readdirSync, readFileSync } from 'node:fs';
++import { join } from 'node:path';
++import { gunzipSync } from 'node:zlib';
++import { z } from 'zod';
++import { instrumentConfig } from '../config/instruments';
++import { marketConfig } from '../config/market';
++import { simulatorConfig } from '../config/simulator';
++import type { KiteTickEvent } from '../market-data/kiteTickerAdapter';
++import { nseTickSizeForPrice } from '../shared/tickSize';
++import type { Candle, DailyCandle } from '../types/candle';
++import type { SimDayData } from './dayData';
++import type { DaySource } from './daySource';
++import type { SimDayOption } from './dbDayLoader';
++
++const MINUTE_MS = 60_000;
++const DAY_MS = 86_400_000;
++const SESSION_OPEN = 9 * 60 + 15;
++const LAST_MINUTE = 15 * 60 + 29;
++/** Continuous trading may stop here on closing-auction days. */
++const AUCTION_FROM = 15 * 60 + 15;
++/** A shorter session (Muhurat trading) is neither simulated nor used as history. */
++const MIN_SESSION_MINUTES = 300;
++/** Same as the recorded days: earlier candles for indicators and usual volume. */
++const LOOKBACK_DAYS = 21;
++const MIN_EARLIER_SESSIONS = 10;
++const DAILY_LIMIT = 120;
++/** The order book is not in candles: deep enough that size never matters. */
++const BOOK_QUANTITY = 1_000_000;
++/** Seconds within the minute at which a candle's four prices are played. */
++const PRICE_SECONDS = [5, 20, 35, 50];
++/** Those ticks are 15 seconds apart, so the clock can take bigger steps. */
++const STEP_MS = 5_000;
++
++const number = z.number().finite();
++/** [HH:MM or YYYY-MM-DD, open, high, low, close, volume] */
++const barSchema = z.tuple([z.string(), number, number, number, number, number]);
++const fileSchema = z.record(
++  z.string(),
++  z.object({
++    /** 1-minute candles by date. */
++    min: z.record(z.string(), z.array(barSchema)),
++    daily: z.array(barSchema),
++  }),
++);
++
++export type CandleBar = z.infer<typeof barSchema>;
++/** One downloaded file: symbol -> its 1-minute and daily candles. */
++export type CandleFile = z.infer<typeof fileSchema>;
++
++const minuteOf = (hhmm: string): number =>
++  Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5));
++
++const at = (date: string, minute: number, second = 0): Date =>
++  new Date(
++    Date.parse(`${date}T00:00:00.000+05:30`) +
++      minute * MINUTE_MS +
++      second * 1_000,
++  );
++
++/** Joins several files; a later file wins where both have the same day. */
++export function mergeCandleFiles(files: readonly CandleFile[]): CandleFile {
++  const merged: CandleFile = {};
++  for (const file of files) {
++    for (const [symbol, data] of Object.entries(file)) {
++      const known = merged[symbol];
++      const daily = new Map(
++        [...(known?.daily ?? []), ...data.daily].map((bar) => [bar[0], bar]),
++      );
++      merged[symbol] = {
++        min: { ...known?.min, ...data.min },
++        daily: [...daily.values()].sort((a, b) => a[0].localeCompare(b[0])),
++      };
++    }
++  }
++  return merged;
++}
++
++/** Reads every *.json and *.json.gz of a folder, in name order. */
++export function readCandleFolder(directory: string): CandleFile {
++  if (!existsSync(directory)) return {};
++  return mergeCandleFiles(
++    readdirSync(directory)
++      .filter((name) => /\.json(\.gz)?$/.test(name))
++      .sort()
++      .map((name) => {
++        const raw = readFileSync(join(directory, name));
++        const text = name.endsWith('.gz') ? gunzipSync(raw) : raw;
++        const parsed = fileSchema.safeParse(JSON.parse(text.toString('utf8')));
++        if (!parsed.success) {
++          throw new Error(`${name} is not a simulator candle file`);
++        }
++        return parsed.data;
++      }),
++  );
++}
++
++/** Builds 5m or 15m candles from the 1-minute candles of one day. */
++function aggregate(
++  symbol: string,
++  date: string,
++  bars: readonly CandleBar[],
++  minutes: 5 | 15,
++): Candle[] {
++  const buckets = new Map<number, CandleBar[]>();
++  for (const bar of bars) {
++    const bucket = Math.floor((minuteOf(bar[0]) - SESSION_OPEN) / minutes);
++    buckets.set(bucket, [...(buckets.get(bucket) ?? []), bar]);
++  }
++  return [...buckets]
++    .sort(([a], [b]) => a - b)
++    .map(([bucket, group]) => {
++      const start = at(date, SESSION_OPEN + bucket * minutes);
++      return {
++        symbol,
++        timeframe: `${minutes}m` as const,
++        start,
++        end: new Date(start.getTime() + minutes * MINUTE_MS),
++        open: group[0][1],
++        high: Math.max(...group.map((b) => b[2])),
++        low: Math.min(...group.map((b) => b[3])),
++        close: group[group.length - 1][4],
++        volume: group.reduce((sum, b) => sum + b[5], 0),
++        vwapNumerator: group.reduce(
++          (sum, b) => sum + ((b[1] + b[2] + b[3] + b[4]) / 4) * b[5],
++          0,
++        ),
++        tickCount: group.length * PRICE_SECONDS.length,
++        dirty: false,
++        source: 'backfill' as const,
++      };
++    });
++}
++
++/**
++ * Plays each 1-minute candle as four ticks. The order of high and low inside
++ * the minute is not known: it goes against the candle first (a rising minute
++ * touches its low before its high). Spread is one price step.
++ */
++function ticksOf(
++  symbol: string,
++  token: number,
++  date: string,
++  bars: readonly CandleBar[],
++): KiteTickEvent[] {
++  const isIndex = symbol === instrumentConfig.indexSymbol;
++  const open = bars[0][1];
++  const step = isIndex ? 0 : nseTickSizeForPrice(open);
++  let volume = 0;
++  const tick = (time: Date, price: number): KiteTickEvent => ({
++    type: 'tick',
++    instrument: symbol,
++    instrumentToken: token,
++    lastPrice: price,
++    receivedAt: time.toISOString(),
++    exchangeTimestamp: time.toISOString(),
++    lastTradeTimestamp: null,
++    tradable: !isIndex,
++    mode: 'full',
++    openInterest: null,
++    quote: {
++      // The day's high and low are not known yet at this point of the day.
++      ohlc: { open, high: 0, low: 0, close: 0 },
++      changePercent: 0,
++      lastTradedQuantity: 1,
++      averageTradedPrice: 0,
++      volumeTraded: Math.round(volume),
++      totalBuyQuantity: BOOK_QUANTITY,
++      totalSellQuantity: BOOK_QUANTITY,
++    },
++    depth: isIndex
++      ? null
++      : {
++          buy: [{ quantity: BOOK_QUANTITY, price, orders: 1 }],
++          sell: [
++            {
++              quantity: BOOK_QUANTITY,
++              price: Math.round((price + step) * 100) / 100,
++              orders: 1,
++            },
++          ],
++        },
++  });
++
++  const played = [...bars];
++  const last = bars[bars.length - 1];
++  // Closing-auction days have no trades after 15:15: hold the last price, so
++  // the square-off still sees a quote.
++  if (minuteOf(last[0]) < AUCTION_FROM) {
++    for (let m = AUCTION_FROM; m <= LAST_MINUTE; m += 1) {
++      const time = `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}`;
++      played.push([time, last[4], last[4], last[4], last[4], 0]);
++    }
++  }
++  const ticks = [tick(at(date, SESSION_OPEN - 1, 30), open)];
++  for (const [time, o, h, l, c, v] of played) {
++    (c >= o ? [o, l, h, c] : [o, h, l, c]).forEach((price, i) => {
++      volume += v / PRICE_SECONDS.length;
++      ticks.push(tick(at(date, minuteOf(time), PRICE_SECONDS[i]), price));
++    });
++  }
++  return ticks;
++}
++
++/**
++ * Days from downloaded 1-minute candles, for dates without recorded ticks.
++ * Less exact than recorded ticks: price moves inside a minute, the spread and
++ * the order book are assumed.
++ */
++export class CandleDays implements DaySource {
++  readonly config = { ...simulatorConfig, maxStepMs: STEP_MS };
++  private readonly index: CandleFile[string] | undefined;
++  /** Full sessions, oldest first. */
++  private readonly sessions: string[];
++
++  constructor(private readonly candles: CandleFile) {
++    this.index = candles[instrumentConfig.indexSymbol];
++    this.sessions = Object.entries(this.index?.min ?? {})
++      .filter(([, bars]) => bars.length >= MIN_SESSION_MINUTES)
++      .map(([date]) => date)
++      .sort();
++  }
++
++  async list(): Promise<SimDayOption[]> {
++    return this.sessions
++      .filter(
++        (date) => this.earlierSessions(date).length >= MIN_EARLIER_SESSIONS,
++      )
++      .map((date) => ({
++        date,
++        instruments: Object.keys(this.candles)
++          .filter((symbol) => this.usable(symbol, date))
++          .sort()
++          .map((symbol) => ({
++            symbol,
++            ticks: this.candles[symbol].min[date].length * PRICE_SECONDS.length,
++          })),
++      }))
++      .filter((day) => day.instruments.length > 1)
++      .reverse();
++  }
++
++  async load(date: string, stocks: readonly string[]): Promise<SimDayData> {
++    const instruments = [
++      ...new Set([...stocks, instrumentConfig.indexSymbol]),
++    ].sort();
++    const missing = instruments.filter((s) => !this.usable(s, date));
++    if (missing.length > 0) {
++      throw new Error(`No candles on ${date} for ${missing.join(', ')}`);
++    }
++    const ticks = instruments
++      .flatMap((symbol, i) =>
++        ticksOf(symbol, i + 1, date, this.candles[symbol].min[date]),
++      )
++      .map((event) => ({ event, time: Date.parse(event.receivedAt) }))
++      .sort(
++        (a, b) =>
++          a.time - b.time || a.event.instrumentToken - b.event.instrumentToken,
++      )
++      .map(({ event }) => event);
++    const daily = instruments.flatMap((symbol) =>
++      this.dailyBefore(symbol, date)
++        .slice(-DAILY_LIMIT)
++        .map(
++          ([tradeDate, open, high, low, close, volume]): DailyCandle => ({
++            symbol,
++            tradeDate,
++            open,
++            high,
++            low,
++            close,
++            volume,
++          }),
++        ),
++    );
++    const earlier = this.earlierSessions(date);
++    const intraday = instruments.flatMap((symbol) =>
++      earlier.flatMap((d) => {
++        const bars = this.candles[symbol].min[d] ?? [];
++        return [
++          ...aggregate(symbol, d, bars, 5),
++          ...aggregate(symbol, d, bars, 15),
++        ];
++      }),
++    );
++    return { date, instruments, ticks, daily, intraday };
++  }
++
++  private usable(symbol: string, date: string): boolean {
++    const bars = this.candles[symbol]?.min[date];
++    return (
++      bars !== undefined &&
++      bars.length >= MIN_SESSION_MINUTES &&
++      this.dailyBefore(symbol, date).length >=
++        marketConfig.levels.minDailyCandles
++    );
++  }
++
++  private dailyBefore(symbol: string, date: string): CandleBar[] {
++    return this.candles[symbol].daily.filter((bar) => bar[0] < date);
++  }
++
++  private earlierSessions(date: string): string[] {
++    const from = Date.parse(date) - LOOKBACK_DAYS * DAY_MS;
++    return this.sessions.filter((d) => d < date && Date.parse(d) >= from);
++  }
++}
+diff --git a/apps/backend/src/simulator/candleDownload.spec.ts b/apps/backend/src/simulator/candleDownload.spec.ts
+new file mode 100644
+index 0000000..83e4e6b
+--- /dev/null
++++ b/apps/backend/src/simulator/candleDownload.spec.ts
+@@ -0,0 +1,75 @@
++import { downloadCandles, type HistoryClient } from './candleDownload';
++
++const row = (date: string, close = 101) => ({
++  date,
++  open: 100,
++  high: 102,
++  low: 99,
++  close,
++  volume: 10,
++});
++
++function download(answer: (interval: string) => unknown) {
++  const calls: string[] = [];
++  const client: HistoryClient = {
++    getHistoricalData: async (token, interval, from, to) => {
++      calls.push(
++        `${token} ${interval} ${from.slice(0, 10)} ${to.slice(0, 10)}`,
++      );
++      return answer(interval);
++    },
++  };
++  const wait = jest.fn(async () => undefined);
++  const result = downloadCandles({
++    client,
++    tokens: new Map([['NSE:TCS', 7]]),
++    from: '2026-09-01',
++    to: '2026-12-01',
++    wait,
++  });
++  return { result, calls, wait };
++}
++
++describe('downloadCandles', () => {
++  it('splits minutes into 60-day requests without gaps and waits before each', async () => {
++    const { result, calls, wait } = download(() => []);
++    await result;
++    expect(calls).toEqual([
++      '7 minute 2026-09-01 2026-10-30',
++      '7 minute 2026-10-31 2026-12-01',
++      '7 day 2026-02-13 2026-12-01',
++    ]);
++    expect(wait).toHaveBeenCalledTimes(3);
++  });
++
++  it('groups by IST day and keeps only the regular session', async () => {
++    const { result } = download((interval) =>
++      interval === 'day'
++        ? [row('2026-12-01T00:00:00+0530', 105)]
++        : [
++            row('2026-12-01T09:14:00+0530'),
++            row('2026-12-01T09:15:00+0530'),
++            row('2026-12-01T15:29:00+0530'),
++            row('2026-12-01T15:30:00+0530'),
++          ],
++    );
++    const file = await result;
++    expect(file['NSE:TCS'].daily).toEqual([
++      ['2026-12-01', 100, 102, 99, 105, 10],
++    ]);
++    // Both minute requests return the same rows here, so each appears twice.
++    expect(file['NSE:TCS'].min['2026-12-01'].map((b) => b[0])).toEqual([
++      '09:15',
++      '15:29',
++      '09:15',
++      '15:29',
++    ]);
++  });
++
++  it.each([
++    ['a non-list', { status: 'error' }],
++    ['a broken candle', [{ ...row('2026-12-01T09:15:00+0530'), close: null }]],
++  ])('rejects %s', async (_name, answer) => {
++    await expect(download(() => answer).result).rejects.toThrow(/invalid/);
++  });
++});
+diff --git a/apps/backend/src/simulator/candleDownload.ts b/apps/backend/src/simulator/candleDownload.ts
+new file mode 100644
+index 0000000..2b8d676
+--- /dev/null
++++ b/apps/backend/src/simulator/candleDownload.ts
+@@ -0,0 +1,117 @@
++import { formatIst } from '../clock/ist';
++import type { CandleBar, CandleFile } from './candleDays';
++
++const DAY_MS = 86_400_000;
++/** Kite's limits for one history request, in days. */
++const MAX_DAYS = { minute: 60, day: 2_000 } as const;
++/** Daily candles needed before the first day: 120 trading days and holidays. */
++const DAILY_LOOKBACK_DAYS = 200;
++const OPEN = '09:15';
++const LAST = '15:29';
++
++/** The one read-only Kite call this needs. */
++export interface HistoryClient {
++  getHistoricalData(
++    token: number,
++    interval: 'minute' | 'day',
++    from: string,
++    to: string,
++  ): Promise<unknown>;
++}
++
++export interface CandleDownload {
++  client: HistoryClient;
++  /** "NSE:SYMBOL" -> instrument token. */
++  tokens: ReadonlyMap<string, number>;
++  /** First and last day, YYYY-MM-DD. */
++  from: string;
++  to: string;
++  wait: (ms: number) => Promise<void>;
++  /** Pause between requests (Kite allows 3 a second). */
++  pauseMs?: number;
++  onSymbol?: (symbol: string) => void;
++}
++
++const dayOf = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
++
++function toBar(row: unknown): { date: string; time: string; bar: CandleBar } {
++  const r = row as Record<string, unknown>;
++  const start =
++    r.date instanceof Date
++      ? r.date
++      : new Date(String(r.date).replace(/([+-]\d\d)(\d\d)$/, '$1:$2'));
++  const values = [r.open, r.high, r.low, r.close, r.volume];
++  if (
++    Number.isNaN(start.getTime()) ||
++    !values.every((v) => typeof v === 'number' && Number.isFinite(v))
++  ) {
++    throw new Error('Kite returned an invalid candle');
++  }
++  const ist = formatIst(start);
++  const time = ist.slice(11, 16);
++  const [open, high, low, close, volume] = values as number[];
++  return {
++    date: ist.slice(0, 10),
++    time,
++    bar: [time, open, high, low, close, volume],
++  };
++}
++
++/** Downloads 1-minute and daily candles in the simulator's file format. */
++export async function downloadCandles(
++  input: CandleDownload,
++): Promise<CandleFile> {
++  const { client, tokens, wait, pauseMs = 400 } = input;
++  const fetch = async (
++    token: number,
++    interval: 'minute' | 'day',
++    from: string,
++  ) => {
++    const rows: unknown[] = [];
++    const end = Date.parse(input.to);
++    for (let at = Date.parse(from); at <= end; ) {
++      const last = Math.min(end, at + (MAX_DAYS[interval] - 1) * DAY_MS);
++      await wait(pauseMs);
++      const part = await client.getHistoricalData(
++        token,
++        interval,
++        `${dayOf(at)} 00:00:00`,
++        `${dayOf(last)} 23:59:59`,
++      );
++      if (!Array.isArray(part)) {
++        throw new Error('Kite returned invalid candles');
++      }
++      rows.push(...part);
++      at = last + DAY_MS;
++    }
++    return rows.map(toBar);
++  };
++
++  const file: CandleFile = {};
++  for (const [symbol, token] of tokens) {
++    const min: Record<string, CandleBar[]> = {};
++    for (const { date, time, bar } of await fetch(
++      token,
++      'minute',
++      input.from,
++    )) {
++      if (time >= OPEN && time <= LAST) (min[date] ??= []).push(bar);
++    }
++    const dailyFrom = dayOf(
++      Date.parse(input.from) - DAILY_LOOKBACK_DAYS * DAY_MS,
++    );
++    const daily = (await fetch(token, 'day', dailyFrom)).map(
++      ({ date, bar }): CandleBar => [
++        date,
++        bar[1],
++        bar[2],
++        bar[3],
++        bar[4],
++        bar[5],
++      ],
++    );
++    file[symbol] = { min, daily };
++    input.onSymbol?.(symbol);
++  }
++  return file;
++}
+diff --git a/apps/backend/src/simulator/compare.ts b/apps/backend/src/simulator/compare.ts
+index 4d5a577..2543b64 100644
+--- a/apps/backend/src/simulator/compare.ts
++++ b/apps/backend/src/simulator/compare.ts
+@@ -17,6 +17,11 @@ export interface TradeResult {
+   netPnl: number;
+   /** Net P&L in units of the initial risk (|entry - stop| x quantity). */
+   r: number;
++  /** IST times, HH:MM. */
++  entryTime?: string;
++  exitTime?: string;
++  /** The stop the signal started with. */
++  initialStop?: number;
+ }
+ 
+ /** A signal the risk manager refused, with the checks it failed. */
+@@ -62,6 +67,7 @@ export interface RunTotals {
+   maxDrawdown: number;
+ }
+ 
++const hhmm = (date: Date): string => formatIst(date).slice(11, 16);
+ const round2 = (value: number): number => Math.round(value * 100) / 100;
+ 
+ /**
+@@ -99,6 +105,9 @@ export function tradeResults(date: string, report: SimReport): TradeResult[] {
+         charges,
+         netPnl,
+         r: risk > 0 ? round2(netPnl / risk) : 0,
++        entryTime: hhmm(p.openedAt),
++        ...(p.closedAt ? { exitTime: hhmm(p.closedAt) } : {}),
++        ...(signal ? { initialStop: signal.stopLoss } : {}),
+       };
+     });
+ }
+@@ -113,7 +122,7 @@ function rejectedSignals(report: SimReport): RejectedSignal[] {
+     );
+     return [
+       {
+-        time: formatIst(s.createdAt).slice(11, 16),
++        time: hhmm(s.createdAt),
+         symbol: s.symbol,
+         side: s.side,
+         setup: s.setup,
+diff --git a/apps/backend/src/simulator/compareRunner.ts b/apps/backend/src/simulator/compareRunner.ts
+index bc64e47..229173d 100644
+--- a/apps/backend/src/simulator/compareRunner.ts
++++ b/apps/backend/src/simulator/compareRunner.ts
+@@ -3,8 +3,8 @@ import { instrumentConfig } from '../config/instruments';
+ import type { RulesConfig } from '../config/rules';
+ import { createAppLogger } from '../logger/appLogger';
+ import { dayResult, type DayResult } from './compare';
+-import { listSimDays, loadSimDay } from './dbDayLoader';
+-import { funnelBreak } from './observer';
++import { recordedDays, type DaySource } from './daySource';
++import { funnelBreak, type SimReport } from './observer';
+ import type { RuleOverride } from './ruleOverrides';
+ import { SimRunner } from './simRunner';
+ 
+@@ -22,6 +22,14 @@ export interface CompareOptions {
+   /** Only these stocks; default every stock with recorded ticks that day. */
+   symbols?: ReadonlySet<string>;
+   onProgress?: (line: string) => void;
++  /** The full report of each finished run, for a deeper analysis. */
++  onReport?: (label: string, date: string, report: SimReport) => void;
++  /** Called before each day with how many are done and how many there are. */
++  onDay?: (date: string, done: number, total: number) => void;
++  /** Hands over the running simulation, so it can be stopped. */
++  onRunner?: (runner: SimRunner) => void;
++  /** Checked between runs; true ends the comparison early. */
++  stopped?: () => boolean;
+ }
+ 
+ export interface CompareResult {
+@@ -56,15 +64,22 @@ function quietLogger(problems: string[]) {
+  * Replays each recorded day once per rule set through the full simulated
+  * pipeline, all in memory. Only SELECTs: pass a read-only pool if you can.
+  */
+-export async function compareRuleSets(
++export const compareRuleSets = (
+   pool: Pool,
+   sets: readonly RuleSet[],
+   options: CompareOptions = {},
++): Promise<CompareResult> => compareDays(recordedDays(pool), sets, options);
++
++/** Same, for any source of days. A day counts only when every set finished. */
++export async function compareDays(
++  source: DaySource,
++  sets: readonly RuleSet[],
++  options: CompareOptions = {},
+ ): Promise<CompareResult> {
+   const progress = options.onProgress ?? (() => undefined);
+   const results = new Map<string, DayResult[]>(sets.map((s) => [s.label, []]));
+   const problems: string[] = [];
+-  const days = (await listSimDays(pool))
++  const days = (await source.list())
+     .filter((d) => (options.from ? d.date >= options.from : true))
+     .filter((d) => (options.to ? d.date <= options.to : true))
+     .filter((d) =>
+@@ -72,7 +87,9 @@ export async function compareRuleSets(
+     )
+     .sort((a, b) => a.date.localeCompare(b.date));
+   const ran: string[] = [];
+-  for (const day of days) {
++  for (const [index, day] of days.entries()) {
++    if (options.stopped?.()) break;
++    options.onDay?.(day.date, index, days.length);
+     const stocks = day.instruments
+       .map((i) => i.symbol)
+       .filter((s) => s !== instrumentConfig.indexSymbol)
+@@ -86,28 +103,38 @@ export async function compareRuleSets(
+       );
+       continue;
+     }
+-    const data = await loadSimDay(pool, day.date, stocks);
++    const data = await source.load(day.date, stocks);
+     progress(
+       `${day.date}: ${stocks.length} stocks, ${data.ticks.length} ticks`,
+     );
+-    ran.push(day.date);
++    const finished: Array<() => void> = [];
+     for (const set of sets) {
+       const runner = new SimRunner({
+         data,
+         speed: 'max',
++        ...(source.config ? { config: source.config } : {}),
+         ...(set.config ? { rulesConfig: set.config, whatIf: set.applied } : {}),
+         createLogger: () => quietLogger(problems),
+         wait: async () => undefined,
+         yieldToHost: () => new Promise((done) => setImmediate(done)),
+       });
++      options.onRunner?.(runner);
+       const report = await runner.run();
++      if (options.stopped?.()) break;
++      const { status, error } = runner.state();
++      if (status === 'error' && options.onReport) {
++        throw new Error(`${day.date}: ${error ?? 'the simulation failed'}`);
++      }
+       const result = dayResult(
+         day.date,
+         stocks.length,
+         report,
+         funnelBreak(report.funnel),
+       );
+-      results.get(set.label)?.push(result);
++      finished.push(() => {
++        results.get(set.label)?.push(result);
++        options.onReport?.(set.label, day.date, report);
++      });
+       progress(
+         `  ${set.label.padEnd(26)} signals ${result.signals}, trades ${
+           result.trades.length
+@@ -117,6 +144,9 @@ export async function compareRuleSets(
+             .toFixed(2)}`,
+       );
+     }
++    if (finished.length < sets.length) break;
++    ran.push(day.date);
++    for (const keep of finished) keep();
+   }
+   return { results, problems, days: ran };
+ }
+diff --git a/apps/backend/src/simulator/daySource.ts b/apps/backend/src/simulator/daySource.ts
+new file mode 100644
+index 0000000..cd22ce4
+--- /dev/null
++++ b/apps/backend/src/simulator/daySource.ts
+@@ -0,0 +1,17 @@
++import type { Pool } from 'pg';
++import type { SimulatorConfig } from '../config/simulator';
++import type { SimDayData } from './dayData';
++import { listSimDays, loadSimDay, type SimDayOption } from './dbDayLoader';
++
++/** Where simulated days come from: recorded ticks or downloaded candles. */
++export interface DaySource {
++  list(): Promise<SimDayOption[]>;
++  load(date: string, stocks: readonly string[]): Promise<SimDayData>;
++  /** Clock step suited to how dense the ticks are; default the live-like one. */
++  config?: SimulatorConfig;
++}
++
++export const recordedDays = (pool: Pool): DaySource => ({
++  list: () => listSimDays(pool),
++  load: (date, stocks) => loadSimDay(pool, date, stocks),
++});
+diff --git a/apps/backend/src/simulator/ruleOverrides.spec.ts b/apps/backend/src/simulator/ruleOverrides.spec.ts
+index 2951098..ebc245c 100644
+--- a/apps/backend/src/simulator/ruleOverrides.spec.ts
++++ b/apps/backend/src/simulator/ruleOverrides.spec.ts
+@@ -66,7 +66,7 @@ describe('applyRuleOverrides', () => {
+     const keys = overridableRules().map((r) => r.key);
+     for (const key of keys) {
+       expect(key).toMatch(
+-        /^(orb|breakout|pullback|filters|cpr|stop|targets|scoring)\.|^regime\.minNiftyMovePct$/,
++        /^(orb|breakout|pullback|filters|cpr|stop|targets|scoring|manage|practice)\.|^regime\.minNiftyMovePct$/,
+       );
+     }
+     expect(keys).toContain('pullback.triggerVolRatio');
+diff --git a/apps/backend/src/simulator/ruleOverrides.ts b/apps/backend/src/simulator/ruleOverrides.ts
+index 9356408..236ce38 100644
+--- a/apps/backend/src/simulator/ruleOverrides.ts
++++ b/apps/backend/src/simulator/ruleOverrides.ts
+@@ -14,6 +14,8 @@ const ALLOWED_SECTIONS = [
+   'stop',
+   'targets',
+   'scoring',
++  'manage',
++  'practice',
+ ] as const;
+ const ALLOWED_KEYS = new Set(['regime.minNiftyMovePct']);
+ 
+diff --git a/apps/backend/src/simulator/runConfigs.ts b/apps/backend/src/simulator/runConfigs.ts
+index 852d8a5..9dd15c7 100644
+--- a/apps/backend/src/simulator/runConfigs.ts
++++ b/apps/backend/src/simulator/runConfigs.ts
+@@ -26,6 +26,9 @@ export interface RunConfig {
+   name: string;
+   description?: string;
+   file: string;
++  /** As written in the file, so the simulator screen can load it for editing. */
++  experiments: string[];
++  overrides: Record<string, number>;
+   config: RulesConfig;
+   applied: RuleOverride[];
+ }
+@@ -79,6 +82,8 @@ export function loadRunConfig(
+         ? { description: parsed.data.description }
+         : {}),
+       file,
++      experiments: parsed.data.experiments,
++      overrides: parsed.data.overrides,
+       config,
+       applied,
+     };
+diff --git a/apps/backend/src/simulator/settingsCatalog.spec.ts b/apps/backend/src/simulator/settingsCatalog.spec.ts
+new file mode 100644
+index 0000000..9eea76d
+--- /dev/null
++++ b/apps/backend/src/simulator/settingsCatalog.spec.ts
+@@ -0,0 +1,57 @@
++import { rules } from '../config/rules';
++import { RuleOverrideError } from './ruleOverrides';
++import {
++  checkSettings,
++  SETTING_GROUPS,
++  settingsForScreen,
++} from './settingsCatalog';
++
++describe('settings of the simulator screen', () => {
++  const all = settingsForScreen().flatMap((g) => g.settings);
++
++  it('shows today’s value of every setting, inside its own limits', () => {
++    expect(all.find((s) => s.key === 'targets.t2R')?.value).toBe(
++      rules.targets.t2R,
++    );
++    expect(new Set(all.map((s) => s.key)).size).toBe(all.length);
++    for (const s of all) {
++      expect(() => checkSettings({ [s.key]: s.value })).not.toThrow();
++    }
++  });
++
++  it('leaves out settings a replay ignores', () => {
++    const keys = SETTING_GROUPS.flatMap((g) => Object.keys(g.settings));
++    for (const key of [
++      'filters.maxSpreadPct',
++      'filters.depthMult',
++      'filters.newsBlock',
++      'pullback.zoneAtr',
++      'manage.newsExitScore',
++    ]) {
++      expect(keys).not.toContain(key);
++    }
++  });
++
++  it('accepts the limits and rejects anything past them', () => {
++    expect(() =>
++      checkSettings({ 'targets.t1ExitFrac': 0, 'manage.trailCandles': 30 }),
++    ).not.toThrow();
++    expect(() => checkSettings({ 'targets.t1ExitFrac': 1.01 })).toThrow(
++      'Share sold at the first target must be a number from 0 to 1',
++    );
++    expect(() => checkSettings({ 'manage.trailCandles': 0 })).toThrow(
++      'whole number from 1 to 30',
++    );
++    expect(() => checkSettings({ 'manage.trailCandles': 2.5 })).toThrow(
++      RuleOverrideError,
++    );
++    expect(() => checkSettings({ 'targets.t2R': '3' })).toThrow(
++      RuleOverrideError,
++    );
++  });
++
++  it.each(['risk.capital', 'capital', 'time.cutoff'])(
++    'rejects %s, which is not a setting',
++    (key) => expect(() => checkSettings({ [key]: 1 })).toThrow('not a setting'),
++  );
++});
+diff --git a/apps/backend/src/simulator/settingsCatalog.ts b/apps/backend/src/simulator/settingsCatalog.ts
+new file mode 100644
+index 0000000..1b5a173
+--- /dev/null
++++ b/apps/backend/src/simulator/settingsCatalog.ts
+@@ -0,0 +1,427 @@
++import { rules, type RulesConfig } from '../config/rules';
++import {
++  overridableRules,
++  RuleOverrideError,
++  type RuleExperiment,
++} from './ruleOverrides';
++
++/**
++ * Plain-language names and sensible limits of the settings on the simulator
++ * screen. Settings that cannot change a replay are left out on purpose:
++ * `filters.maxSpreadPct`, `filters.depthMult` (risk.ts decides those),
++ * `pullback.zoneAtr` (not read by the rule), `practice.closeMinutes`, and the
++ * news thresholds (a replay has no news).
++ *
++ * ATR is the usual size of a 5-minute candle; R is the amount risked.
++ */
++interface SettingText {
++  label: string;
++  help: string;
++  max: number;
++  min?: number;
++  /** Counts of candles and points. */
++  whole?: boolean;
++}
++
++export interface SettingGroup {
++  id: string;
++  title: string;
++  /** The switch that must be on before these settings do anything. */
++  needs?: RuleExperiment;
++  note?: string;
++  settings: Record<string, SettingText>;
++}
++
++const points = (label: string): SettingText => ({
++  label,
++  help: 'Penalty points.',
++  max: 100,
++});
++const candles = (
++  label: string,
++  help: string,
++  max: number,
++  min = 1,
++): SettingText => ({ label, help, max, min, whole: true });
++
++export const SETTING_GROUPS: readonly SettingGroup[] = [
++  {
++    id: 'targets',
++    title: 'Targets and reward ratio',
++    settings: {
++      'targets.t1R': {
++        label: 'First target (R)',
++        help: '1 = as far as the stop is.',
++        min: 0.1,
++        max: 10,
++      },
++      'targets.t1ExitFrac': {
++        label: 'Share sold at the first target',
++        help: '0.5 = half. The stop then moves to breakeven.',
++        max: 1,
++      },
++      'targets.t2R': {
++        label: 'Final target (R)',
++        help: '2 = twice the risk. risk.ts rejects trades below 1.5.',
++        min: 0.1,
++        max: 20,
++      },
++      'targets.levelOffsetR': {
++        label: 'Stop short of the next level by (R)',
++        help: 'The final target sits this far before a price level.',
++        max: 2,
++      },
++      'filters.minRoomR': {
++        label: 'Least room to the final target (R)',
++        help: 'Skips a trade when a level is closer than this.',
++        max: 10,
++      },
++    },
++  },
++  {
++    id: 'stop',
++    title: 'Stop loss',
++    settings: {
++      'stop.bufferAtr': {
++        label: 'Gap behind the chart level (ATR)',
++        help: 'Bigger = wider stop.',
++        max: 5,
++      },
++      'stop.bufferTicks': {
++        label: 'Least gap, in price steps',
++        help: 'Used when the ATR gap is smaller.',
++        max: 100,
++        whole: true,
++      },
++      'stop.minRiskAtr': {
++        label: 'Narrowest stop (ATR)',
++        help: 'A closer stop is widened to this.',
++        max: 20,
++      },
++      'stop.maxRiskAtr': {
++        label: 'Widest stop (ATR)',
++        help: 'A wider stop skips the trade.',
++        min: 0.1,
++        max: 30,
++      },
++    },
++  },
++  {
++    id: 'manage',
++    title: 'While a trade is open',
++    note: 'Practice trades ignore these: only their stop, targets and the 15:15 close end them.',
++    settings: {
++      'manage.vwapExitAtr': {
++        label: 'Exit when past VWAP by (ATR)',
++        help: 'Closes a trade that ends a candle on the wrong side of VWAP.',
++        max: 20,
++      },
++      'manage.timeStopCandles': candles(
++        'Time stop after (5-minute candles)',
++        '12 = one hour without progress.',
++        75,
++      ),
++      'manage.timeStopMinR': {
++        label: 'Progress that avoids the time stop (R)',
++        help: 'At least this much profit keeps the trade open.',
++        max: 5,
++      },
++      'manage.trailCandles': candles(
++        'Trail behind the last (candles)',
++        'More = looser trailing stop after the first target.',
++        30,
++      ),
++      'manage.trailEmaAtr': {
++        label: 'Trail behind EMA 9 by (ATR)',
++        help: 'Bigger = looser.',
++        max: 5,
++      },
++    },
++  },
++  {
++    id: 'orb',
++    title: 'Opening range breakout',
++    settings: {
++      'orb.minVolRatio': {
++        label: 'Breakout volume (times usual)',
++        help: 'Lower = more trades.',
++        max: 20,
++      },
++      'orb.maxGapPct': {
++        label: 'Largest opening gap (%)',
++        help: 'Bigger gaps are skipped.',
++        max: 20,
++      },
++      'orb.minOrAtrFrac': {
++        label: 'Smallest opening range (of the daily ATR)',
++        help: '0.125 = an eighth of a normal day.',
++        max: 2,
++      },
++      'orb.maxOrAtrFrac': {
++        label: 'Largest opening range (of the daily ATR)',
++        help: '0.3 = 30% of a normal day.',
++        max: 5,
++      },
++      'orb.maxChaseAtr': {
++        label: 'Furthest entry past the range (ATR)',
++        help: 'Later breakouts are skipped.',
++        max: 10,
++      },
++      'orb.validCandles': candles(
++        'Entry order stays open (candles)',
++        'Cancelled when not filled by then.',
++        20,
++      ),
++    },
++  },
++  {
++    id: 'breakout',
++    title: 'Level breakout',
++    settings: {
++      'breakout.minVolRatio': {
++        label: 'Breakout volume (times usual)',
++        help: 'Lower = more trades.',
++        max: 20,
++      },
++      'breakout.closeBeyondAtr': {
++        label: 'Close past the level by (ATR)',
++        help: 'Bigger = clearer breaks only.',
++        max: 5,
++      },
++      'breakout.minBodyPct': {
++        label: 'Candle body (share of its range)',
++        help: '0.5 = the body is half the candle.',
++        max: 1,
++      },
++      'breakout.testToleranceAtr': {
++        label: 'Counts as an earlier test within (ATR)',
++        help: 'How close price must have come before.',
++        max: 5,
++      },
++      'breakout.retestOffsetAtr': {
++        label: 'Entry past the level on the retest (ATR)',
++        help: 'Bigger = filled more often, at a worse price.',
++        max: 5,
++      },
++      'breakout.retestCandles': candles(
++        'Wait for the retest (candles)',
++        'Cancelled when price does not come back by then.',
++        20,
++      ),
++      'breakout.stopAtr': {
++        label: 'Stop behind the level (ATR)',
++        help: 'Bigger = wider stop.',
++        max: 10,
++      },
++    },
++  },
++  {
++    id: 'pullback',
++    title: 'VWAP pullback',
++    settings: {
++      'pullback.trendCandles': candles(
++        'Steady trend for (candles)',
++        'EMA 9 beyond EMA 20 for this long.',
++        40,
++      ),
++      'pullback.lookback': candles(
++        'Look for the pullback in the last (candles)',
++        '12 = one hour.',
++        60,
++        4,
++      ),
++      'pullback.maxPbVolRatio': {
++        label: 'Highest pullback volume (times usual)',
++        help: 'A pullback should be quiet.',
++        max: 20,
++      },
++      'pullback.triggerVolRatio': {
++        label: 'Trigger candle volume (times usual)',
++        help: 'Lower = more trades.',
++        max: 20,
++      },
++      'pullback.maxBelowVwapAtr': {
++        label: 'Deepest close past VWAP (ATR)',
++        help: 'A deeper pullback is skipped.',
++        max: 10,
++      },
++      'pullback.rsiMin': { label: 'Lowest RSI', help: '0 to 100.', max: 100 },
++      'pullback.rsiMax': { label: 'Highest RSI', help: '0 to 100.', max: 100 },
++      'pullback.validCandles': candles(
++        'Entry order stays open (candles)',
++        'Cancelled when not filled by then.',
++        20,
++      ),
++    },
++  },
++  {
++    id: 'filters',
++    title: 'Final filters',
++    settings: {
++      'filters.rsiMax': {
++        label: 'Highest RSI for a buy',
++        help: 'Above this the move is stretched.',
++        max: 100,
++      },
++      'filters.rsiMinShort': {
++        label: 'Lowest RSI for a short',
++        help: 'Below this the move is stretched.',
++        max: 100,
++      },
++      'filters.maxVwapDistAtr': {
++        label: 'Furthest from VWAP (ATR)',
++        help: 'Later entries are skipped.',
++        max: 50,
++      },
++      'filters.spikeAtr': {
++        label: 'Largest signal candle (ATR)',
++        help: 'A bigger candle is a spike.',
++        max: 50,
++      },
++      'filters.cooldownCandles': candles(
++        'Wait after a stop-out (candles)',
++        'Per stock. risk.ts also waits 15 minutes.',
++        75,
++        0,
++      ),
++    },
++  },
++  {
++    id: 'market',
++    title: 'Market and day type',
++    settings: {
++      'regime.minNiftyMovePct': {
++        label: 'Nifty move that counts as a trend (%)',
++        help: 'Lower = more trending days, so more setups may run.',
++        max: 5,
++      },
++      'cpr.narrowPct': {
++        label: 'CPR width of a trend day, below (%)',
++        help: 'From the previous day’s prices.',
++        max: 10,
++      },
++      'cpr.widePct': {
++        label: 'CPR width of a range day, above (%)',
++        help: 'Range days block opening range breakouts.',
++        max: 10,
++      },
++    },
++  },
++  {
++    id: 'practice',
++    title: 'Practice entries',
++    needs: 'practice',
++    settings: {
++      'practice.minGapPct': {
++        label: 'Smallest opening gap (%)',
++        help: 'For the entry on a gap that keeps going.',
++        max: 20,
++      },
++      'practice.rangeCandles': candles(
++        'Opening range length (5-minute candles)',
++        '6 = the first 30 minutes.',
++        24,
++      ),
++      'practice.minStopMargin': {
++        label: 'Room above the closest stop that covers charges',
++        help: '1.03 = 3% wider than the minimum.',
++        min: 1,
++        max: 5,
++      },
++      'practice.entryOffsetPct': {
++        label: 'Pay up to this far past the close (fraction)',
++        help: '0.0005 = 0.05%.',
++        max: 0.005,
++      },
++      'practice.validCandles': candles(
++        'Entry order stays open (candles)',
++        'Cancelled when not filled by then.',
++        20,
++      ),
++    },
++  },
++  {
++    id: 'scoring',
++    title: 'Penalty scoring',
++    needs: 'scoring',
++    settings: {
++      'scoring.skipAt': {
++        label: 'Skip the trade from (points)',
++        help: 'Higher = more trades.',
++        max: 200,
++      },
++      'scoring.halfSizeFrom': {
++        label: 'Reduce the size from (points)',
++        help: 'Below this the size is full.',
++        max: 200,
++      },
++      'scoring.borderlineSizeMult': {
++        label: 'Reduced size (share of full)',
++        help: '0.5 = half.',
++        min: 0.05,
++        max: 1,
++      },
++      'scoring.regimePts': points('Nifty is not trending'),
++      'scoring.noDirectionPts': points('Stock has no direction'),
++      'scoring.vwapEmaPts': points('VWAP and EMAs not aligned'),
++      'scoring.trendCap': points('Most points for the trend group'),
++      'scoring.volumePts': points('Volume below the rule'),
++      'scoring.veryLowVolumePts': points('Volume very low'),
++      'scoring.veryLowVolumeFrac': {
++        label: 'Very low means below (share of the rule)',
++        help: '0.5 = half of what the rule asks.',
++        max: 1,
++      },
++      'scoring.pullbackVolumePts': points('Pullback volume high'),
++      'scoring.volumeCap': points('Most points for the volume group'),
++      'scoring.extendedPts': points('Price stretched'),
++      'scoring.extendedCap': points('Most points for stretched price'),
++      'scoring.dayTypePts': points('CPR says range day'),
++      'scoring.weakCandlePts': points('Weak breakout candle'),
++    },
++  },
++];
++
++/** The groups with today's rule values, for the screen. */
++export function settingsForScreen(base: RulesConfig = rules) {
++  const live = new Map(overridableRules(base).map((r) => [r.key, r.value]));
++  return SETTING_GROUPS.map(({ settings, ...group }) => ({
++    ...group,
++    settings: Object.entries(settings).map(([key, s]) => {
++      const value = live.get(key);
++      if (value === undefined) throw new Error(`Unknown setting ${key}`);
++      return {
++        key,
++        value,
++        label: s.label,
++        help: s.help,
++        min: s.min ?? 0,
++        max: s.max,
++        whole: s.whole ?? false,
++      };
++    }),
++  }));
++}
++
++/** Rejects settings that are not on the screen or outside their limits. */
++export function checkSettings(overrides: Readonly<Record<string, unknown>>) {
++  const known = new Map(
++    SETTING_GROUPS.flatMap((g) => Object.entries(g.settings)),
++  );
++  for (const [key, value] of Object.entries(overrides)) {
++    const setting = known.get(key);
++    if (!setting) throw new RuleOverrideError(`${key} is not a setting`);
++    const min = setting.min ?? 0;
++    if (
++      typeof value !== 'number' ||
++      !(value >= min && value <= setting.max) ||
++      (setting.whole && !Number.isInteger(value))
++    ) {
++      throw new RuleOverrideError(
++        `${setting.label} must be ${
++          setting.whole ? 'a whole number' : 'a number'
++        } from ${min} to ${setting.max}`,
++      );
++    }
++  }
++}
+diff --git a/apps/backend/src/simulator/setupAnalysis.spec.ts b/apps/backend/src/simulator/setupAnalysis.spec.ts
+new file mode 100644
+index 0000000..cc4cf9d
+--- /dev/null
++++ b/apps/backend/src/simulator/setupAnalysis.spec.ts
+@@ -0,0 +1,144 @@
++import type { DayResult, TradeResult } from './compare';
++import { FUNNEL_STAGES, type Funnel } from './observer';
++import { analyseSetup } from './setupAnalysis';
++
++const trade = (over: Partial<TradeResult> = {}): TradeResult => ({
++  date: '2026-12-22',
++  symbol: 'NSE:TCS',
++  side: 'BUY',
++  setup: 'ORB',
++  quantity: 10,
++  entry: 100,
++  exitReason: 'TARGET',
++  grossPnl: 150,
++  charges: 50,
++  netPnl: 100,
++  r: 1,
++  ...over,
++});
++const day = (over: Partial<DayResult> = {}): DayResult => ({
++  date: '2026-12-22',
++  symbols: 1,
++  signals: 0,
++  approved: 0,
++  unfilled: 0,
++  trades: [],
++  rejected: [],
++  ...over,
++});
++const funnel = (reached: Partial<Funnel>): Funnel =>
++  Object.fromEntries(
++    FUNNEL_STAGES.map((stage) => [stage, reached[stage] ?? 0]),
++  ) as Funnel;
++const report = (reached: Partial<Funnel> = {}, blockers = {}) => ({
++  funnel: funnel({ candles5m: 75, evaluated: 75, ...reached }),
++  blockers,
++});
++
++describe('analyseSetup', () => {
++  it('adds up trades by setup, exit and stock', () => {
++    const a = analyseSetup(
++      [
++        day({
++          signals: 2,
++          approved: 2,
++          trades: [
++            trade(),
++            trade({
++              symbol: 'NSE:INFY',
++              exitReason: 'STOP',
++              grossPnl: -100,
++              netPnl: -150,
++              r: -1.5,
++            }),
++          ],
++        }),
++      ],
++      [report()],
++    );
++    expect(a.totals).toMatchObject({ trades: 2, wins: 1, netPnl: -50 });
++    expect(a).toMatchObject({
++      averageR: -0.25,
++      averageWin: 100,
++      averageLoss: -150,
++      days: [{ date: '2026-12-22', trades: 2, netPnl: -50 }],
++    });
++    expect(a.bySetup).toEqual([
++      {
++        name: 'Opening range breakout',
++        trades: 2,
++        wins: 1,
++        netPnl: -50,
++        r: -0.5,
++      },
++    ]);
++    expect(a.byExit.map((g) => g.name)).toEqual(['Final target', 'Stop hit']);
++    expect(a.bySymbol.map((g) => g.name)).toEqual(['TCS', 'INFY']);
++    expect(a.findings).toEqual([
++      'Lost ₹50 after charges in 2 trades over 1 day. 1 won.',
++      'It was ₹50 up before charges. Charges of ₹100 turned that into a loss.',
++      expect.stringContaining('2 trades is too few to trust'),
++    ]);
++  });
++
++  it('says when one trade made the whole profit', () => {
++    const a = analyseSetup(
++      [day({ trades: [trade({ netPnl: 500 }), trade({ netPnl: -100 })] })],
++      [report()],
++    );
++    expect(a.findings).toContain(
++      'One trade made all of the profit. Without it, this lost money.',
++    );
++  });
++
++  it('explains a day without signals from the stage where it stopped', () => {
++    const first = (reached: Partial<Funnel>, blockers = {}) =>
++      analyseSetup([day()], [report(reached, blockers)]).findings;
++    expect(first({ passedGates: 60 })).toEqual([
++      'No trades, because no entry signal appeared. Nifty never allowed a direction.',
++    ]);
++    expect(
++      first({ passedGates: 60, regimeOk: 9, biasOk: 9 }, { ORB: { A4: 7 } }),
++    ).toEqual([
++      'No trades, because no entry signal appeared. The rule that failed most was “Breakout volume too low”.',
++    ]);
++  });
++
++  it('names the risk check that rejected every signal', () => {
++    const a = analyseSetup(
++      [
++        day({
++          signals: 1,
++          rejected: [
++            {
++              time: '10:00',
++              symbol: 'NSE:TCS',
++              side: 'BUY',
++              setup: 'ORB',
++              entry: 100,
++              stopLoss: 99.7,
++              sizeMultiplier: 1,
++              failed: ['COST_TO_RISK: charges ₹53.30: too much'],
++            },
++          ],
++        }),
++      ],
++      [report()],
++    );
++    expect(a.rejectReasons).toEqual([
++      { label: 'Costs too high for the risk', count: 1 },
++    ]);
++    expect(a.rejected[0].failed).toEqual([
++      'Costs too high for the risk (charges ₹53.30: too much)',
++    ]);
++    expect(a.findings[0]).toContain('1 signal appeared, but the risk checks');
++  });
++
++  it('says when an approved entry was never reached', () => {
++    const a = analyseSetup(
++      [day({ signals: 1, approved: 1, unfilled: 1 })],
++      [report()],
++    );
++    expect(a.findings[0]).toContain('price never reached the entry');
++  });
++});
+diff --git a/apps/backend/src/simulator/setupAnalysis.ts b/apps/backend/src/simulator/setupAnalysis.ts
+new file mode 100644
+index 0000000..6304206
+--- /dev/null
++++ b/apps/backend/src/simulator/setupAnalysis.ts
+@@ -0,0 +1,261 @@
++import { describeRule, ruleLabel, setupLabel } from '../analytics/ruleGlossary';
++import {
++  totals,
++  type DayResult,
++  type RejectedSignal,
++  type RunTotals,
++  type TradeResult,
++} from './compare';
++import {
++  FUNNEL_STAGES,
++  funnelBreak,
++  type Funnel,
++  type SimReport,
++} from './observer';
++
++/** Below this many trades a result says little about the setup. */
++export const ENOUGH_TRADES = 100;
++const TOP_BLOCKERS = 12;
++
++const round2 = (value: number): number => Math.round(value * 100) / 100;
++const rupees = (value: number): string =>
++  `${value < 0 ? '-' : ''}₹${Math.abs(Math.round(value)).toLocaleString(
++    'en-IN',
++  )}`;
++const plural = (count: number, word: string): string =>
++  `${count} ${word}${count === 1 ? '' : 's'}`;
++
++export interface GroupRow {
++  name: string;
++  trades: number;
++  wins: number;
++  netPnl: number;
++  r: number;
++}
++
++export interface CountRow {
++  label: string;
++  /** Setup the rule belongs to, for rule counts. */
++  setup?: string;
++  count: number;
++}
++
++/** Everything the screen shows about one side of a comparison. */
++export interface SetupAnalysis {
++  totals: RunTotals;
++  /** Average net R per trade; 0 without trades. */
++  averageR: number;
++  averageWin: number;
++  averageLoss: number;
++  unfilled: number;
++  days: Array<{ date: string; trades: number; netPnl: number }>;
++  trades: Array<TradeResult & { setupLabel: string }>;
++  bySetup: GroupRow[];
++  bySymbol: GroupRow[];
++  byExit: GroupRow[];
++  rejected: Array<RejectedSignal & { date: string; setupLabel: string }>;
++  /** Risk checks that refused signals; one signal can fail several. */
++  rejectReasons: CountRow[];
++  /** Entry rules that failed most often, once per stock and 5-minute candle. */
++  blockers: CountRow[];
++  funnel: Funnel;
++  /** What the numbers mean, most important first. */
++  findings: string[];
++}
++
++const EXIT_LABELS: Readonly<Record<string, string>> = {
++  STOP: 'Stop hit',
++  T1: 'First target',
++  TARGET: 'Final target',
++  SQUARE_OFF: 'Closed at 15:15',
++  KILL_SWITCH: 'Kill switch',
++  VWAP_LOST: 'Crossed back over VWAP',
++  TIME_STOP: 'No progress (time stop)',
++  NEWS: 'News',
++  TRAIL: 'Trailing stop',
++  UNPROTECTED: 'Stop could not be placed',
++};
++
++function groupTrades(
++  trades: readonly TradeResult[],
++  nameOf: (trade: TradeResult) => string,
++): GroupRow[] {
++  const groups = new Map<string, TradeResult[]>();
++  for (const trade of trades) {
++    const name = nameOf(trade);
++    groups.set(name, [...(groups.get(name) ?? []), trade]);
++  }
++  return [...groups]
++    .map(([name, list]) => ({
++      name,
++      trades: list.length,
++      wins: list.filter((t) => t.netPnl > 0).length,
++      netPnl: round2(list.reduce((sum, t) => sum + t.netPnl, 0)),
++      r: round2(list.reduce((sum, t) => sum + t.r, 0)),
++    }))
++    .sort((a, b) => b.netPnl - a.netPnl);
++}
++
++const ranked = (counts: ReadonlyMap<string, CountRow>): CountRow[] =>
++  [...counts.values()].sort((a, b) => b.count - a.count);
++
++function add(counts: Map<string, CountRow>, key: string, row: CountRow): void {
++  const known = counts.get(key);
++  if (known) known.count += row.count;
++  else counts.set(key, { ...row });
++}
++
++const average = (values: readonly number[]): number =>
++  values.length === 0
++    ? 0
++    : round2(values.reduce((sum, v) => sum + v, 0) / values.length);
++
++export function analyseSetup(
++  days: readonly DayResult[],
++  reports: ReadonlyArray<Pick<SimReport, 'funnel' | 'blockers'>>,
++): SetupAnalysis {
++  const trades = days.flatMap((d) => d.trades);
++  const sum = totals(days);
++  const rejected = days.flatMap((d) =>
++    d.rejected.map((r) => ({
++      ...r,
++      date: d.date,
++      setupLabel: setupLabel(r.setup),
++    })),
++  );
++  const reasons = new Map<string, CountRow>();
++  for (const signal of rejected) {
++    for (const failed of signal.failed) {
++      const id = failed.split(':')[0];
++      add(reasons, id, { label: ruleLabel(id), count: 1 });
++    }
++  }
++  const blockers = new Map<string, CountRow>();
++  const funnel = Object.fromEntries(
++    FUNNEL_STAGES.map((stage) => [
++      stage,
++      reports.reduce((total, r) => total + r.funnel[stage], 0),
++    ]),
++  ) as Funnel;
++  for (const report of reports) {
++    for (const [setup, rules] of Object.entries(report.blockers)) {
++      for (const [id, count] of Object.entries(rules)) {
++        add(blockers, `${setup} ${id}`, {
++          label: ruleLabel(id),
++          setup: setup === 'FILTERS' ? 'Final filters' : setupLabel(setup),
++          count,
++        });
++      }
++    }
++  }
++  const analysis = {
++    totals: sum,
++    averageR: average(trades.map((t) => t.r)),
++    averageWin: average(
++      trades.filter((t) => t.netPnl > 0).map((t) => t.netPnl),
++    ),
++    averageLoss: average(
++      trades.filter((t) => t.netPnl <= 0).map((t) => t.netPnl),
++    ),
++    unfilled: days.reduce((total, d) => total + d.unfilled, 0),
++    days: days.map((d) => ({
++      date: d.date,
++      trades: d.trades.length,
++      netPnl: round2(d.trades.reduce((total, t) => total + t.netPnl, 0)),
++    })),
++    trades: trades.map((t) => ({
++      ...t,
++      ...(t.exitReason
++        ? { exitReason: EXIT_LABELS[t.exitReason] ?? t.exitReason }
++        : {}),
++      setupLabel: setupLabel(t.setup),
++    })),
++    bySetup: groupTrades(trades, (t) => setupLabel(t.setup)),
++    bySymbol: groupTrades(trades, (t) => t.symbol.replace('NSE:', '')),
++    byExit: groupTrades(
++      trades,
++      (t) => EXIT_LABELS[t.exitReason ?? ''] ?? t.exitReason ?? 'Unknown',
++    ),
++    rejected: rejected.map((r) => ({
++      ...r,
++      failed: r.failed.map((text) => {
++        const [id, ...detail] = text.split(': ');
++        return describeRule(id, detail.join(': '));
++      }),
++    })),
++    rejectReasons: ranked(reasons),
++    blockers: ranked(blockers).slice(0, TOP_BLOCKERS),
++    funnel,
++  };
++  return { ...analysis, findings: findings(analysis) };
++}
++
++/** Where signals were lost when there is no trade to talk about. */
++function whyNoTrades(a: Omit<SetupAnalysis, 'findings'>): string {
++  const { signals, approved } = a.totals;
++  if (signals === 0) {
++    const stage = funnelBreak(a.funnel);
++    const reason =
++      stage === 'regimeOk'
++        ? 'Nifty never allowed a direction.'
++        : stage === 'biasOk'
++        ? 'No stock had a clear direction that matched Nifty.'
++        : a.blockers[0]
++        ? `The rule that failed most was “${a.blockers[0].label}”.`
++        : 'No entry was even checked.';
++    return `No trades, because no entry signal appeared. ${reason}`;
++  }
++  if (approved === 0) {
++    return `No trades. ${plural(
++      signals,
++      'signal',
++    )} appeared, but the risk checks in risk.ts rejected all of them, most often for “${
++      a.rejectReasons[0]?.label ?? 'an unknown reason'
++    }”.`;
++  }
++  return `No trades. ${plural(
++    approved,
++    'signal',
++  )} passed the risk checks, but price never reached the entry before the order expired.`;
++}
++
++function findings(a: Omit<SetupAnalysis, 'findings'>): string[] {
++  const t = a.totals;
++  if (t.trades === 0) return [whyNoTrades(a)];
++  const out = [
++    `${t.netPnl >= 0 ? 'Made' : 'Lost'} ${rupees(
++      Math.abs(t.netPnl),
++    )} after charges in ${plural(t.trades, 'trade')} over ${plural(
++      t.days,
++      'day',
++    )}. ${t.wins} won.`,
++  ];
++  if (t.grossPnl > 0 && t.netPnl <= 0) {
++    out.push(
++      `It was ${rupees(t.grossPnl)} up before charges. Charges of ${rupees(
++        t.charges,
++      )} turned that into a loss.`,
++    );
++  }
++  const best = Math.max(...a.trades.map((trade) => trade.netPnl));
++  if (t.netPnl > 0 && t.trades > 1 && t.netPnl - best <= 0) {
++    out.push('One trade made all of the profit. Without it, this lost money.');
++  }
++  if (a.rejectReasons[0] && a.rejected.length > t.trades) {
++    out.push(
++      `The risk checks rejected ${plural(
++        a.rejected.length,
++        'signal',
++      )}, most often for “${a.rejectReasons[0].label}”.`,
++    );
++  }
++  if (t.trades < ENOUGH_TRADES) {
++    out.push(
++      `${plural(
++        t.trades,
++        'trade',
++      )} is too few to trust. Look for the same result over at least ${ENOUGH_TRADES}, on days you did not use to choose the settings.`,
++    );
++  }
++  return out;
++}
+diff --git a/apps/backend/src/simulator/setupTest.spec.ts b/apps/backend/src/simulator/setupTest.spec.ts
+new file mode 100644
+index 0000000..1b71139
+--- /dev/null
++++ b/apps/backend/src/simulator/setupTest.spec.ts
+@@ -0,0 +1,92 @@
++import { candleFile } from '../../test/factories/candleFile';
++import { riskConfig } from '../config/risk';
++import { rules } from '../config/rules';
++import { CandleDays } from './candleDays';
++import { RuleOverrideError } from './ruleOverrides';
++import { parseSetupTest, SetupTester, type SetupTestState } from './setupTest';
++
++const DATE = '2026-12-22';
++const STOCK = 'NSE:TCS';
++const request = (setup: unknown = {}, dates = [DATE]) =>
++  parseSetupTest({ dates, symbols: [STOCK], setup });
++
++async function run(setup: unknown, dates?: string[]) {
++  const states: SetupTestState[] = [];
++  const tester = new SetupTester((s) => states.push(s));
++  await tester.run(
++    new CandleDays(candleFile(DATE, [STOCK], 12)),
++    request(setup, dates),
++  );
++  return { states, last: tester.state(), tester };
++}
++
++describe('parseSetupTest', () => {
++  it('defaults both sides to the current rules', () => {
++    expect(request()).toMatchObject({
++      setup: { name: 'Your setup', experiments: [], overrides: {} },
++      against: { name: 'Current rules', experiments: [], overrides: {} },
++    });
++  });
++
++  it.each([
++    [{}, 'Pick at least one day'],
++    [{ dates: [DATE], symbols: [] }, 'Pick at least one stock'],
++    [
++      { dates: [DATE], symbols: [STOCK], setup: { overrides: { capital: 1 } } },
++      'capital is not a setting',
++    ],
++    [
++      { dates: [DATE], symbols: [STOCK], setup: { overrides: [1] } },
++      'not valid',
++    ],
++    [null, 'Pick at least one day'],
++  ])('rejects %j', (body, message) => {
++    expect(() => parseSetupTest(body)).toThrow(RuleOverrideError);
++    expect(() => parseSetupTest(body)).toThrow(message);
++  });
++});
++
++describe('SetupTester', () => {
++  it('runs both sides over the day and changes no live rule', async () => {
++    const before = JSON.stringify([rules, riskConfig]);
++    const { states, last } = await run({
++      name: 'loose',
++      experiments: ['practice'],
++      overrides: { 'targets.t2R': 3 },
++    });
++    expect(states[0]).toMatchObject({ status: 'running', done: 0, total: 1 });
++    if (last.status !== 'finished') throw new Error(JSON.stringify(last));
++    expect(last.days).toEqual([DATE]);
++    expect(last.against.applied).toEqual([]);
++    expect(last.setup.applied.map((a) => a.key)).toEqual([
++      'practice.enabled',
++      'targets.t2R',
++    ]);
++    for (const side of [last.setup, last.against]) {
++      expect(side.analysis.totals.days).toBe(1);
++      expect(side.analysis.funnel.candles5m).toBeGreaterThan(70);
++      expect(side.analysis.findings.length).toBeGreaterThan(0);
++    }
++    expect(JSON.stringify([rules, riskConfig])).toBe(before);
++  });
++
++  it('reports a day without data and an unknown switch as errors', async () => {
++    expect((await run({}, ['2020-01-01'])).last).toEqual({
++      status: 'error',
++      error: 'None of these days has data for the chosen stocks',
++    });
++    expect((await run({ experiments: ['nope'] })).last).toMatchObject({
++      status: 'error',
++      error: expect.stringContaining('Unknown experiment nope'),
++    });
++  });
++
++  it('stopping leaves out the unfinished day', async () => {
++    const tester: SetupTester = new SetupTester((s) => {
++      if (s.status === 'running' && s.date) setImmediate(() => tester.stop());
++    });
++    await tester.run(new CandleDays(candleFile(DATE, [STOCK], 12)), request());
++    expect(tester.state()).toMatchObject({ status: 'stopped', days: [] });
++    expect(tester.running).toBe(false);
++  });
++});
+diff --git a/apps/backend/src/simulator/setupTest.ts b/apps/backend/src/simulator/setupTest.ts
+new file mode 100644
+index 0000000..2d886f6
+--- /dev/null
++++ b/apps/backend/src/simulator/setupTest.ts
+@@ -0,0 +1,185 @@
++import { analyseSetup, type SetupAnalysis } from './setupAnalysis';
++import { compareDays, type RuleSet } from './compareRunner';
++import type { DaySource } from './daySource';
++import type { SimReport } from './observer';
++import {
++  buildRunRules,
++  RuleOverrideError,
++  type RuleOverride,
++} from './ruleOverrides';
++import { checkSettings } from './settingsCatalog';
++import type { SimRunner } from './simRunner';
++
++const MAX_DAYS = 250;
++
++/** Rule changes on top of the current rules; empty means the current rules. */
++export interface SetupChoice {
++  name: string;
++  experiments: string[];
++  overrides: Record<string, number>;
++}
++
++export interface SetupTestRequest {
++  dates: string[];
++  symbols: string[];
++  setup: SetupChoice;
++  /** What the setup is measured against. */
++  against: SetupChoice;
++}
++
++export interface SetupTestSide {
++  name: string;
++  applied: RuleOverride[];
++  analysis: SetupAnalysis;
++}
++
++export type SetupTestState =
++  | { status: 'idle' }
++  | { status: 'running'; date?: string; done: number; total: number }
++  | {
++      status: 'finished' | 'stopped';
++      days: string[];
++      symbols: string[];
++      setup: SetupTestSide;
++      against: SetupTestSide;
++    }
++  | { status: 'error'; error: string };
++
++const SETUP = 'setup';
++const AGAINST = 'against';
++
++const isStrings = (value: unknown): value is string[] =>
++  Array.isArray(value) && value.every((v) => typeof v === 'string');
++
++function parseChoice(value: unknown, fallback: string): SetupChoice {
++  const raw = (value ?? {}) as Partial<Record<keyof SetupChoice, unknown>>;
++  const experiments = raw.experiments ?? [];
++  const overrides = raw.overrides ?? {};
++  if (
++    !isStrings(experiments) ||
++    typeof overrides !== 'object' ||
++    Array.isArray(overrides)
++  ) {
++    throw new RuleOverrideError('The setup is not valid');
++  }
++  checkSettings(overrides as Record<string, unknown>);
++  return {
++    name:
++      typeof raw.name === 'string' && raw.name.trim()
++        ? raw.name.trim().slice(0, 60)
++        : fallback,
++    experiments,
++    overrides: overrides as Record<string, number>,
++  };
++}
++
++/** Checks a request from the screen; throws RuleOverrideError with the reason. */
++export function parseSetupTest(body: unknown): SetupTestRequest {
++  const raw = (body ?? {}) as Partial<Record<keyof SetupTestRequest, unknown>>;
++  if (!isStrings(raw.dates) || raw.dates.length === 0) {
++    throw new RuleOverrideError('Pick at least one day');
++  }
++  if (raw.dates.length > MAX_DAYS) {
++    throw new RuleOverrideError(`Pick at most ${MAX_DAYS} days`);
++  }
++  if (!isStrings(raw.symbols) || raw.symbols.length === 0) {
++    throw new RuleOverrideError('Pick at least one stock');
++  }
++  return {
++    dates: raw.dates,
++    symbols: raw.symbols,
++    setup: parseChoice(raw.setup, 'Your setup'),
++    against: parseChoice(raw.against, 'Current rules'),
++  };
++}
++
++function ruleSet(label: string, choice: SetupChoice): RuleSet {
++  const { config, applied } = buildRunRules(
++    choice.experiments,
++    choice.overrides,
++  );
++  return { label, applied, ...(applied.length > 0 ? { config } : {}) };
++}
++
++/**
++ * Runs one setup against another over the chosen days, one test at a time.
++ * In memory only: neither the rules files nor the database change.
++ */
++export class SetupTester {
++  private current: SetupTestState = { status: 'idle' };
++  private runner: SimRunner | undefined;
++  private stopRequested = false;
++
++  constructor(private readonly onState: (state: SetupTestState) => void) {}
++
++  get running(): boolean {
++    return this.current.status === 'running';
++  }
++
++  state(): SetupTestState {
++    return this.current;
++  }
++
++  stop(): void {
++    if (!this.running) return;
++    this.stopRequested = true;
++    this.runner?.stop();
++  }
++
++  /** Never throws: a failure becomes the `error` state. */
++  async run(source: DaySource, request: SetupTestRequest): Promise<void> {
++    this.stopRequested = false;
++    this.set({ status: 'running', done: 0, total: request.dates.length });
++    try {
++      const sets = [
++        ruleSet(AGAINST, request.against),
++        ruleSet(SETUP, request.setup),
++      ];
++      const reports = new Map<
++        string,
++        Array<Pick<SimReport, 'funnel' | 'blockers'>>
++      >(sets.map((s) => [s.label, []]));
++      const outcome = await compareDays(source, sets, {
++        dates: request.dates,
++        symbols: new Set(request.symbols),
++        stopped: () => this.stopRequested,
++        onRunner: (runner) => (this.runner = runner),
++        onDay: (date, done, total) =>
++          this.set({ status: 'running', date, done, total }),
++        // Only what the analysis needs: full reports of many days are large.
++        onReport: (label, _date, { funnel, blockers }) =>
++          reports.get(label)?.push({ funnel, blockers }),
++      });
++      if (outcome.days.length === 0 && !this.stopRequested) {
++        throw new Error('None of these days has data for the chosen stocks');
++      }
++      const side = (set: RuleSet, name: string): SetupTestSide => ({
++        name,
++        applied: set.applied,
++        analysis: analyseSetup(
++          outcome.results.get(set.label) ?? [],
++          reports.get(set.label) ?? [],
++        ),
++      });
++      this.set({
++        status: this.stopRequested ? 'stopped' : 'finished',
++        days: outcome.days,
++        symbols: request.symbols,
++        against: side(sets[0], request.against.name),
++        setup: side(sets[1], request.setup.name),
++      });
++    } catch (error) {
++      this.set({
++        status: 'error',
++        error: error instanceof Error ? error.message : String(error),
++      });
++    } finally {
++      this.runner = undefined;
++    }
++  }
++
++  private set(state: SetupTestState): void {
++    this.current = state;
++    this.onState(state);
++  }
++}
+diff --git a/apps/backend/src/simulator/simRunner.ts b/apps/backend/src/simulator/simRunner.ts
+index 1c6c3ae..d91b88a 100644
+--- a/apps/backend/src/simulator/simRunner.ts
++++ b/apps/backend/src/simulator/simRunner.ts
+@@ -60,7 +60,7 @@ export interface SimRunnerDeps {
+   /** Lets other work (HTTP, SSE) run between steps; setImmediate in the server. */
+   yieldToHost?: () => Promise<void>;
+   speed?: SimSpeed;
+-  /** What-if rules for the signal engine; undefined = live rules. */
++  /** What-if rules for signals, levels and exits; undefined = live rules. */
+   rulesConfig?: RulesConfig;
+   whatIf?: RuleOverride[];
+   /** Every bus event, after the observer saw it (for streaming). */
+diff --git a/apps/backend/test/factories/candleFile.ts b/apps/backend/test/factories/candleFile.ts
+new file mode 100644
+index 0000000..361c812
+--- /dev/null
++++ b/apps/backend/test/factories/candleFile.ts
+@@ -0,0 +1,55 @@
++import type { CandleBar, CandleFile } from '../../src/simulator/candleDays';
++
++/** The last `count` weekdays up to and including `date`, oldest first. */
++export function lastDays(date: string, count: number): string[] {
++  const days: string[] = [];
++  for (let at = Date.parse(date); days.length < count; at -= 86_400_000) {
++    const day = new Date(at);
++    if (day.getUTCDay() % 6 !== 0) days.unshift(day.toISOString().slice(0, 10));
++  }
++  return days;
++}
++
++/** Full 1-minute sessions up to `date` for the stocks and Nifty 50, with a gentle wave. */
++export function candleFile(
++  date: string,
++  stocks: readonly string[],
++  sessions: number,
++): CandleFile {
++  const session = (base: number): CandleBar[] =>
++    Array.from({ length: 375 }, (_, i): CandleBar => {
++      const minute = 9 * 60 + 15 + i;
++      const time = `${String(Math.floor(minute / 60)).padStart(
++        2,
++        '0',
++      )}:${String(minute % 60).padStart(2, '0')}`;
++      const price = (at: number) =>
++        Math.round(base * (1 + Math.sin(at / 40) * 0.01) * 20) / 20;
++      const [open, close] = [price(i), price(i + 1)];
++      return [
++        time,
++        open,
++        Math.max(open, close),
++        Math.min(open, close),
++        close,
++        1_000 + (i % 7) * 100,
++      ];
++    });
++  return Object.fromEntries(
++    ['NSE:NIFTY 50', ...stocks].map((symbol, i) => {
++      const base = i === 0 ? 24_000 : 100 * i;
++      return [
++        symbol,
++        {
++          min: Object.fromEntries(
++            lastDays(date, sessions).map((day) => [day, session(base)]),
++          ),
++          daily: lastDays(date, 60).map((day, d): CandleBar => {
++            const close = base * (1 + Math.sin(d / 3) * 0.01);
++            return [day, close, close * 1.01, close * 0.99, close, 400_000];
++          }),
++        },
++      ];
++    }),
++  );
++}
+diff --git a/apps/simulator/README.md b/apps/simulator/README.md
+index 4f3b701..2d7e2c4 100644
+--- a/apps/simulator/README.md
++++ b/apps/simulator/README.md
+@@ -1,6 +1,15 @@
+ # Trading simulator UI
+ 
+-Replays one recorded day (ticks from `market_ticks`) through the whole trading pipeline, with pause, resume,
++Two tabs:
++
++- **Test a setup:** change switches and settings, run them over one or more days next to the current rules, and see
++  the profit after charges, the trades and what stopped the rest.
++- **Watch a day:** one day step by step, with the live log.
++
++Days come from recorded ticks (`market_ticks`) or from downloaded 1-minute candles (`npm run sim:download`). How to use
++it: "Simulator" in `docs/user-manual.md`.
++
++Every run goes through the whole trading pipeline, with pause, resume,
+ step and speed controls, a live log, the decision funnel, near misses and what-if rule overrides.
+ 
+ ```bash
+diff --git a/apps/simulator/src/App.tsx b/apps/simulator/src/App.tsx
+index 14a7b55..c313301 100644
+--- a/apps/simulator/src/App.tsx
++++ b/apps/simulator/src/App.tsx
+@@ -1,14 +1,16 @@
+ import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
+ import { control, getOptions, setSpeed, startSim } from './api';
++import { changedOverrides, filterLogs, initialView, reduce, STAGE_LABELS, type SimAction } from './store';
++import { SetupTest } from './SetupTest';
+ import {
+-  changedOverrides,
+-  filterLogs,
+-  initialView,
+-  reduce,
+-  STAGE_LABELS,
+-  type SimAction,
+-} from './store';
+-import { FUNNEL_STAGES, type LogLine, type SimOptions, type SimReport, type SimState } from './types';
++  FUNNEL_STAGES,
++  type LogLine,
++  type SimOptions,
++  type SimReport,
++  type SimState,
++  type SourceName,
++  type TestState,
++} from './types';
+ 
+ const LEVELS = ['debug', 'info', 'warn', 'error'] as const;
+ const INDEX = 'NSE:NIFTY 50';
+@@ -28,6 +30,9 @@ function useSimStream(): [ReturnType<typeof reduce>, React.Dispatch<SimAction>]
+     source.addEventListener('logs', (e) =>
+       dispatch({ type: 'logs', lines: JSON.parse((e as MessageEvent).data) as LogLine[] }),
+     );
++    source.addEventListener('test', (e) =>
++      dispatch({ type: 'test', test: JSON.parse((e as MessageEvent).data) as TestState }),
++    );
+     source.addEventListener('reset', () => dispatch({ type: 'reset' }));
+     return () => source.close();
+   }, []);
+@@ -35,12 +40,10 @@ function useSimStream(): [ReturnType<typeof reduce>, React.Dispatch<SimAction>]
+ }
+ 
+ const hhmmss = (iso: string | undefined) => (iso ? iso.slice(11, 19) : '--:--:--');
+-const istTime = (iso: string) =>
+-  new Date(iso).toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour12: false });
++const istTime = (iso: string) => new Date(iso).toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour12: false });
+ 
+ function StatusBadge({ status }: { status: SimState['status'] | 'idle' }) {
+-  const tone =
+-    status === 'running' ? 'good' : status === 'paused' ? 'warn' : status === 'error' ? 'bad' : 'neutral';
++  const tone = status === 'running' ? 'good' : status === 'paused' ? 'warn' : status === 'error' ? 'bad' : 'neutral';
+   return (
+     <span className={`badge ${tone}`}>
+       <span aria-hidden="true" className="badge-dot" />
+@@ -58,21 +61,29 @@ function Controls({
+   state: SimState | null;
+   onError: (message: string | null) => void;
+ }) {
+-  const [date, setDate] = useState('');
++  /** "source:date", because one date can be in both sources. */
++  const [dayKey, setDayKey] = useState('');
+   const [symbols, setSymbols] = useState<string[]>([]);
+   const [speed, setSpeedValue] = useState('60x');
+   const [edits, setEdits] = useState<Record<string, string>>({});
+   const [showRules, setShowRules] = useState(false);
+-  const day = options?.days.find((d) => d.date === date);
++  const days = useMemo(
++    () =>
++      (['recorded', 'candles'] as const).flatMap((source) =>
++        (options?.[source].days ?? []).map((d) => ({ ...d, source, key: `${source}:${d.date}` })),
++      ),
++    [options],
++  );
++  const day = days.find((d) => d.key === dayKey);
+   const stocks = day?.instruments.filter((i) => i.symbol !== INDEX) ?? [];
+   const active = state?.status === 'running' || state?.status === 'paused' || state?.status === 'starting';
+   const { overrides, invalid } = changedOverrides(options?.rules ?? [], edits);
+   const whatIfCount = Object.keys(overrides).length;
+ 
+   useEffect(() => {
+-    if (!date && options?.days[0]) setDate(options.days[0].date);
+-  }, [options, date]);
+-  useEffect(() => setSymbols([]), [date]);
++    if (!dayKey && days[0]) setDayKey(days[0].key);
++  }, [days, dayKey]);
++  useEffect(() => setSymbols([]), [dayKey]);
+ 
+   const run = async (fn: () => Promise<unknown>) => {
+     try {
+@@ -88,15 +99,15 @@ function Controls({
+       <div className="panel-heading">
+         <div>
+           <div className="eyebrow">RUN</div>
+-          <h2 id="controls-title">Replay a recorded day</h2>
++          <h2 id="controls-title">Watch one day</h2>
+         </div>
+       </div>
+       <label className="field">
+         <span>Date</span>
+-        <select value={date} disabled={active} onChange={(e) => setDate(e.target.value)}>
+-          {options?.days.map((d) => (
+-            <option key={d.date} value={d.date}>
+-              {d.date} ({d.instruments.length} instruments)
++        <select value={dayKey} disabled={active} onChange={(e) => setDayKey(e.target.value)}>
++          {days.map((d) => (
++            <option key={d.key} value={d.key}>
++              {d.date} ({d.source === 'recorded' ? 'recorded' : 'candles'}, {d.instruments.length} instruments)
+             </option>
+           ))}
+         </select>
+@@ -110,9 +121,7 @@ function Controls({
+                 type="checkbox"
+                 checked={symbols.includes(s.symbol)}
+                 onChange={(e) =>
+-                  setSymbols((list) =>
+-                    e.target.checked ? [...list, s.symbol] : list.filter((x) => x !== s.symbol),
+-                  )
++                  setSymbols((list) => (e.target.checked ? [...list, s.symbol] : list.filter((x) => x !== s.symbol)))
+                 }
+               />
+               {s.symbol.replace('NSE:', '')}
+@@ -179,8 +188,13 @@ function Controls({
+           <button
+             type="button"
+             className="primary-button"
+-            disabled={!date || symbols.length === 0 || invalid.length > 0}
+-            onClick={() => void run(() => startSim({ date, symbols, speed, overrides }))}
++            disabled={!day || symbols.length === 0 || invalid.length > 0}
++            onClick={() => {
++              if (day)
++                void run(() =>
++                  startSim({ source: day.source as SourceName, date: day.date, symbols, speed, overrides }),
++                );
++            }}
+           >
+             {whatIfCount > 0 ? 'Start what-if run' : 'Start'}
+           </button>
+@@ -558,7 +572,11 @@ function LogPanel({ logs, symbols }: { logs: LogLine[]; symbols: string[] }) {
+       </div>
+       <div className="log" ref={scroller} role="log" aria-live="off">
+         {shown.map((line) => (
+-          <div key={line.seq} className={`log-line lvl-${line.level}`} onClick={() => setOpen(open === line.seq ? null : line.seq)}>
++          <div
++            key={line.seq}
++            className={`log-line lvl-${line.level}`}
++            onClick={() => setOpen(open === line.seq ? null : line.seq)}
++          >
+             <span className="t">{hhmmss(line.simTime)}</span>
+             <span className="l">{line.level}</span>
+             <span className="m">{line.msg}</span>
+@@ -572,8 +590,8 @@ function LogPanel({ logs, symbols }: { logs: LogLine[]; symbols: string[] }) {
+         {shown.length === 0 && <p className="table-empty">No log lines match.</p>}
+       </div>
+       <p className="subcopy">
+-        Showing {shown.length} of {logs.length} buffered lines; the file has everything at debug level. Click a line
+-        for all its fields.
++        Showing {shown.length} of {logs.length} buffered lines; the file has everything at debug level. Click a line for
++        all its fields.
+       </p>
+     </section>
+   );
+@@ -597,9 +615,16 @@ export function App() {
+   useEffect(() => {
+     getOptions()
+       .then(setOptions)
+-      .catch((e: unknown) => setError(`Simulator API unavailable (${e instanceof Error ? e.message : String(e)}). Run "npm run sim" in apps/backend.`));
++      .catch((e: unknown) =>
++        setError(
++          `Simulator API unavailable (${
++            e instanceof Error ? e.message : String(e)
++          }). Run "npm run sim" in apps/backend.`,
++        ),
++      );
+   }, []);
+-  const { state, report, logs } = view;
++  const { state, report, logs, test } = view;
++  const [tab, setTab] = useState<'test' | 'watch'>('test');
+ 
+   return (
+     <>
+@@ -613,13 +638,35 @@ export function App() {
+             <div className="brand-caption">REPLAY · IN MEMORY · NO BROKER · DB READ-ONLY</div>
+           </div>
+         </div>
++        <nav className="segmented tabs" aria-label="Simulator mode">
++          <button
++            type="button"
++            className={tab === 'test' ? 'active' : ''}
++            aria-pressed={tab === 'test'}
++            onClick={() => setTab('test')}
++          >
++            Test a setup
++          </button>
++          <button
++            type="button"
++            className={tab === 'watch' ? 'active' : ''}
++            aria-pressed={tab === 'watch'}
++            onClick={() => setTab('watch')}
++          >
++            Watch a day
++          </button>
++        </nav>
+         <div className="top-status">
+-          {state && state.whatIf.length > 0 && <span className="whatif-tag big">WHAT-IF</span>}
+-          <StatusBadge status={state?.status ?? 'idle'} />
+-          <div className="clock">
+-            <strong>{hhmmss(state?.simTime)}</strong>
+-            <span>{state ? `SIM TIME · ${state.date}` : 'SIM TIME'}</span>
+-          </div>
++          {tab === 'watch' && (
++            <>
++              {state && state.whatIf.length > 0 && <span className="whatif-tag big">WHAT-IF</span>}
++              <StatusBadge status={state?.status ?? 'idle'} />
++              <div className="clock">
++                <strong>{hhmmss(state?.simTime)}</strong>
++                <span>{state ? `SIM TIME · ${state.date}` : 'SIM TIME'}</span>
++              </div>
++            </>
++          )}
+         </div>
+       </header>
+       <main>
+@@ -629,27 +676,31 @@ export function App() {
+           </p>
+         )}
+         {!view.connected && !error && <p className="notice">Connecting to the simulator stream…</p>}
+-        {state?.error && <p className="notice">Simulation failed: {state.error}</p>}
+-        {state && (
+-          <div className="progress" aria-label="Session progress">
+-            <div style={{ width: `${(state.progress * 100).toFixed(1)}%` }} />
+-            <span>
+-              {(state.progress * 100).toFixed(0)}% · {state.ticksFed.toLocaleString()} /{' '}
+-              {state.ticksTotal.toLocaleString()} ticks · {state.instruments.join(', ')} · speed {state.speed}
+-              {state.whatIf.length > 0 && ` · what-if: ${state.whatIf.map((w) => `${w.key} ${w.from}→${w.to}`).join(', ')}`}
+-            </span>
+-          </div>
+-        )}
+-        <div className="workspace">
+-          <div className="side">
+-            <Controls options={options} state={state} onError={setError} />
+-            <Funnel report={report} />
+-          </div>
+-          <div className="detail">
+-            <LogPanel logs={logs} symbols={state?.instruments ?? []} />
+-            <Blockers report={report} />
+-            <Trading report={report} />
+-            <Decisions report={report} />
++        <div hidden={tab !== 'test'}>{options && <SetupTest options={options} test={test} onError={setError} />}</div>
++        <div hidden={tab !== 'watch'}>
++          {state?.error && <p className="notice">Simulation failed: {state.error}</p>}
++          {state && (
++            <div className="progress" aria-label="Session progress">
++              <div style={{ width: `${(state.progress * 100).toFixed(1)}%` }} />
++              <span>
++                {(state.progress * 100).toFixed(0)}% · {state.ticksFed.toLocaleString()} /{' '}
++                {state.ticksTotal.toLocaleString()} ticks · {state.instruments.join(', ')} · speed {state.speed}
++                {state.whatIf.length > 0 &&
++                  ` · what-if: ${state.whatIf.map((w) => `${w.key} ${w.from}→${w.to}`).join(', ')}`}
++              </span>
++            </div>
++          )}
++          <div className="workspace">
++            <div className="side">
++              <Controls options={options} state={state} onError={setError} />
++              <Funnel report={report} />
++            </div>
++            <div className="detail">
++              <LogPanel logs={logs} symbols={state?.instruments ?? []} />
++              <Blockers report={report} />
++              <Trading report={report} />
++              <Decisions report={report} />
++            </div>
+           </div>
+         </div>
+       </main>
+diff --git a/apps/simulator/src/RunningTotalChart.tsx b/apps/simulator/src/RunningTotalChart.tsx
+new file mode 100644
+index 0000000..d40ad21
+--- /dev/null
++++ b/apps/simulator/src/RunningTotalChart.tsx
+@@ -0,0 +1,121 @@
++import { useEffect, useRef, useState } from 'react';
++import { rupees, runningTotal } from './setups';
++import type { TestSide } from './types';
++
++const HEIGHT = 220;
++const PAD = { top: 14, right: 14, bottom: 26, left: 66 };
++
++/** Round axis values that cover `min` to `max`, always including zero. */
++function ticksFor(min: number, max: number): number[] {
++  const span = Math.max(1, max - min);
++  const raw = span / 4;
++  const power = 10 ** Math.floor(Math.log10(raw));
++  const step = [1, 2, 5, 10].map((m) => m * power).find((s) => s >= raw) ?? raw;
++  const ticks: number[] = [];
++  for (let t = Math.floor(min / step) * step; t <= Math.ceil(max / step) * step + step / 2; t += step) ticks.push(t);
++  return ticks;
++}
++
++/** Profit or loss added up day by day, for both sides. */
++export function RunningTotalChart({ setup, against }: { setup: TestSide; against: TestSide }) {
++  const box = useRef<HTMLDivElement>(null);
++  const [width, setWidth] = useState(700);
++  const [hover, setHover] = useState<number | null>(null);
++  useEffect(() => {
++    if (!box.current) return;
++    const observer = new ResizeObserver(([entry]) => {
++      if (entry.contentRect.width > 0) setWidth(entry.contentRect.width);
++    });
++    observer.observe(box.current);
++    return () => observer.disconnect();
++  }, []);
++
++  const series = [
++    { side: against, tone: 'against', points: runningTotal(against.analysis.days) },
++    { side: setup, tone: 'setup', points: runningTotal(setup.analysis.days) },
++  ];
++  const dates = setup.analysis.days.map((d) => d.date);
++  const values = series.flatMap((s) => s.points.map((p) => p.total));
++  const ticks = ticksFor(Math.min(0, ...values), Math.max(0, ...values));
++  const low = ticks[0];
++  const high = ticks[ticks.length - 1];
++  const x = (i: number) => PAD.left + (i / Math.max(1, dates.length - 1)) * (width - PAD.left - PAD.right);
++  const y = (v: number) => PAD.top + ((high - v) / (high - low)) * (HEIGHT - PAD.top - PAD.bottom);
++  const pick = (clientX: number, left: number) => {
++    const share = (clientX - left - PAD.left) / (width - PAD.left - PAD.right);
++    setHover(Math.min(dates.length - 1, Math.max(0, Math.round(share * (dates.length - 1)))));
++  };
++
++  return (
++    <div className="chart" ref={box}>
++      <div className="legend">
++        {[...series].reverse().map((s) => (
++          <span key={s.tone}>
++            <i className={`key ${s.tone}`} aria-hidden="true" />
++            {s.side.name}
++          </span>
++        ))}
++      </div>
++      <svg
++        width={width}
++        height={HEIGHT}
++        role="img"
++        tabIndex={0}
++        aria-label={`Running total after charges. ${setup.name} ends at ${rupees(setup.analysis.totals.netPnl)}, ${
++          against.name
++        } at ${rupees(against.analysis.totals.netPnl)}.`}
++        onPointerMove={(e) => pick(e.clientX, e.currentTarget.getBoundingClientRect().left)}
++        onPointerLeave={() => setHover(null)}
++        onBlur={() => setHover(null)}
++        onKeyDown={(e) => {
++          const move = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
++          if (move === 0) return;
++          e.preventDefault();
++          setHover((i) => Math.min(dates.length - 1, Math.max(0, (i ?? (move > 0 ? -1 : dates.length)) + move)));
++        }}
++      >
++        {ticks.map((t) => (
++          <g key={t}>
++            <line
++              x1={PAD.left}
++              x2={width - PAD.right}
++              y1={y(t)}
++              y2={y(t)}
++              className={Math.abs(t) < 1e-9 ? 'axis' : 'grid'}
++            />
++            <text x={PAD.left - 8} y={y(t) + 4} textAnchor="end">
++              {rupees(t)}
++            </text>
++          </g>
++        ))}
++        <text x={PAD.left} y={HEIGHT - 6}>
++          {dates[0]}
++        </text>
++        <text x={width - PAD.right} y={HEIGHT - 6} textAnchor="end">
++          {dates[dates.length - 1]}
++        </text>
++        {hover !== null && <line x1={x(hover)} x2={x(hover)} y1={PAD.top} y2={HEIGHT - PAD.bottom} className="axis" />}
++        {series.map((s) => {
++          const at = hover ?? s.points.length - 1;
++          return (
++            <g key={s.tone} className={s.tone}>
++              <polyline points={s.points.map((p, i) => `${x(i)},${y(p.total)}`).join(' ')} />
++              {s.points[at] && <circle cx={x(at)} cy={y(s.points[at].total)} r={4.5} />}
++            </g>
++          );
++        })}
++      </svg>
++      {hover !== null && (
++        <div className="tip" style={x(hover) > width / 2 ? { right: width - x(hover) + 12 } : { left: x(hover) + 12 }}>
++          <span>{dates[hover]}</span>
++          {[...series].reverse().map((s) => (
++            <div key={s.tone}>
++              <i className={`key ${s.tone}`} aria-hidden="true" />
++              <strong>{rupees(s.points[hover]?.total ?? 0)}</strong> {s.side.name}
++            </div>
++          ))}
++        </div>
++      )}
++    </div>
++  );
++}
+diff --git a/apps/simulator/src/SetupTest.tsx b/apps/simulator/src/SetupTest.tsx
+new file mode 100644
+index 0000000..d2f3347
+--- /dev/null
++++ b/apps/simulator/src/SetupTest.tsx
+@@ -0,0 +1,492 @@
++import { useEffect, useMemo, useRef, useState } from 'react';
++import { startTest, stopTest } from './api';
++import { TestResult } from './TestResult';
++import {
++  configFile,
++  configName,
++  CURRENT_RULES,
++  daysBetween,
++  draftOf,
++  periodOf,
++  readDraft,
++  readList,
++  rupees,
++  stocksOf,
++  writeList,
++  type Draft,
++  type PastRun,
++} from './setups';
++import type { SetupChoice, SimOptions, SourceName, TestState } from './types';
++
++const SAVED = 'aegis-sim-setups';
++const RUNS = 'aegis-sim-runs';
++const KEEP_RUNS = 30;
++
++const SWITCHES: Record<string, string> = {
++  practice: 'Practice entries',
++  scoring: 'Penalty scoring',
++  orbLite: 'Simpler opening range breakout',
++  orbTrendGate: 'Opening range breakout on trending range days',
++  sidewaysAllSetups: 'All setups on sideways days',
++  volByTimeOfDay: 'Compare volume with the same time of day',
++};
++
++const pct = (fraction: number) => `${Number((fraction * 100).toFixed(2))}%`;
++
++function RiskLimits({ risk }: { risk: SimOptions['risk'] }) {
++  const rows: Array<[string, string]> = [
++    ['Capital', rupees(risk.capital)],
++    ['Risk per trade', pct(risk.riskPerTradePct)],
++    ['Largest position', `${pct(risk.maxPositionValuePct)} of capital`],
++    ['Open positions', String(risk.maxOpenPositions)],
++    ['Trades a day', String(risk.maxTradesPerDay)],
++    ['Daily loss limit', pct(risk.dailyLossLimitPct)],
++    ['Stop distance', `${pct(risk.minStopDistancePct)} to ${pct(risk.maxStopDistancePct)}`],
++    ['Least reward for the risk', `${risk.minRewardRisk}×`],
++    ['Highest charges', `${pct(risk.maxCostToRiskR)} of the risk`],
++  ];
++  return (
++    <details className="group">
++      <summary>Risk limits (fixed)</summary>
++      <p className="subcopy">From risk.ts. Every test keeps them, so the result is what Aegis could really trade.</p>
++      <dl className="limits">
++        {rows.map(([name, value]) => (
++          <div key={name}>
++            <dt>{name}</dt>
++            <dd>{value}</dd>
++          </div>
++        ))}
++      </dl>
++    </details>
++  );
++}
++
++export function SetupTest({
++  options,
++  test,
++  onError,
++}: {
++  options: SimOptions;
++  test: TestState;
++  onError: (message: string | null) => void;
++}) {
++  const [source, setSource] = useState<SourceName>(options.recorded.days.length > 0 ? 'recorded' : 'candles');
++  const available = options[source].days;
++  const [from, setFrom] = useState(available[0]?.date ?? '');
++  const [to, setTo] = useState(available[0]?.date ?? '');
++  /** null = every stock with data. */
++  const [picked, setPicked] = useState<string[] | null>(null);
++  const [saved, setSaved] = useState(() => readList<SetupChoice>(SAVED));
++  const [past, setPast] = useState(() => readList<PastRun>(RUNS));
++  const [name, setName] = useState('My setup');
++  const [draft, setDraft] = useState<Draft>({ experiments: [], edits: {} });
++  const [againstName, setAgainstName] = useState(CURRENT_RULES.name);
++  /** The setup of the test now running, to list it once it finishes. */
++  const started = useRef<SetupChoice | null>(null);
++
++  const running = test.status === 'running';
++  const days = useMemo(() => daysBetween(available, from, to), [available, from, to]);
++  const stocks = useMemo(() => stocksOf(days), [days]);
++  const symbols = picked === null ? stocks : picked.filter((s) => stocks.includes(s));
++  const { overrides, problems } = readDraft(options.settings, draft.edits);
++  const choice: SetupChoice = {
++    name: name.trim() || 'My setup',
++    experiments: draft.experiments,
++    overrides,
++  };
++  const changes = draft.experiments.length + Object.keys(overrides).length;
++  const choices: SetupChoice[] = [CURRENT_RULES, ...options.configs, ...saved];
++  const against = choices.find((c) => c.name === againstName) ?? CURRENT_RULES;
++
++  const changeSource = (next: SourceName) => {
++    const latest = options[next].days[0]?.date ?? '';
++    setSource(next);
++    setFrom(latest);
++    setTo(latest);
++    setPicked(null);
++  };
++  const lastDays = (count: number) => {
++    setTo(available[0].date);
++    setFrom(available[Math.min(count, available.length) - 1].date);
++  };
++  const load = (next: SetupChoice) => {
++    setName(next.name === CURRENT_RULES.name ? 'My setup' : next.name);
++    setDraft(draftOf(next));
++  };
++  const save = () => {
++    const list = [...saved.filter((s) => s.name !== choice.name), choice];
++    setSaved(list);
++    writeList(SAVED, list);
++  };
++  const remove = () => {
++    const list = saved.filter((s) => s.name !== choice.name);
++    setSaved(list);
++    writeList(SAVED, list);
++  };
++  const download = () => {
++    const link = document.createElement('a');
++    link.href = URL.createObjectURL(new Blob([configFile(choice)], { type: 'application/json' }));
++    link.download = `${configName(choice.name)}.json`;
++    link.click();
++    URL.revokeObjectURL(link.href);
++  };
++  const guarded = async (action: () => Promise<unknown>) => {
++    try {
++      onError(null);
++      await action();
++    } catch (error) {
++      started.current = null;
++      onError(error instanceof Error ? error.message : String(error));
++    }
++  };
++  const run = () => {
++    started.current = choice;
++    void guarded(() => startTest({ source, dates: days.map((d) => d.date), symbols, setup: choice, against }));
++  };
++
++  useEffect(() => {
++    if (test.status === 'running' || test.status === 'idle') return;
++    const ran = started.current;
++    started.current = null;
++    if (!ran || test.status !== 'finished') return;
++    const { totals } = test.setup.analysis;
++    const entry: PastRun = {
++      id: String(Date.now()),
++      name: ran.name,
++      choice: ran,
++      period: periodOf(test.days),
++      stocks: test.symbols.length,
++      trades: totals.trades,
++      netPnl: totals.netPnl,
++      r: totals.totalR,
++    };
++    setPast((list) => {
++      const next = [entry, ...list].slice(0, KEEP_RUNS);
++      writeList(RUNS, next);
++      return next;
++    });
++  }, [test]);
++
++  const taken = choices.some((c) => c.name === choice.name && !saved.includes(c));
++  const invalid = Object.keys(problems).length > 0;
++  const blocked =
++    days.length === 0
++      ? 'Pick a day first.'
++      : symbols.length === 0
++      ? 'Pick at least one stock.'
++      : invalid
++      ? 'Correct the marked settings first.'
++      : null;
++
++  return (
++    <div className="workspace test">
++      <form
++        className="side panel"
++        onSubmit={(e) => {
++          e.preventDefault();
++          if (!running && !blocked) run();
++        }}
++      >
++        <div className="scroll">
++          <fieldset className="controls plain" disabled={running}>
++            <h2>1. Days and stocks</h2>
++            <div className="segmented wide">
++              {(['recorded', 'candles'] as const).map((s) => (
++                <button
++                  key={s}
++                  type="button"
++                  aria-pressed={source === s}
++                  className={source === s ? 'active' : ''}
++                  onClick={() => changeSource(s)}
++                >
++                  {s === 'recorded' ? 'Recorded by Aegis' : 'Downloaded candles'} ({options[s].days.length})
++                </button>
++              ))}
++            </div>
++            {options[source].error && <p className="field-error">Could not read these days: {options[source].error}</p>}
++            {available.length === 0 ? (
++              <p className="subcopy">
++                {source === 'recorded'
++                  ? 'No recorded days found. Aegis records a day while it runs in market hours.'
++                  : 'No downloaded candles found. Put a candle file in apps/backend/data/sim-candles, or run npm run sim:download.'}
++              </p>
++            ) : (
++              <>
++                <div className="pair">
++                  <label className="field">
++                    <span>From</span>
++                    <select value={from} onChange={(e) => setFrom(e.target.value)}>
++                      {available.map((d) => (
++                        <option key={d.date}>{d.date}</option>
++                      ))}
++                    </select>
++                  </label>
++                  <label className="field">
++                    <span>To</span>
++                    <select value={to} onChange={(e) => setTo(e.target.value)}>
++                      {available.map((d) => (
++                        <option key={d.date}>{d.date}</option>
++                      ))}
++                    </select>
++                  </label>
++                </div>
++                <div className="quick">
++                  {[1, 5, 20].map((n) => (
++                    <button key={n} type="button" className="chip" onClick={() => lastDays(n)}>
++                      {n === 1 ? 'Last day' : `Last ${n} days`}
++                    </button>
++                  ))}
++                  <button type="button" className="chip" onClick={() => lastDays(available.length)}>
++                    All {available.length} days
++                  </button>
++                </div>
++                <details className="group">
++                  <summary>
++                    Stocks{' '}
++                    <small>{picked === null ? `all ${stocks.length}` : `${symbols.length} of ${stocks.length}`}</small>
++                  </summary>
++                  <div className="quick">
++                    <button type="button" className="link-button" onClick={() => setPicked(null)}>
++                      Select all
++                    </button>
++                    <button type="button" className="link-button" onClick={() => setPicked([])}>
++                      Clear
++                    </button>
++                  </div>
++                  <div className="symbol-list">
++                    {stocks.map((s) => (
++                      <label key={s} className={symbols.includes(s) ? 'chip on' : 'chip'}>
++                        <input
++                          type="checkbox"
++                          checked={symbols.includes(s)}
++                          onChange={(e) =>
++                            setPicked(e.target.checked ? [...symbols, s] : symbols.filter((x) => x !== s))
++                          }
++                        />
++                        {s.replace('NSE:', '')}
++                      </label>
++                    ))}
++                  </div>
++                </details>
++              </>
++            )}
++
++            <h2>2. Your setup</h2>
++            <label className="field">
++              <span>Start from</span>
++              <select
++                value=""
++                onChange={(e) => {
++                  const next = choices.find((c) => c.name === e.target.value);
++                  if (next) load(next);
++                }}
++              >
++                <option value="">Load a setup…</option>
++                <option>{CURRENT_RULES.name}</option>
++                <optgroup label="From configs/">
++                  {options.configs.map((c) => (
++                    <option key={c.name} title={c.description}>
++                      {c.name}
++                    </option>
++                  ))}
++                </optgroup>
++                {saved.length > 0 && (
++                  <optgroup label="Saved in this browser">
++                    {saved.map((c) => (
++                      <option key={c.name}>{c.name}</option>
++                    ))}
++                  </optgroup>
++                )}
++              </select>
++            </label>
++            <label className="field">
++              <span>Name</span>
++              <input value={name} maxLength={60} onChange={(e) => setName(e.target.value)} />
++            </label>
++            <div className="quick">
++              <button type="button" className="link-button" disabled={taken || invalid} onClick={save}>
++                Save
++              </button>
++              {saved.some((s) => s.name === choice.name) && (
++                <button type="button" className="link-button" onClick={remove}>
++                  Delete saved
++                </button>
++              )}
++              <button type="button" className="link-button" disabled={invalid} onClick={download}>
++                Download as config file
++              </button>
++              <button
++                type="button"
++                className="link-button"
++                disabled={changes === 0 && !invalid}
++                onClick={() => setDraft({ experiments: [], edits: {} })}
++              >
++                Clear all changes
++              </button>
++            </div>
++            {taken && changes > 0 && <p className="subcopy">Give it a new name to save it in this browser.</p>}
++
++            <details className="group" open>
++              <summary>
++                Switches{' '}
++                {draft.experiments.length > 0 && <span className="whatif-tag">{draft.experiments.length} on</span>}
++              </summary>
++              {options.experiments.map((x) => (
++                <label key={x.name} className="switch">
++                  <input
++                    type="checkbox"
++                    checked={draft.experiments.includes(x.name)}
++                    onChange={(e) =>
++                      setDraft((d) => ({
++                        ...d,
++                        experiments: e.target.checked
++                          ? [...d.experiments, x.name]
++                          : d.experiments.filter((n) => n !== x.name),
++                      }))
++                    }
++                  />
++                  <span>
++                    {SWITCHES[x.name] ?? x.name}
++                    <small>{x.description}</small>
++                  </span>
++                </label>
++              ))}
++            </details>
++            {options.settings.map((group) => {
++              const changed = group.settings.filter((s) => overrides[s.key] !== undefined).length;
++              const off = group.needs !== undefined && !draft.experiments.includes(group.needs);
++              return (
++                <details
++                  key={group.id}
++                  className="group"
++                  open={group.settings.some((s) => problems[s.key]) || undefined}
++                >
++                  <summary>
++                    {group.title} {changed > 0 && <span className="whatif-tag">{changed} changed</span>}
++                  </summary>
++                  {off && (
++                    <p className="field-error">
++                      These do nothing until the switch “{SWITCHES[group.needs ?? ''] ?? group.needs}” is on.
++                    </p>
++                  )}
++                  {group.note && <p className="subcopy">{group.note}</p>}
++                  {group.settings.map((s) => (
++                    <label
++                      key={s.key}
++                      className={overrides[s.key] !== undefined ? 'setting changed' : 'setting'}
++                      title={s.key}
++                    >
++                      <span>
++                        {s.label}
++                        <small>
++                          {problems[s.key] ? (
++                            <b className="bad-text">{problems[s.key]}</b>
++                          ) : (
++                            `${s.help} Now ${s.value}.`
++                          )}
++                        </small>
++                      </span>
++                      <input
++                        inputMode="decimal"
++                        placeholder={String(s.value)}
++                        value={draft.edits[s.key] ?? ''}
++                        aria-invalid={problems[s.key] !== undefined}
++                        onChange={(e) => setDraft((d) => ({ ...d, edits: { ...d.edits, [s.key]: e.target.value } }))}
++                      />
++                    </label>
++                  ))}
++                </details>
++              );
++            })}
++            <RiskLimits risk={options.risk} />
++
++            <h2>3. Compare with</h2>
++            <label className="field">
++              <select aria-label="Compare with" value={against.name} onChange={(e) => setAgainstName(e.target.value)}>
++                {choices.map((c) => (
++                  <option key={c.name}>{c.name}</option>
++                ))}
++              </select>
++            </label>
++          </fieldset>
++        </div>
++        <div className="run-bar">
++          {running ? (
++            <button type="button" className="outline-button danger" onClick={() => void guarded(stopTest)}>
++              Stop
++            </button>
++          ) : (
++            <button type="submit" className="primary-button" disabled={blocked !== null}>
++              Run {days.length === 1 ? '1 day' : `${days.length} days`}
++            </button>
++          )}
++          <span className="subcopy">
++            {running
++              ? 'Settings are locked while it runs.'
++              : blocked ??
++                `${changes === 0 ? 'No changes yet' : `${changes} change${changes === 1 ? '' : 's'}`} · ${
++                  symbols.length
++                } stock${symbols.length === 1 ? '' : 's'}`}
++          </span>
++        </div>
++      </form>
++
++      <div className="detail">
++        <TestResult test={test} />
++        {past.length > 0 && (
++          <section className="panel pad" aria-labelledby="past-title">
++            <div className="panel-heading">
++              <h2 id="past-title">Earlier tests in this browser</h2>
++              <button
++                type="button"
++                className="link-button"
++                onClick={() => {
++                  setPast([]);
++                  writeList(RUNS, []);
++                }}
++              >
++                Clear list
++              </button>
++            </div>
++            <p className="subcopy">
++              The more setups you try on the same days, the more likely the best one was just lucky. Check a winner on
++              days you have not used yet.
++            </p>
++            <div className="table-scroll short">
++              <table>
++                <thead>
++                  <tr>
++                    <th>Setup</th>
++                    <th>Days</th>
++                    <th className="num">Stocks</th>
++                    <th className="num">Trades</th>
++                    <th className="num">Net ₹</th>
++                    <th className="num">Net R</th>
++                    <th />
++                  </tr>
++                </thead>
++                <tbody>
++                  {past.map((p) => (
++                    <tr key={p.id}>
++                      <td className="strong">{p.name}</td>
++                      <td>{p.period}</td>
++                      <td className="num">{p.stocks}</td>
++                      <td className="num">{p.trades}</td>
++                      <td className="num">{rupees(p.netPnl)}</td>
++                      <td className="num">{p.r.toFixed(2)}</td>
++                      <td>
++                        <button type="button" className="link-button" disabled={running} onClick={() => load(p.choice)}>
++                          Load setup
++                        </button>
++                      </td>
++                    </tr>
++                  ))}
++                </tbody>
++              </table>
++            </div>
++          </section>
++        )}
++      </div>
++    </div>
++  );
++}
+diff --git a/apps/simulator/src/TestResult.tsx b/apps/simulator/src/TestResult.tsx
+new file mode 100644
+index 0000000..22e4df7
+--- /dev/null
++++ b/apps/simulator/src/TestResult.tsx
+@@ -0,0 +1,309 @@
++import { useState, type ReactNode } from 'react';
++import { RunningTotalChart } from './RunningTotalChart';
++import { periodOf, rupees } from './setups';
++import type { CountRow, GroupRow, SetupAnalysis, TestSide, TestState } from './types';
++
++const stock = (symbol: string) => symbol.replace('NSE:', '');
++const price = (value: number | undefined) => (value === undefined ? '' : value.toFixed(2));
++const signed = (value: number) => `${value > 0 ? '+' : value < 0 ? '−' : ''}${Math.abs(value).toFixed(2)}`;
++const tone = (value: number) => (value > 0 ? 'num good-text' : value < 0 ? 'num bad-text' : 'num');
++const none = (a: SetupAnalysis, value: string) => (a.totals.trades === 0 ? '–' : value);
++
++const METRICS: Array<[string, (a: SetupAnalysis) => string, ((a: SetupAnalysis) => number)?]> = [
++  ['Profit after charges', (a) => rupees(a.totals.netPnl), (a) => a.totals.netPnl],
++  ['Net R (profit in units of risk)', (a) => signed(a.totals.totalR), (a) => a.totals.totalR],
++  ['Average R per trade', (a) => none(a, signed(a.averageR))],
++  ['Trades', (a) => String(a.totals.trades)],
++  ['Won', (a) => none(a, `${Math.round((a.totals.wins / a.totals.trades) * 100)}%`)],
++  ['Average win', (a) => (a.totals.wins === 0 ? '–' : rupees(a.averageWin))],
++  ['Average loss', (a) => (a.totals.wins === a.totals.trades ? '–' : rupees(a.averageLoss))],
++  ['Profit before charges', (a) => rupees(a.totals.grossPnl)],
++  ['Charges', (a) => rupees(a.totals.charges)],
++  ['Worst fall, day to day', (a) => rupees(a.totals.maxDrawdown)],
++  ['Entry signals', (a) => String(a.totals.signals)],
++  ['Rejected by risk checks', (a) => String(a.rejected.length)],
++  ['Orders never filled', (a) => String(a.unfilled)],
++];
++
++function Table({ head, rows, empty }: { head: string[]; rows: ReactNode[]; empty: string }) {
++  if (rows.length === 0) return <p className="table-empty">{empty}</p>;
++  return (
++    <div className="table-scroll short">
++      <table>
++        <thead>
++          <tr>
++            {head.map((h) => (
++              <th key={h} className={h.startsWith('#') ? 'num' : ''}>
++                {h.replace('#', '')}
++              </th>
++            ))}
++          </tr>
++        </thead>
++        <tbody>{rows}</tbody>
++      </table>
++    </div>
++  );
++}
++
++const Groups = ({ title, rows }: { title: string; rows: GroupRow[] }) => (
++  <div>
++    <h3>{title}</h3>
++    <Table
++      empty="No trades."
++      head={['Name', '#Trades', '#Won', '#Net ₹']}
++      rows={rows.map((g) => (
++        <tr key={g.name}>
++          <td className="strong">{g.name}</td>
++          <td className="num">{g.trades}</td>
++          <td className="num">{g.wins}</td>
++          <td className={tone(g.netPnl)}>{rupees(g.netPnl)}</td>
++        </tr>
++      ))}
++    />
++  </div>
++);
++
++const Counts = ({ title, note, rows, empty }: { title: string; note: string; rows: CountRow[]; empty: string }) => (
++  <div>
++    <h3>{title}</h3>
++    <p className="subcopy">{note}</p>
++    <Table
++      empty={empty}
++      head={rows.some((r) => r.setup) ? ['Reason', 'Where', '#Times'] : ['Reason', '#Times']}
++      rows={rows.map((r) => (
++        <tr key={`${r.setup ?? ''}${r.label}`}>
++          <td className="wrap strong">{r.label}</td>
++          {r.setup && <td>{r.setup}</td>}
++          <td className="num">{r.count}</td>
++        </tr>
++      ))}
++    />
++  </div>
++);
++
++function Details({ side }: { side: TestSide }) {
++  const a = side.analysis;
++  return (
++    <>
++      <h3>Trades</h3>
++      <Table
++        empty="No trades."
++        head={[
++          'Day',
++          'In',
++          'Out',
++          'Stock',
++          'Side',
++          'Setup',
++          '#Qty',
++          '#Entry',
++          '#Stop',
++          '#Exit',
++          'Why it closed',
++          '#Charges',
++          '#Net ₹',
++          '#R',
++        ]}
++        rows={a.trades.map((t, i) => (
++          <tr key={i}>
++            <td>{t.date}</td>
++            <td>{t.entryTime}</td>
++            <td>{t.exitTime}</td>
++            <td className="strong">{stock(t.symbol)}</td>
++            <td>{t.side}</td>
++            <td>{t.setupLabel}</td>
++            <td className="num">{t.quantity}</td>
++            <td className="num">{price(t.entry)}</td>
++            <td className="num">{price(t.initialStop)}</td>
++            <td className="num">{price(t.exit)}</td>
++            <td>{t.exitReason}</td>
++            <td className="num">{t.charges.toFixed(2)}</td>
++            <td className={tone(t.netPnl)}>{signed(t.netPnl)}</td>
++            <td className={tone(t.r)}>{signed(t.r)}</td>
++          </tr>
++        ))}
++      />
++      {a.trades.length > 0 && (
++        <div className="three-col">
++          <Groups title="By setup" rows={a.bySetup} />
++          <Groups title="By how it closed" rows={a.byExit} />
++          <Groups title="By stock" rows={a.bySymbol} />
++        </div>
++      )}
++      <div className="two-col">
++        <Counts
++          title="Why signals were rejected"
++          note="Risk checks from risk.ts. One signal can fail several."
++          rows={a.rejectReasons}
++          empty="No signal was rejected."
++        />
++        <Counts
++          title="Rules that stopped entries most"
++          note="Counted once per stock and 5-minute candle."
++          rows={a.blockers}
++          empty="No entry rule was checked."
++        />
++      </div>
++      {a.rejected.length > 0 && (
++        <>
++          <h3>Rejected signals</h3>
++          <Table
++            empty=""
++            head={['Day', 'Time', 'Stock', 'Side', 'Setup', '#Entry', '#Stop', 'Failed checks']}
++            rows={a.rejected.map((r, i) => (
++              <tr key={i}>
++                <td>{r.date}</td>
++                <td>{r.time}</td>
++                <td className="strong">{stock(r.symbol)}</td>
++                <td>{r.side}</td>
++                <td>{r.setupLabel}</td>
++                <td className="num">{price(r.entry)}</td>
++                <td className="num">{price(r.stopLoss)}</td>
++                <td className="wrap">{r.failed.join(' · ')}</td>
++              </tr>
++            ))}
++          />
++        </>
++      )}
++    </>
++  );
++}
++
++export function TestResult({ test }: { test: TestState }) {
++  const [shown, setShown] = useState<'setup' | 'against'>('setup');
++  if (test.status === 'idle') {
++    return (
++      <section className="panel pad empty">
++        <h2>Pick a day, change a setting, and press Run</h2>
++        <p className="subcopy">
++          The day is replayed through all of Aegis twice: once with your setup and once with the rules you compare with.
++          You then see the trades, the profit after charges, and what stopped the rest. Nothing here changes your live
++          rules, paper trading or database.
++        </p>
++      </section>
++    );
++  }
++  if (test.status === 'error') {
++    return (
++      <section className="panel pad" role="alert">
++        <h2>The test failed</h2>
++        <p className="subcopy">{test.error}</p>
++      </section>
++    );
++  }
++  if (test.status === 'running') {
++    const share = test.total === 0 ? 0 : test.done / test.total;
++    return (
++      <section className="panel pad" aria-live="polite">
++        <h2>{test.date ? `Replaying ${test.date}, day ${test.done + 1} of ${test.total}` : 'Starting…'}</h2>
++        <div
++          className="progress"
++          role="progressbar"
++          aria-valuenow={Math.round(share * 100)}
++          aria-valuemin={0}
++          aria-valuemax={100}
++        >
++          <div style={{ width: `${share * 100}%` }} />
++        </div>
++      </section>
++    );
++  }
++  const { setup, against, days, symbols } = test;
++  const side = shown === 'setup' ? setup : against;
++  const unchanged = JSON.stringify(setup.applied) === JSON.stringify(against.applied);
++  return (
++    <>
++      <section className="panel pad" aria-labelledby="result-title">
++        <h2 id="result-title">
++          {setup.name}: {setup.analysis.findings[0]}
++        </h2>
++        {test.status === 'stopped' && (
++          <p className="notice">Stopped early. This covers only the {days.length} days that finished.</p>
++        )}
++        {unchanged && (
++          <p className="notice">
++            Both sides use the same rules, so the results are the same. Change a setting to compare.
++          </p>
++        )}
++        <ul className="findings">
++          {setup.analysis.findings.slice(1).map((f) => (
++            <li key={f}>{f}</li>
++          ))}
++          {!unchanged && (
++            <li>
++              <strong>{against.name}:</strong> {against.analysis.findings[0]}
++            </li>
++          )}
++        </ul>
++        <p className="subcopy">
++          {periodOf(days)} · {symbols.length} stock{symbols.length === 1 ? '' : 's'}
++          {setup.applied.length > 0 &&
++            ` · changed: ${setup.applied.map((w) => `${w.key} ${w.from} → ${w.to}`).join(', ')}`}
++        </p>
++        <div className="table-scroll">
++          <table className="metrics">
++            <thead>
++              <tr>
++                <th />
++                <th className="num">{setup.name}</th>
++                <th className="num">{against.name}</th>
++              </tr>
++            </thead>
++            <tbody>
++              {METRICS.map(([label, text, value]) => (
++                <tr key={label}>
++                  <td>{label}</td>
++                  {[setup, against].map((s, i) => (
++                    <td key={i} className={value ? `${tone(value(s.analysis))} strongest` : 'num strong'}>
++                      {text(s.analysis)}
++                    </td>
++                  ))}
++                </tr>
++              ))}
++            </tbody>
++          </table>
++        </div>
++      </section>
++      {days.length > 1 && setup.analysis.totals.trades + against.analysis.totals.trades > 0 && (
++        <section className="panel pad" aria-labelledby="total-title">
++          <h2 id="total-title">Running total after charges</h2>
++          <RunningTotalChart setup={setup} against={against} />
++          <details className="group">
++            <summary>Day by day</summary>
++            <Table
++              empty=""
++              head={['Day', '#Trades', `#${setup.name} ₹`, `#${against.name} ₹ `]}
++              rows={setup.analysis.days.map((d, i) => (
++                <tr key={d.date}>
++                  <td>{d.date}</td>
++                  <td className="num">{d.trades}</td>
++                  <td className={tone(d.netPnl)}>{signed(d.netPnl)}</td>
++                  <td className={tone(against.analysis.days[i].netPnl)}>{signed(against.analysis.days[i].netPnl)}</td>
++                </tr>
++              ))}
++            />
++          </details>
++        </section>
++      )}
++      <section className="panel pad" aria-labelledby="details-title">
++        <div className="panel-heading">
++          <h2 id="details-title">What happened</h2>
++          <div className="segmented">
++            {(['setup', 'against'] as const).map((s) => (
++              <button
++                key={s}
++                type="button"
++                aria-pressed={shown === s}
++                className={shown === s ? 'active' : ''}
++                onClick={() => setShown(s)}
++              >
++                {(s === 'setup' ? setup : against).name}
++              </button>
++            ))}
++          </div>
++        </div>
++        <Details side={side} />
++      </section>
++    </>
++  );
++}
+diff --git a/apps/simulator/src/api.ts b/apps/simulator/src/api.ts
+index 4ea2d38..3a79819 100644
+--- a/apps/simulator/src/api.ts
++++ b/apps/simulator/src/api.ts
+@@ -1,4 +1,4 @@
+-import type { SimOptions, SimState } from './types';
++import type { SetupChoice, SimOptions, SimState, SourceName, TestState } from './types';
+ 
+ async function request<T>(path: string, init?: RequestInit): Promise<T> {
+   const response = await fetch(path, {
+@@ -13,6 +13,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
+ export const getOptions = () => request<SimOptions>('/sim/options');
+ 
+ export const startSim = (body: {
++  source: SourceName;
+   date: string;
+   symbols: string[];
+   speed: string;
+@@ -24,3 +25,13 @@ export const control = (action: 'pause' | 'resume' | 'step' | 'stop') =>
+ 
+ export const setSpeed = (speed: string) =>
+   request<{ state: SimState }>('/sim/speed', { method: 'POST', body: JSON.stringify({ speed }) });
++
++export const startTest = (body: {
++  source: SourceName;
++  dates: string[];
++  symbols: string[];
++  setup: SetupChoice;
++  against: SetupChoice;
++}) => request<{ state: TestState }>('/sim/test', { method: 'POST', body: JSON.stringify(body) });
++
++export const stopTest = () => request<{ state: TestState }>('/sim/test/stop', { method: 'POST' });
+diff --git a/apps/simulator/src/setups.test.ts b/apps/simulator/src/setups.test.ts
+new file mode 100644
+index 0000000..49b73c0
+--- /dev/null
++++ b/apps/simulator/src/setups.test.ts
+@@ -0,0 +1,75 @@
++import { describe, expect, it } from 'vitest';
++import { configFile, configName, daysBetween, periodOf, readDraft, runningTotal, stocksOf } from './setups';
++import type { DayOption, SettingGroup } from './types';
++
++const setting = (key: string, value: number, min: number, max: number, whole = false) => ({
++  key,
++  value,
++  min,
++  max,
++  whole,
++  label: key,
++  help: '',
++});
++const groups: SettingGroup[] = [
++  { id: 'a', title: 'A', settings: [setting('targets.t2R', 2, 0.1, 20), setting('manage.trailCandles', 2, 1, 30, true)] },
++];
++const day = (date: string, ...symbols: string[]): DayOption => ({
++  date,
++  instruments: symbols.map((symbol) => ({ symbol, ticks: 1 })),
++});
++
++describe('readDraft', () => {
++  it('keeps changed values and ignores empty or unchanged ones', () => {
++    expect(readDraft(groups, { 'targets.t2R': ' 3 ', 'manage.trailCandles': '2' })).toEqual({
++      overrides: { 'targets.t2R': 3 },
++      problems: {},
++    });
++    expect(readDraft(groups, { 'targets.t2R': '' }).overrides).toEqual({});
++  });
++
++  it('accepts the limits and explains what is wrong past them', () => {
++    expect(readDraft(groups, { 'targets.t2R': '20' }).problems).toEqual({});
++    expect(readDraft(groups, { 'targets.t2R': '20.1', 'manage.trailCandles': '2.5' })).toEqual({
++      overrides: {},
++      problems: { 'targets.t2R': 'Use a number from 0.1 to 20', 'manage.trailCandles': 'Use a whole number' },
++    });
++    expect(readDraft(groups, { 'targets.t2R': 'abc' }).problems['targets.t2R']).toBeDefined();
++  });
++});
++
++describe('days and stocks', () => {
++  const days = [day('2026-12-23', 'NSE:NIFTY 50', 'NSE:TCS'), day('2026-12-22', 'NSE:INFY'), day('2026-12-21', 'NSE:HAL')];
++
++  it('selects a range in either direction, oldest first', () => {
++    expect(daysBetween(days, '2026-12-22', '2026-12-23').map((d) => d.date)).toEqual(['2026-12-22', '2026-12-23']);
++    expect(daysBetween(days, '2026-12-23', '2026-12-22')).toHaveLength(2);
++  });
++
++  it('lists stocks without the index, and names the period', () => {
++    expect(stocksOf(days)).toEqual(['NSE:HAL', 'NSE:INFY', 'NSE:TCS']);
++    expect(periodOf(['2026-12-22'])).toBe('2026-12-22');
++    expect(periodOf(['2026-12-22', '2026-12-23'])).toBe('2026-12-22 to 2026-12-23 (2 days)');
++  });
++});
++
++it('runningTotal adds up the days', () => {
++  expect(
++    runningTotal([
++      { date: 'a', netPnl: 0.1 },
++      { date: 'b', netPnl: 0.2 },
++      { date: 'c', netPnl: -1 },
++    ]).map((p) => p.total),
++  ).toEqual([0.1, 0.3, -0.7]);
++});
++
++it('configFile writes a name configs/*.json accepts', () => {
++  expect(configName('  Practice, closer target! ')).toBe('practice-closer-target');
++  expect(configName('தமிழ்')).toBe('my-setup');
++  expect(JSON.parse(configFile({ name: 'A b', experiments: ['practice'], overrides: { 'targets.t2R': 3 } }))).toEqual({
++    name: 'a-b',
++    description: 'Saved from the simulator screen.',
++    experiments: ['practice'],
++    overrides: { 'targets.t2R': 3 },
++  });
++});
+diff --git a/apps/simulator/src/setups.ts b/apps/simulator/src/setups.ts
+new file mode 100644
+index 0000000..17af96d
+--- /dev/null
++++ b/apps/simulator/src/setups.ts
+@@ -0,0 +1,114 @@
++import type { DayOption, SetupChoice, SettingGroup } from './types';
++
++export const INDEX = 'NSE:NIFTY 50';
++export const CURRENT_RULES: SetupChoice = { name: 'Current rules', experiments: [], overrides: {} };
++
++/** What the person is editing: switches, and typed text for each changed value. */
++export interface Draft {
++  experiments: string[];
++  edits: Record<string, string>;
++}
++
++export const draftOf = (choice: SetupChoice): Draft => ({
++  experiments: [...choice.experiments],
++  edits: Object.fromEntries(Object.entries(choice.overrides).map(([key, value]) => [key, String(value)])),
++});
++
++/** Values that differ from the current rules, and why others are not usable. */
++export function readDraft(
++  groups: readonly SettingGroup[],
++  edits: Readonly<Record<string, string>>,
++): { overrides: Record<string, number>; problems: Record<string, string> } {
++  const overrides: Record<string, number> = {};
++  const problems: Record<string, string> = {};
++  for (const setting of groups.flatMap((g) => g.settings)) {
++    const text = edits[setting.key]?.trim();
++    if (!text) continue;
++    const value = Number(text);
++    if (!Number.isFinite(value) || value < setting.min || value > setting.max) {
++      problems[setting.key] = `Use a number from ${setting.min} to ${setting.max}`;
++    } else if (setting.whole && !Number.isInteger(value)) {
++      problems[setting.key] = 'Use a whole number';
++    } else if (value !== setting.value) {
++      overrides[setting.key] = value;
++    }
++  }
++  return { overrides, problems };
++}
++
++/** Days from `from` to `to`, oldest first, whichever order they are given in. */
++export function daysBetween(days: readonly DayOption[], from: string, to: string): DayOption[] {
++  const [first, last] = from <= to ? [from, to] : [to, from];
++  return days.filter((d) => d.date >= first && d.date <= last).sort((a, b) => a.date.localeCompare(b.date));
++}
++
++/** Every stock with data on at least one of the days. */
++export const stocksOf = (days: readonly DayOption[]): string[] =>
++  [...new Set(days.flatMap((d) => d.instruments.map((i) => i.symbol)))].filter((s) => s !== INDEX).sort();
++
++/** Running total of the daily results. */
++export function runningTotal(
++  days: ReadonlyArray<{ date: string; netPnl: number }>,
++): Array<{ date: string; total: number }> {
++  let total = 0;
++  return days.map(({ date, netPnl }) => ({ date, total: Math.round((total += netPnl) * 100) / 100 }));
++}
++
++/** File name part that configs/*.json accepts. */
++export const configName = (name: string): string =>
++  name
++    .trim()
++    .toLowerCase()
++    .replace(/[^a-z0-9]+/g, '-')
++    .replace(/^-+|-+$/g, '')
++    .slice(0, 40) || 'my-setup';
++
++/** The setup as a configs/*.json file for `npm run sim:compare` and the nightly run. */
++export const configFile = (choice: SetupChoice): string =>
++  `${JSON.stringify(
++    {
++      name: configName(choice.name),
++      description: 'Saved from the simulator screen.',
++      experiments: choice.experiments,
++      overrides: choice.overrides,
++    },
++    null,
++    2,
++  )}\n`;
++
++/** One line of the "earlier tests" list. */
++export interface PastRun {
++  id: string;
++  name: string;
++  choice: SetupChoice;
++  /** "2026-12-22" or "2026-12-01 to 2026-12-22 (16 days)". */
++  period: string;
++  stocks: number;
++  trades: number;
++  netPnl: number;
++  r: number;
++}
++
++export const periodOf = (days: readonly string[]): string =>
++  days.length <= 1 ? days[0] ?? 'no days' : `${days[0]} to ${days[days.length - 1]} (${days.length} days)`;
++
++/** Reads a list this browser saved earlier; anything unreadable is an empty list. */
++export function readList<T>(key: string): T[] {
++  try {
++    const value: unknown = JSON.parse(localStorage.getItem(key) ?? '[]');
++    return Array.isArray(value) ? (value as T[]) : [];
++  } catch {
++    return [];
++  }
++}
++
++export function writeList<T>(key: string, list: readonly T[]): void {
++  try {
++    localStorage.setItem(key, JSON.stringify(list));
++  } catch {
++    // Storage is full or blocked: the list still works until the page closes.
++  }
++}
++
++export const rupees = (value: number): string =>
++  `${value < 0 ? '−' : ''}₹${Math.abs(Math.round(value)).toLocaleString('en-IN')}`;
+diff --git a/apps/simulator/src/store.ts b/apps/simulator/src/store.ts
+index 6a1bbd9..9486f84 100644
+--- a/apps/simulator/src/store.ts
++++ b/apps/simulator/src/store.ts
+@@ -1,4 +1,4 @@
+-import { FUNNEL_STAGES, type LogLine, type SimReport, type SimState } from './types';
++import { FUNNEL_STAGES, type LogLine, type SimReport, type SimState, type TestState } from './types';
+ 
+ export const MAX_LOG_LINES = 5_000;
+ 
+@@ -7,16 +7,18 @@ export interface SimView {
+   report: SimReport | null;
+   logs: LogLine[];
+   connected: boolean;
++  test: TestState;
+ }
+ 
+ export type SimAction =
+   | { type: 'connected'; connected: boolean }
+   | { type: 'reset' }
++  | { type: 'test'; test: TestState }
+   | { type: 'state'; state: SimState }
+   | { type: 'report'; report: SimReport | null }
+   | { type: 'logs'; lines: LogLine[] };
+ 
+-export const initialView: SimView = { state: null, report: null, logs: [], connected: false };
++export const initialView: SimView = { state: null, report: null, logs: [], connected: false, test: { status: 'idle' } };
+ 
+ /** Applies one server-sent event. Log lines are de-duplicated by `seq` and capped. */
+ export function reduce(view: SimView, action: SimAction): SimView {
+@@ -25,6 +27,8 @@ export function reduce(view: SimView, action: SimAction): SimView {
+       return { ...view, connected: action.connected };
+     case 'reset':
+       return { ...view, report: null, logs: [] };
++    case 'test':
++      return { ...view, test: action.test };
+     case 'state':
+       return { ...view, state: action.state };
+     case 'report':
+diff --git a/apps/simulator/src/styles.css b/apps/simulator/src/styles.css
+index 3d6203c..f2ebde8 100644
+--- a/apps/simulator/src/styles.css
++++ b/apps/simulator/src/styles.css
+@@ -41,3 +41,30 @@ table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:left}th{
+ .log-line.lvl-warn .l,.log-line.lvl-warn .m{color:var(--warn)}.log-line.lvl-error .l,.log-line.lvl-error .m{color:var(--bad)}.log-line.lvl-debug .m{color:#9fb0a3}
+ .log-line pre{grid-column:1/-1;margin:4px 0 6px 116px;color:#b9cdb9;white-space:pre-wrap;font-size:10px}
+ @media(max-width:1000px){.workspace{grid-template-columns:1fr}.side{position:static}.two-col{grid-template-columns:1fr}}
++/* Test a setup */
++.tabs{flex-wrap:nowrap}.tabs button{padding:8px 14px;font-size:12px}.brand-caption{white-space:nowrap}
++.workspace.test{grid-template-columns:minmax(320px,400px) minmax(0,1fr)}
++.workspace.test .side{display:flex;flex-direction:column;gap:0;max-height:calc(100vh - 112px)}
++.scroll{flex:1;min-height:0;overflow:auto}.controls.plain{border:0;margin:0;min-width:0}.controls.plain h2{margin:22px 0 10px}.controls.plain h2:first-child{margin-top:0}
++.segmented.wide button{flex:1}.pair{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}.pair .field{margin-bottom:8px}
++.quick{display:flex;flex-wrap:wrap;gap:6px 12px;margin:0 0 12px}button.chip{background:transparent}button.chip:hover{background:#27392c}
++.link-button:disabled{opacity:.4;cursor:default}
++.group{border-top:1px solid #29382e;padding:0}.group[open]{padding-bottom:12px}.group summary{cursor:pointer;padding:10px 0;font-size:13px;font-weight:600;color:#dbe8db}.group summary small{color:#8fa592;font-weight:400;margin-left:4px}
++.setting{display:grid;grid-template-columns:1fr 76px;gap:10px;align-items:center;padding:6px 0;font-size:12px;color:#cddbcf}.setting input{width:100%;text-align:right;font-family:var(--mono)}.setting input[aria-invalid=true]{border-color:var(--bad)}.setting.changed input{border-color:var(--warn);color:#f1d09a}
++.setting small,.switch small{display:block;color:#8a9c8f;font-size:11px;line-height:1.4;margin-top:1px;font-weight:400}
++.switch{display:grid;grid-template-columns:16px 1fr;gap:9px;padding:6px 0;font-size:12px;color:#cddbcf;cursor:pointer}.switch input{accent-color:var(--accent);margin:2px 0 0}
++.field-error{font-size:12px;color:var(--warn);margin:4px 0 8px;line-height:1.45}
++.limits{margin:0;font-size:12px}.limits div{display:flex;justify-content:space-between;padding:4px 0}.limits dt{color:#93a696}.limits dd{margin:0;color:#dbe8db}
++.run-bar{display:flex;align-items:center;gap:14px;padding:12px 20px;border-top:1px solid var(--line);background:#18241c}.run-bar .subcopy{margin:0}
++.findings{margin:0 0 6px;padding-left:18px;font-size:13px;line-height:1.55;color:#cddbcf}
++.metrics{max-width:640px}.num{text-align:right;font-variant-numeric:tabular-nums}
++.workspace.test th{font:600 11px 'DM Sans',system-ui,sans-serif;letter-spacing:0;color:#93a696}
++.three-col{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}.three-col td:first-child{white-space:normal}
++.workspace.test td{font:12px 'DM Sans',system-ui,sans-serif;font-variant-numeric:tabular-nums}.workspace.test td.strongest{font-size:14px;font-weight:600}
++.workspace.test h3{font:600 13px 'DM Sans',system-ui,sans-serif;letter-spacing:0;text-transform:none;color:#dbe8db}
++.panel.empty{padding:40px}
++.chart{position:relative;--s1:#338ced;--s2:#e76624}.chart svg{display:block;touch-action:pan-y}.chart text{fill:#93a696;font:11px 'DM Sans',system-ui,sans-serif}.chart .grid{stroke:#29382e}.chart .axis{stroke:#52675a}
++.chart polyline{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}.chart g.setup polyline{stroke:var(--s1)}.chart g.against polyline{stroke:var(--s2)}.chart circle{stroke:var(--panel);stroke-width:2}.chart g.setup circle{fill:var(--s1)}.chart g.against circle{fill:var(--s2)}
++.legend{display:flex;gap:18px;font-size:12px;color:#cddbcf;margin-bottom:6px}.key{display:inline-block;width:14px;height:2px;border-radius:1px;vertical-align:middle;margin-right:7px}.key.setup{background:var(--s1)}.key.against{background:var(--s2)}
++.tip{position:absolute;top:34px;background:#0e1711;border:1px solid #3a4f41;border-radius:6px;padding:8px 10px;font-size:12px;color:#a9baac;pointer-events:none;white-space:nowrap}.tip strong{color:#edf4ed}
++@media(max-width:1000px){.workspace.test{grid-template-columns:minmax(0,1fr)}.workspace.test .side{max-height:none}.three-col{grid-template-columns:1fr}.brand-caption{display:none}.topbar{height:auto;padding:12px 3%;flex-wrap:wrap;gap:10px;position:static}}
+diff --git a/apps/simulator/src/types.ts b/apps/simulator/src/types.ts
+index 8e54e67..b3aebc4 100644
+--- a/apps/simulator/src/types.ts
++++ b/apps/simulator/src/types.ts
+@@ -4,8 +4,8 @@ export type SimStatus = 'starting' | 'running' | 'paused' | 'finished' | 'stoppe
+ 
+ export interface RuleOverride {
+   key: string;
+-  from: number;
+-  to: number;
++  from: number | string;
++  to: number | string;
+ }
+ 
+ export interface SimState {
+@@ -128,8 +128,143 @@ export interface SimReport {
+   breaksAt: FunnelStage | null;
+ }
+ 
++export type SourceName = 'recorded' | 'candles';
++
++export interface DayOption {
++  date: string;
++  instruments: Array<{ symbol: string; ticks: number }>;
++}
++
++export interface Setting {
++  key: string;
++  value: number;
++  label: string;
++  help: string;
++  min: number;
++  max: number;
++  whole: boolean;
++}
++
++export interface SettingGroup {
++  id: string;
++  title: string;
++  /** The switch these settings depend on. */
++  needs?: string;
++  note?: string;
++  settings: Setting[];
++}
++
++/** Rule changes on top of the current rules; empty means the current rules. */
++export interface SetupChoice {
++  name: string;
++  experiments: string[];
++  overrides: Record<string, number>;
++}
++
+ export interface SimOptions {
+-  days: Array<{ date: string; instruments: Array<{ symbol: string; ticks: number }> }>;
++  /** Newest day first. */
++  recorded: { days: DayOption[]; error?: string };
++  candles: { days: DayOption[]; error?: string };
+   speeds: string[];
+   rules: Array<{ key: string; value: number }>;
++  settings: SettingGroup[];
++  experiments: Array<{ name: string; description: string }>;
++  configs: Array<SetupChoice & { description: string }>;
++  risk: {
++    capital: number;
++    riskPerTradePct: number;
++    maxPositionValuePct: number;
++    maxOpenPositions: number;
++    maxTradesPerDay: number;
++    dailyLossLimitPct: number;
++    minStopDistancePct: number;
++    maxStopDistancePct: number;
++    minRewardRisk: number;
++    maxCostToRiskR: number;
++  };
++}
++
++export interface RunTotals {
++  days: number;
++  signals: number;
++  approved: number;
++  trades: number;
++  wins: number;
++  grossPnl: number;
++  charges: number;
++  netPnl: number;
++  totalR: number;
++  maxDrawdown: number;
++}
++
++export interface TradeRow {
++  date: string;
++  symbol: string;
++  side: string;
++  setupLabel: string;
++  quantity: number;
++  entry: number;
++  exit?: number;
++  exitReason?: string;
++  entryTime?: string;
++  exitTime?: string;
++  initialStop?: number;
++  grossPnl: number;
++  charges: number;
++  netPnl: number;
++  r: number;
++}
++
++export interface RejectedRow {
++  date: string;
++  time: string;
++  symbol: string;
++  side: string;
++  setupLabel: string;
++  entry: number;
++  stopLoss: number;
++  failed: string[];
++}
++
++export interface GroupRow {
++  name: string;
++  trades: number;
++  wins: number;
++  netPnl: number;
++  r: number;
++}
++
++export interface CountRow {
++  label: string;
++  setup?: string;
++  count: number;
+ }
++
++export interface SetupAnalysis {
++  totals: RunTotals;
++  averageR: number;
++  averageWin: number;
++  averageLoss: number;
++  unfilled: number;
++  days: Array<{ date: string; trades: number; netPnl: number }>;
++  trades: TradeRow[];
++  bySetup: GroupRow[];
++  bySymbol: GroupRow[];
++  byExit: GroupRow[];
++  rejected: RejectedRow[];
++  rejectReasons: CountRow[];
++  blockers: CountRow[];
++  findings: string[];
++}
++
++export interface TestSide {
++  name: string;
++  applied: RuleOverride[];
++  analysis: SetupAnalysis;
++}
++
++export type TestState =
++  | { status: 'idle' }
++  | { status: 'running'; date?: string; done: number; total: number }
++  | { status: 'finished' | 'stopped'; days: string[]; symbols: string[]; setup: TestSide; against: TestSide }
++  | { status: 'error'; error: string };
+diff --git a/docs/user-manual.md b/docs/user-manual.md
+index 58a38ba..c10fc1b 100644
+--- a/docs/user-manual.md
++++ b/docs/user-manual.md
+@@ -423,7 +423,40 @@ npm run replay -- --instrument NSE:TCS --date 2026-12-17 --twice
+ 
+ ### Simulator: what would the system have traded?
+ 
+-The simulator replays a recorded day through the whole system (candles, indicators, signals, risk, paper fills, exits) in memory. It opens the database read-only and never contacts Kite.
++The simulator replays days through the whole system (candles, indicators, signals, risk, paper fills, exits) in memory. It opens the database read-only and never contacts Kite.
++
++#### Test a setup on screen
++
++```bash
++cd apps/backend && npm run sim                     # terminal 1
++cd apps/simulator && npm install && npm run dev    # terminal 2, then open http://127.0.0.1:5174
++```
++
++1. Pick the days and stocks.
++2. Load a setup or change switches and settings (targets, stops, volume ratios, exits and so on). An empty box keeps the current rule.
++3. Choose what to compare with (default: the current rules) and press **Run**.
++
++You get the profit after charges, net R, every trade, why trades closed, why signals were rejected, and the rules that stopped entries most. Over several days you also get a running total. A test changes nothing in `rules.ts`, in paper trading or in the database. The limits in `risk.ts` always apply and are shown for information only.
++
++**Save** keeps a setup in this browser. **Download as config file** gives a file for `configs/`; once there, `sim:compare` and the nightly comparison use it too.
++
++News is not replayed, so news settings are not on the screen. The **Watch a day** tab is the step-by-step replay with the full log.
++
++**Days without recorded ticks.** The screen has two kinds of days:
++
++| Days               | From                                         | How exact                                                                                                          |
++| ------------------ | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
++| Recorded by Aegis  | `market_ticks`, for days the app was running | Real ticks, spread and depth                                                                                       |
++| Downloaded candles | `apps/backend/data/sim-candles/*.json.gz`    | Price moves inside each minute, the spread (one price step) and depth are assumed, so real results are a bit worse |
++
++To download 1-minute candles, stop Aegis first (it needs its own Kite login), then:
++
++```bash
++npm run sim:download -- --symbol NSE:TCS --symbol NSE:INFY --days 90
++npm run sim:download      # later: the same stocks again, with the newest days
++```
++
++#### From the command line
+ 
+ ```bash
+ npm run sim                                                   # API on 127.0.0.1:3100
+@@ -533,6 +566,7 @@ Run npm commands in `apps/backend`.
+ | `npm test`                                | Unit tests only                        |
+ | `npm run replay -- ...`                   | Replay a recorded day (section 11)     |
+ | `npm run sim -- ...`                      | Simulate a recorded day (section 11)   |
++| `npm run sim:download -- ...`             | Candles for the simulator (section 11) |
+ | `npm run sim:compare -- ...`              | Compare rules over days (section 11)   |
+ | `npm run sim:nightly -- ...`              | Replay a day for every config (11)     |
+ | `npm run sim:scorecard -- ...`            | Running totals per config (11)         |

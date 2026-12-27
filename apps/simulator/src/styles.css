@@ -41,3 +41,30 @@ table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:left}th{
 .log-line.lvl-warn .l,.log-line.lvl-warn .m{color:var(--warn)}.log-line.lvl-error .l,.log-line.lvl-error .m{color:var(--bad)}.log-line.lvl-debug .m{color:#9fb0a3}
 .log-line pre{grid-column:1/-1;margin:4px 0 6px 116px;color:#b9cdb9;white-space:pre-wrap;font-size:10px}
 @media(max-width:1000px){.workspace{grid-template-columns:1fr}.side{position:static}.two-col{grid-template-columns:1fr}}
+/* Test a setup */
+.tabs{flex-wrap:nowrap}.tabs button{padding:8px 14px;font-size:12px}.brand-caption{white-space:nowrap}
+.workspace.test{grid-template-columns:minmax(320px,400px) minmax(0,1fr)}
+.workspace.test .side{display:flex;flex-direction:column;gap:0;max-height:calc(100vh - 112px)}
+.scroll{flex:1;min-height:0;overflow:auto}.controls.plain{border:0;margin:0;min-width:0}.controls.plain h2{margin:22px 0 10px}.controls.plain h2:first-child{margin-top:0}
+.segmented.wide button{flex:1}.pair{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}.pair .field{margin-bottom:8px}
+.quick{display:flex;flex-wrap:wrap;gap:6px 12px;margin:0 0 12px}button.chip{background:transparent}button.chip:hover{background:#27392c}
+.link-button:disabled{opacity:.4;cursor:default}
+.group{border-top:1px solid #29382e;padding:0}.group[open]{padding-bottom:12px}.group summary{cursor:pointer;padding:10px 0;font-size:13px;font-weight:600;color:#dbe8db}.group summary small{color:#8fa592;font-weight:400;margin-left:4px}
+.setting{display:grid;grid-template-columns:1fr 76px;gap:10px;align-items:center;padding:6px 0;font-size:12px;color:#cddbcf}.setting input{width:100%;text-align:right;font-family:var(--mono)}.setting input[aria-invalid=true]{border-color:var(--bad)}.setting.changed input{border-color:var(--warn);color:#f1d09a}
+.setting small,.switch small{display:block;color:#8a9c8f;font-size:11px;line-height:1.4;margin-top:1px;font-weight:400}
+.switch{display:grid;grid-template-columns:16px 1fr;gap:9px;padding:6px 0;font-size:12px;color:#cddbcf;cursor:pointer}.switch input{accent-color:var(--accent);margin:2px 0 0}
+.field-error{font-size:12px;color:var(--warn);margin:4px 0 8px;line-height:1.45}
+.limits{margin:0;font-size:12px}.limits div{display:flex;justify-content:space-between;padding:4px 0}.limits dt{color:#93a696}.limits dd{margin:0;color:#dbe8db}
+.run-bar{display:flex;align-items:center;gap:14px;padding:12px 20px;border-top:1px solid var(--line);background:#18241c}.run-bar .subcopy{margin:0}
+.findings{margin:0 0 6px;padding-left:18px;font-size:13px;line-height:1.55;color:#cddbcf}
+.metrics{max-width:640px}.num{text-align:right;font-variant-numeric:tabular-nums}
+.workspace.test th{font:600 11px 'DM Sans',system-ui,sans-serif;letter-spacing:0;color:#93a696}
+.three-col{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}.three-col td:first-child{white-space:normal}
+.workspace.test td{font:12px 'DM Sans',system-ui,sans-serif;font-variant-numeric:tabular-nums}.workspace.test td.strongest{font-size:14px;font-weight:600}
+.workspace.test h3{font:600 13px 'DM Sans',system-ui,sans-serif;letter-spacing:0;text-transform:none;color:#dbe8db}
+.panel.empty{padding:40px}
+.chart{position:relative;--s1:#338ced;--s2:#e76624}.chart svg{display:block;touch-action:pan-y}.chart text{fill:#93a696;font:11px 'DM Sans',system-ui,sans-serif}.chart .grid{stroke:#29382e}.chart .axis{stroke:#52675a}
+.chart polyline{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}.chart g.setup polyline{stroke:var(--s1)}.chart g.against polyline{stroke:var(--s2)}.chart circle{stroke:var(--panel);stroke-width:2}.chart g.setup circle{fill:var(--s1)}.chart g.against circle{fill:var(--s2)}
+.legend{display:flex;gap:18px;font-size:12px;color:#cddbcf;margin-bottom:6px}.key{display:inline-block;width:14px;height:2px;border-radius:1px;vertical-align:middle;margin-right:7px}.key.setup{background:var(--s1)}.key.against{background:var(--s2)}
+.tip{position:absolute;top:34px;background:#0e1711;border:1px solid #3a4f41;border-radius:6px;padding:8px 10px;font-size:12px;color:#a9baac;pointer-events:none;white-space:nowrap}.tip strong{color:#edf4ed}
+@media(max-width:1000px){.workspace.test{grid-template-columns:minmax(0,1fr)}.workspace.test .side{max-height:none}.three-col{grid-template-columns:1fr}.brand-caption{display:none}.topbar{height:auto;padding:12px 3%;flex-wrap:wrap;gap:10px;position:static}}

@@ -5,7 +5,7 @@ import {
   marketProtectionValue,
   type ExecutionConfig,
 } from '../config/execution';
-import { rules } from '../config/rules';
+import { rules, type RulesConfig } from '../config/rules';
 import type { AppLogger } from '../logger/appLogger';
 import { istDate } from '../clock/ist';
 import type { CostRates } from '../config/costs';
@@ -70,6 +70,8 @@ export interface ExecutorDeps {
   logger: AppLogger;
   newId: () => string;
   config?: ExecutionConfig;
+  /** Exit rules (targets, trailing); defaults to config/rules.ts. */
+  rulesConfig?: RulesConfig;
   recovery?: OpenPositionReader;
   tagStore?: SignalTagStore;
 }
@@ -115,6 +117,7 @@ const matchesStop = (tag: string, signalId: string) =>
  */
 export class Executor {
   private readonly config: ExecutionConfig;
+  private readonly rules: RulesConfig;
   private readonly marketProtection: number;
   private readonly positions = new Map<string, Managed>();
   private readonly signalIds = new Map<string, string>();
@@ -132,6 +135,7 @@ export class Executor {
 
   constructor(private readonly deps: ExecutorDeps) {
     this.config = deps.config ?? executionConfig;
+    this.rules = deps.rulesConfig ?? rules;
     this.marketProtection = marketProtectionValue(this.config.marketProtection);
   }
 
@@ -376,7 +380,7 @@ export class Executor {
     const recent = [
       ...(this.recent.get(snapshot.symbol) ?? []),
       snapshot,
-    ].slice(-rules.manage.trailCandles);
+    ].slice(-this.rules.manage.trailCandles);
     this.recent.set(snapshot.symbol, recent);
     for (const managed of this.positions.values()) {
       if (managed.ctx.symbol !== snapshot.symbol || !isOpen(managed.ctx))
@@ -430,7 +434,7 @@ export class Executor {
   /** Runs the machine, publishes lifecycle events, queues the broker actions. */
   private apply(managed: Managed, event: PositionEvent): void {
     const before = managed.ctx;
-    const { ctx, actions } = step(before, event);
+    const { ctx, actions } = step(before, event, this.rules);
     managed.ctx = ctx;
     if (actions.length > 0 || before.state !== ctx.state) {
       this.deps.logger.debug('Position machine step', {

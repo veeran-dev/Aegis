@@ -91,6 +91,7 @@ Edit `.env`. Never commit it (it is git-ignored) and never share it.
 | `MARKET_DATA_STALE_SECONDS`       | A symbol with no tick for this long is marked stale (default 60)                                                                                                                                                        |
 | `TRADING_ENABLED`                 | `true` turns the trading pipeline on. Default `false`: the app then only records data                                                                                                                                   |
 | `TRADING_MODE`                    | `paper` (default). Anything else is refused                                                                                                                                                                             |
+| `PRACTICE_MODE`                   | `on` also takes the simple practice trades (section 11). Default `off`; paper only                                                                                                                                      |
 | `ANTHROPIC_API_KEY`               | Optional. Enables news scoring                                                                                                                                                                                          |
 | `ANTHROPIC_MODEL`                 | Optional. Overrides the default `claude-haiku-4-5`                                                                                                                                                                      |
 | `LOG_LEVEL`                       | `debug`, `info`, `warn` or `error`                                                                                                                                                                                      |
@@ -138,22 +139,30 @@ Invalid or missing files prevent the enabled pipeline from starting.
   as `BANK` counts as a separate sector and the scanner warns. Each day the
   scanner's sector cap and the signal engine's same-sector filter (F6) use the
   universe file's industries with these overrides on top. A pick with no
-  sector anywhere still passes F6, and the day start logs it.
+  sector anywhere can only trade while nothing else is open, and the day start
+  logs it.
 - `groups.json` (optional) maps `NSE:SYMBOL` to a business group, for example
   `{"NSE:ADANIENT":"ADANI"}`. Stocks of one group move together on group news
-  even across sectors, so the scanner picks at most `maxPerGroup` of them. The
+  even across sectors, so the scanner picks at most `maxPerGroup` of them and
+  only one can be open or waiting to fill at a time. The
   shipped file lists the Adani group's Nifty 100 stocks.
 - `events.json` is an array such as
-  `[{"name":"RBI policy","at":"2026-12-17T10:00:00+05:30","scope":"ALL"}]`.
-  Enter RBI MPC and Union Budget dates from official calendars, and watchlist
-  results dates from the NSE calendar. Use the `+05:30` offset. `ALL` (also the
-  default when scope is omitted) pauses all symbols; `NSE:SYMBOL` pauses only
-  that symbol. G7 applies in the 15 minutes up to and including the event.
-- `asm-gsm.json` contains, for example,
-  `{"asOf":"2026-12-17","symbols":["NSE:EXAMPLE"]}`. Refresh it from the
-  official NSE ASM/GSM surveillance lists each morning; `asOf` is the IST date
-  of the list. The shipped empty list and old date are placeholders, not a
-  statement that no securities are restricted.
+  `[{"name":"RBI policy","at":"2027-02-05T10:00:00+05:30","scope":"ALL"}]`.
+  Use the `+05:30` offset. `ALL` (also the default when scope is omitted)
+  pauses all symbols; `NSE:SYMBOL` pauses only that symbol. G7 blocks new
+  entries in the 15 minutes up to and including the event, not after it.
+  - Checked on 2026-12-24. It holds the last RBI policy date of 2026-27, from
+    the [RBI schedule](https://www.rbi.org.in/Scripts/BS_PressReleaseDisplay.aspx?prid=62422);
+    the schedule gives no time, 10:00 is RBI's usual one.
+  - **Add yourself:** the Union Budget (usually 1 February, 11:00) once
+    Parliament's dates are official, and the 2027-28 RBI dates, which RBI
+    publishes around the end of March.
+- `asm-gsm.json` holds the stocks under NSE surveillance (GSM, long-term and
+  short-term ASM); the risk manager rejects them. The list changes almost
+  daily, so refresh it **each morning before starting Aegis**, which reads it
+  once at start: `npm run refdata:surveillance`. It downloads NSE's daily
+  surveillance file; `asOf` is the date of that file, published in the evening
+  for the next session. If the download fails, the old list stays.
 
 - `ind_nifty100list.csv` is NSE's **Nifty 100 constituents file**, used by the
   stock scanner (section 5.5). Download it from niftyindices.com (Indices →
@@ -180,6 +189,7 @@ complete exchange calendar.
 2. Start the backend:
    ```bash
    cd apps/backend
+   npm run refdata:surveillance             # latest ASM/GSM list
    npm run build && npm run start:prod      # or: npm run start:dev
    ```
    It listens on `http://127.0.0.1:3000`.
@@ -224,16 +234,16 @@ running starts the new day by itself once the feed connects.
 Each morning the scanner searches a **universe** and picks the day's stocks.
 Settings are in `src/config/scanner.ts`:
 
-| Setting        | Default                                           | Meaning                                                                                                                                              |
-| -------------- | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `universe`     | `NIFTY100`                                        | `NIFTY100` (from `data-ref/ind_nifty100list.csv`) or `FNO` (stocks with futures, from the Kite instrument list; trading is still cash intraday only) |
-| `topN`         | 20                                                | Stocks picked per day                                                                                                                                |
-| `maxPerSector` | 3                                                 | At most this many picks per sector                                                                                                                   |
-| `maxPerGroup`  | 2                                                 | At most this many picks per business group (`data-ref/groups.json`)                                                                                  |
-| `preOpenAt`    | 09:12                                             | When pre-open prices are read                                                                                                                        |
-| `filters`      | price ≥ ₹100, average range ≥ 1%, gap ≤ 5%, and the cost checks below| Hard filters                                                                                                                                         |
-| `weights`      | rel. volume 0.35, gap 0.25, range 0.20, news 0.20 | Ranking score                                                                                                                                        |
-| `enabled`      | true                                              | `false` trades `MARKET_DATA_WATCHLIST` every day                                                                                                     |
+| Setting        | Default                                                               | Meaning                                                                                                                                              |
+| -------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `universe`     | `NIFTY100`                                                            | `NIFTY100` (from `data-ref/ind_nifty100list.csv`) or `FNO` (stocks with futures, from the Kite instrument list; trading is still cash intraday only) |
+| `topN`         | 20                                                                    | Stocks picked per day                                                                                                                                |
+| `maxPerSector` | 3                                                                     | At most this many picks per sector                                                                                                                   |
+| `maxPerGroup`  | 2                                                                     | At most this many picks per business group (`data-ref/groups.json`)                                                                                  |
+| `preOpenAt`    | 09:12                                                                 | When pre-open prices are read                                                                                                                        |
+| `filters`      | price ≥ ₹100, average range ≥ 1%, gap ≤ 5%, and the cost checks below | Hard filters                                                                                                                                         |
+| `weights`      | rel. volume 0.35, gap 0.25, range 0.20, news 0.20                     | Ranking score                                                                                                                                        |
+| `enabled`      | true                                                                  | `false` trades `MARKET_DATA_WATCHLIST` every day                                                                                                     |
 
 1. **Pre-market** (at day start): daily candles for the universe are refreshed
    (only missing days; the first day takes about a minute). Stocks in ASM/GSM,
@@ -381,7 +391,13 @@ Rules are checked top to bottom on every closed 5m candle; any layer can stop th
 | 5 Stop          | Where is the stop?                  | Structure stop, bounded by ATR                                                      |
 | 6 Target        | Where is the profit?                | Next level or 2R; T1 takes half and moves the stop to breakeven plus costs          |
 
-Then the **Risk Manager** runs its own checks (daily loss, max trades, max open positions, one position per symbol, loss streak, time window, stop on the correct side and within distance limits, reward:risk, price sanity versus the last price, spread, circuit proximity, ASM/GSM, adverse high-impact news, signal freshness, cooldown, feed health) and sizes the position so that the stop-out loss equals the risk per trade, capped by position value and margin. Every check is logged with the reason.
+Then the **Risk Manager** runs its own checks (daily loss, max trades, max open positions, one position per symbol, loss streak, time window, stop on the correct side and within distance limits, reward:risk, price sanity versus the last price, spread, circuit proximity, ASM/GSM, adverse high-impact news, signal freshness, cooldown, feed health) and sizes the position so that the stop-out loss equals the risk per trade, capped by position value, margin and the capital still free. Every check is logged with the reason.
+
+It also protects the portfolio as a whole. Open positions and entries waiting to fill both count:
+
+- **Capital left** (`CAPITAL_AVAILABLE`): a trade is sized from your capital less today's loss and the full value of the other trades. Leverage and today's profit are not used.
+- **Related stocks** (`SECTOR_LIMIT`): one position per sector and per business group. A stock with an unknown sector cannot join another position.
+- **All stops together** (`TOTAL_OPEN_RISK`): today's realized loss plus the loss if every stop is hit must stay within `dailyLossLimitPct`. Charges, and prices jumping past a stop, come on top.
 
 **Execution then manages the trade** (priority order): protective stop at the broker → 15:15 square-off → kill switch → T1 partial and breakeven → T2 → exit if a 5m candle closes beyond VWAP against the trade → time stop → adverse high-impact news.
 
@@ -423,7 +439,40 @@ npm run replay -- --instrument NSE:TCS --date 2026-12-17 --twice
 
 ### Simulator: what would the system have traded?
 
-The simulator replays a recorded day through the whole system (candles, indicators, signals, risk, paper fills, exits) in memory. It opens the database read-only and never contacts Kite.
+The simulator replays days through the whole system (candles, indicators, signals, risk, paper fills, exits) in memory. It opens the database read-only and never contacts Kite.
+
+#### Test a setup on screen
+
+```bash
+cd apps/backend && npm run sim                     # terminal 1
+cd apps/simulator && npm install && npm run dev    # terminal 2, then open http://127.0.0.1:5174
+```
+
+1. Pick the days and stocks.
+2. Load a setup or change switches and settings (targets, stops, volume ratios, exits and so on). An empty box keeps the current rule.
+3. Choose what to compare with (default: the current rules) and press **Run**.
+
+You get the profit after charges, net R, every trade, why trades closed, why signals were rejected, and the rules that stopped entries most. Over several days you also get a running total. A test changes nothing in `rules.ts`, in paper trading or in the database. The limits in `risk.ts` always apply and are shown for information only.
+
+**Save** keeps a setup in this browser. **Download as config file** gives a file for `configs/`; once there, `sim:compare` and the nightly comparison use it too.
+
+News is not replayed, so news settings are not on the screen. The **Watch a day** tab is the step-by-step replay with the full log.
+
+**Days without recorded ticks.** The screen has two kinds of days:
+
+| Days               | From                                         | How exact                                                                                                          |
+| ------------------ | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Recorded by Aegis  | `market_ticks`, for days the app was running | Real ticks, spread and depth                                                                                       |
+| Downloaded candles | `apps/backend/data/sim-candles/*.json.gz`    | Price moves inside each minute, the spread (one price step) and depth are assumed, so real results are a bit worse |
+
+To download 1-minute candles, stop Aegis first (it needs its own Kite login), then:
+
+```bash
+npm run sim:download -- --symbol NSE:TCS --symbol NSE:INFY --days 90
+npm run sim:download      # later: the same stocks again, with the newest days
+```
+
+#### From the command line
 
 ```bash
 npm run sim                                                   # API on 127.0.0.1:3100
@@ -479,9 +528,20 @@ WHERE mode = 'paper' AND r->>'id' = 'SCORE_SHADOW'
 ORDER BY ts DESC LIMIT 50;
 ```
 
+### Practice mode
+
+The rule set trades very rarely. Practice mode adds two simple entries (a gap that keeps going, and a break of the first 30 minutes' range, both with Nifty) so there are paper trades to watch. Expect it to **lose a little on paper**: in a replay of 24 September to 23 December 2026 with 10 stocks it made 82 trades on 49 of 61 days, half of them winners, for ₹905 before and −₹3,336 after charges.
+
+- **On:** set `PRACTICE_MODE=on` in `apps/backend/.env` and restart. **Off:** `PRACTICE_MODE=off` and restart.
+- It works only with `TRADING_MODE=paper`; with any other mode the app refuses to start.
+- All gates and `risk.ts` limits apply. Its trades appear as `PRACTICE_GAP` and `PRACTICE_ORB`, so filter the analytics by setup to keep them apart from the rule set's own trades.
+- Replay it on recorded days with `npm run sim:compare -- --config practice`. The baseline there is always the rule set without practice.
+
+Do not use these entries with real money unless they show a net profit over at least 250 trades. The exact rules are in `docs/rules.md` section 6.5.
+
 ### Rule configurations (configs/\*.json)
 
-A configuration is a file in `apps/backend/configs/`: a name, a description, experiments and numeric overrides. It changes nothing live, and `risk.ts` can never be overridden. Five ship with the code:
+A configuration is a file in `apps/backend/configs/`: a name, a description, experiments and numeric overrides. It changes nothing live, and `risk.ts` can never be overridden. Six ship with the code:
 
 | Config               | Tests                                                                                                |
 | -------------------- | ---------------------------------------------------------------------------------------------------- |
@@ -490,6 +550,7 @@ A configuration is a file in `apps/backend/configs/`: a name, a description, exp
 | `orb-lite`           | `orbLite` + `sidewaysAllSetups` (compare with `sideways-breakouts` to see what ORB-lite itself adds) |
 | `combined`           | the three above                                                                                      |
 | `scoring`            | `scoring` alone                                                                                      |
+| `practice`           | `practice` alone: what `PRACTICE_MODE=on` trades                                                     |
 
 ```bash
 npm run sim:compare -- --all-configs --date 2026-12-23
@@ -533,11 +594,15 @@ Run npm commands in `apps/backend`.
 | `npm test`                                | Unit tests only                        |
 | `npm run replay -- ...`                   | Replay a recorded day (section 11)     |
 | `npm run sim -- ...`                      | Simulate a recorded day (section 11)   |
+| `npm run sim:download -- ...`             | Candles for the simulator (section 11) |
 | `npm run sim:compare -- ...`              | Compare rules over days (section 11)   |
 | `npm run sim:nightly -- ...`              | Replay a day for every config (11)     |
 | `npm run sim:scorecard -- ...`            | Running totals per config (11)         |
 | `npm run scanner:scorecard -- ...`        | Check the scanner's picks (5.5)        |
 | `npm run news:eval`                       | Measure news-scoring accuracy          |
+| `npm run refdata:surveillance`            | Refresh the ASM/GSM list (section 4)   |
+| `npm run research:in-play`                | Test plan 1, stop Aegis first          |
+| `npm run research:slippage`               | Test plan 2, reads recorded ticks      |
 
 | Endpoint                                                 | Purpose                                                |
 | -------------------------------------------------------- | ------------------------------------------------------ | --------- | ------- | -------------- |
@@ -561,7 +626,7 @@ Key database tables: `market_ticks`, `candles`, `indicator_snapshots`, `levels_d
 | Trading day fails with `column "short_id" does not exist` | Apply pending migrations with `npm run migrate` from `apps/backend`; migration 008 adds the persisted broker-tag mapping. The next feed connection retries day startup. A restart loses the in-memory paper order book                                                                                                                                                                                                                                       |
 | "History load failed" for a symbol                        | The log and alert include Kite's error message and error type when supplied. Check the historical data subscription, session and connection; do not assume the symbol is invalid                                                                                                                                                                                                                                                                             |
 | "Announcement fetch failed"                               | NSE polling failed, not trading startup or the LLM call. With the default RSS source the reason starts `NSE announcements RSS`; with `NSE_API`, `NSE session request` (homepage cookie) or `NSE announcements request` (API). Each times out after `newsConfig.fetchTimeoutMs` (15 seconds) and retries on the next 150-second poll. After 3 failures in a row a "News feed down" alert is raised. Missing news does not mean no adverse announcements exist |
-| ASM/GSM `asOf 1970-01-01` or no ALL-scope event warning   | Reference data still contains placeholders. Maintain `data-ref/asm-gsm.json` from official surveillance lists and `data-ref/events.json` from verified calendars; do not invent dates or events just to silence warnings                                                                                                                                                                                                                                     |
+| ASM/GSM `asOf 1970-01-01` or no ALL-scope event warning   | The surveillance list is old: run `npm run refdata:surveillance` and restart. The event warning is normal when none is near; maintain `data-ref/events.json` from verified calendars; do not invent dates or events just to silence warnings                                                                                                                                                                                                                 |
 | Kite stream heartbeat timed out                           | No WebSocket message arrived for over 30 seconds. The stream reconnects automatically; check the connection and market-data status if it repeats. This is separate from database migration failures                                                                                                                                                                                                                                                          |
 | Backend fails at start with "Invalid environment"         | A required variable is missing or invalid (for example `DATABASE_URL`). The message names the variable, never its value                                                                                                                                                                                                                                                                                                                                      |
 | "Only TRADING_MODE=paper is supported"                    | You set another mode. Use `paper`                                                                                                                                                                                                                                                                                                                                                                                                                            |

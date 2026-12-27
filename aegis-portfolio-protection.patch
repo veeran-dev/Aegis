@@ -1,0 +1,1023 @@
+diff --git a/apps/backend/src/analytics/ruleGlossary.ts b/apps/backend/src/analytics/ruleGlossary.ts
+index e4f2be9..75ca005 100644
+--- a/apps/backend/src/analytics/ruleGlossary.ts
++++ b/apps/backend/src/analytics/ruleGlossary.ts
+@@ -87,7 +87,8 @@ export const RULE_LABELS: Readonly<Record<string, string>> = {
+   MAX_TRADES_DAY: 'Daily trade limit reached',
+   MAX_OPEN_POSITIONS: 'Too many open positions',
+   ONE_POSITION_PER_SYMBOL: 'Already in a position in this stock',
+-  SECTOR_LIMIT: 'Another stock in this sector is open or waiting to fill',
++  SECTOR_LIMIT:
++    'A related stock is open or waiting to fill (same sector or group)',
+   COOLDOWN: 'Cooling down after a stop-out',
+   ASM_GSM: 'Stock is on the ASM/GSM surveillance list',
+   HIGH_IMPACT_NEWS: 'High-impact news on this stock',
+@@ -98,6 +99,8 @@ export const RULE_LABELS: Readonly<Record<string, string>> = {
+   QTY_POSITIVE: 'Position size rounds to zero',
+   MAX_POSITION_VALUE: 'Position value over the limit',
+   MARGIN_AVAILABLE: 'Not enough margin',
++  CAPITAL_AVAILABLE: 'No capital left after the other trades',
++  TOTAL_OPEN_RISK: 'All stops together would break the daily loss limit',
+   COST_TO_RISK: 'Costs too high for the risk',
+   PRICE_SANITY: 'Price looks wrong',
+   SPREAD_CHECK: 'Bid-ask spread too wide',
+diff --git a/apps/backend/src/orchestrator/tradingSystem.spec.ts b/apps/backend/src/orchestrator/tradingSystem.spec.ts
+index 494ffcc..fa779d5 100644
+--- a/apps/backend/src/orchestrator/tradingSystem.spec.ts
++++ b/apps/backend/src/orchestrator/tradingSystem.spec.ts
+@@ -594,12 +594,32 @@ describe('startDay stock selection', () => {
+     const warning = logger.lines.find(
+       (l) =>
+         l.message ===
+-        'Picks without a sector: the same-sector filter skips them',
++        'Picks without a sector can only trade while nothing else is open',
+     );
+     expect(system.picks).toContain('NSE:LT');
+     expect(warning?.fields?.symbols).toEqual(['NSE:LT']);
+   });
+ 
++  it('takes sectors from the universe when the scanner is off', async () => {
++    const { system, logger } = dayHarness('08:50:00', {
++      universe: universe(),
++      scannerConfig: { ...scannerConfig, enabled: false },
++      referenceData: {
++        sectors: {},
++        groups: {},
++        events: [],
++        asmGsm: { asOf: '2026-12-16', symbols: [] },
++      },
++    });
++
++    await system.startDay();
++
++    expect(system.picks.length).toBeGreaterThan(0);
++    expect(
++      logger.lines.filter((l) => l.message.startsWith('Picks without')),
++    ).toEqual([]);
++  });
++
+   it('re-picks at 09:12 with the pre-open gap and switches the feed', async () => {
+     const held: { candles?: MemoryCandleRepository } = {};
+     const { clock, system, subscriptions, candles } = dayHarness(
+diff --git a/apps/backend/src/orchestrator/tradingSystem.ts b/apps/backend/src/orchestrator/tradingSystem.ts
+index 7dcb30f..80bdf8a 100644
+--- a/apps/backend/src/orchestrator/tradingSystem.ts
++++ b/apps/backend/src/orchestrator/tradingSystem.ts
+@@ -278,6 +278,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+       asmGsm: referenceData.asmGsm.symbols,
+     }),
+     sectorOf: (symbol) => daySectors.sectorOf(symbol),
++    groupOf: (symbol) => referenceData.groups[symbol],
+     store: deps.dailyStateStore,
+     logger,
+   });
+@@ -324,11 +325,26 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+     return [...deps.watchlist];
+   };
+ 
++  /** The universe's sectors for watchlist stocks, which the scanner did not pick. */
++  const loadSectors = async (): Promise<void> => {
++    if (!deps.universe) return;
++    try {
++      daySectors.setUniverse((await deps.universe.load()).sectors);
++    } catch (error) {
++      logger.warn('Universe sectors unavailable', {
++        reason: error instanceof Error ? error.message : String(error),
++      });
++    }
++  };
++
+   /** Today's picks: saved ones after a restart, else a fresh scan, else the watchlist. */
+   const choosePicks = async (
+     previousTradingDay: string | undefined,
+   ): Promise<string[]> => {
+-    if (!scanner.enabled) return fallback('scanner disabled');
++    if (!scanner.enabled) {
++      await loadSectors();
++      return fallback('scanner disabled');
++    }
+     if (!deps.universe) return fallback('no stock universe configured');
+     const today = istDate(clock.now());
+     try {
+@@ -457,9 +473,12 @@ export function createTradingSystem(deps: TradingSystemDeps) {
+     newsMapper.add(eligible);
+     const noSector = eligible.filter((s) => !daySectors.sectorOf(s));
+     if (noSector.length > 0) {
+-      logger.warn('Picks without a sector: the same-sector filter skips them', {
+-        symbols: noSector,
+-      });
++      logger.warn(
++        'Picks without a sector can only trade while nothing else is open',
++        {
++          symbols: noSector,
++        },
++      );
+     }
+     // The engine must subscribe before levels.run emits `levels.ready`
+     // (the bus does not replay events); risk and the executor already are.
+diff --git a/apps/backend/src/risk-manager/accountTracker.ts b/apps/backend/src/risk-manager/accountTracker.ts
+index 481a2e2..2ac765a 100644
+--- a/apps/backend/src/risk-manager/accountTracker.ts
++++ b/apps/backend/src/risk-manager/accountTracker.ts
+@@ -1,6 +1,6 @@
+ import type { NewsScore } from '../types/news';
+ import type { Position } from '../types/order';
+-import type { AccountState } from '../types/risk';
++import type { AccountState, PendingEntry } from '../types/risk';
+ import type { DailyState, NewsFlag } from './ports';
+ 
+ const MAX_NEWS_FLAGS = 200;
+@@ -13,10 +13,7 @@ const MINUTE_MS = 60_000;
+  */
+ export class AccountTracker {
+   private readonly positions = new Map<string, Position>();
+-  private readonly pending = new Map<
+-    string,
+-    { symbol: string; expiresAt: Date }
+-  >();
++  private readonly pending = new Map<string, PendingEntry>();
+   private readonly lastStopOutAt: Record<string, Date> = {};
+   private news: NewsFlag[] = [];
+   private realizedPnl = 0;
+@@ -70,8 +67,8 @@ export class AccountTracker {
+     return known;
+   }
+ 
+-  reserve(signalId: string, symbol: string, expiresAt: Date): void {
+-    this.pending.set(signalId, { symbol, expiresAt });
++  reserve(entry: PendingEntry): void {
++    this.pending.set(entry.signalId, entry);
+   }
+ 
+   release(signalId: string): boolean {
+@@ -110,11 +107,7 @@ export class AccountTracker {
+       realizedPnl: this.realizedPnl,
+       unrealizedPnl: this.unrealizedPnl,
+       openPositions: [...this.positions.values()],
+-      pending: [...this.pending.entries()].map(([signalId, entry]) => ({
+-        signalId,
+-        symbol: entry.symbol,
+-        expiresAt: entry.expiresAt,
+-      })),
++      pending: [...this.pending.values()],
+       tradesToday: this.tradesToday,
+       lossesInARow: this.lossesInARow,
+       killSwitch: this.killSwitch,
+diff --git a/apps/backend/src/risk-manager/checks.spec.ts b/apps/backend/src/risk-manager/checks.spec.ts
+index 54f64ab..09a554f 100644
+--- a/apps/backend/src/risk-manager/checks.spec.ts
++++ b/apps/backend/src/risk-manager/checks.spec.ts
+@@ -7,7 +7,7 @@ import {
+   istTime,
+ } from '../../test/factories/risk';
+ import type { Position } from '../types/order';
+-import type { AccountState } from '../types/risk';
++import type { AccountState, PendingEntry } from '../types/risk';
+ import type { Signal } from '../types/signal';
+ import {
+   RISK_CHECKS,
+@@ -66,6 +66,16 @@ const passes = (check: RiskCheck, parts?: Parameters<typeof input>[0]) =>
+ const open = (symbol: string, id = symbol): Position =>
+   ({ id, symbol, signalId: `s-${id}` } as Position);
+ 
++const waiting = (symbol: string): PendingEntry => ({
++  signalId: 'p',
++  symbol,
++  side: 'BUY',
++  quantity: 10,
++  entry: 100,
++  stopLoss: 99,
++  expiresAt: istTime('10:35:00'),
++});
++
+ describe('risk checks (baseline)', () => {
+   it('a healthy BUY signal passes every check', () => {
+     const results = RISK_CHECKS.map((check) => check(input()));
+@@ -124,9 +134,8 @@ describe('MAX_TRADES_DAY / MAX_OPEN_POSITIONS / ONE_POSITION_PER_SYMBOL', () =>
+     'MAX_TRADES_DAY: %s trades + %s pending -> passed=%s',
+     (tradesToday, pending, expected) => {
+       const pendingEntries = Array.from({ length: pending }, (_, i) => ({
++        ...waiting(`NSE:P${i}`),
+         signalId: `p${i}`,
+-        symbol: `NSE:P${i}`,
+-        expiresAt: istTime('10:35:00'),
+       }));
+ 
+       expect(
+@@ -150,9 +159,7 @@ describe('MAX_TRADES_DAY / MAX_OPEN_POSITIONS / ONE_POSITION_PER_SYMBOL', () =>
+       passes(maxOpenPositions, {
+         account: {
+           openPositions: [open('NSE:A')],
+-          pending: [
+-            { signalId: 'p', symbol: 'NSE:B', expiresAt: istTime('10:35:00') },
+-          ],
++          pending: [waiting('NSE:B')],
+         },
+       }),
+     ).toBe(false);
+@@ -161,7 +168,11 @@ describe('MAX_TRADES_DAY / MAX_OPEN_POSITIONS / ONE_POSITION_PER_SYMBOL', () =>
+   it('SECTOR_LIMIT rejects while another stock of the sector is open or pending', () => {
+     expect(passes(oneSectorPosition)).toBe(true);
+     expect(
+-      passes(oneSectorPosition, { market: { sectorHeldBy: 'NSE:INFY' } }),
++      passes(oneSectorPosition, {
++        market: {
++          relatedHolding: { symbol: 'NSE:INFY', reason: 'same sector (IT)' },
++        },
++      }),
+     ).toBe(false);
+   });
+ 
+@@ -174,13 +185,7 @@ describe('MAX_TRADES_DAY / MAX_OPEN_POSITIONS / ONE_POSITION_PER_SYMBOL', () =>
+     expect(
+       passes(onePositionPerSymbol, {
+         account: {
+-          pending: [
+-            {
+-              signalId: 'p',
+-              symbol: 'NSE:TCS',
+-              expiresAt: istTime('10:35:00'),
+-            },
+-          ],
++          pending: [waiting('NSE:TCS')],
+         },
+       }),
+     ).toBe(false);
+diff --git a/apps/backend/src/risk-manager/checks.ts b/apps/backend/src/risk-manager/checks.ts
+index db95c20..afc9baf 100644
+--- a/apps/backend/src/risk-manager/checks.ts
++++ b/apps/backend/src/risk-manager/checks.ts
+@@ -5,6 +5,7 @@ import { MissingCostRatesError, ratesFor } from '../shared/charges';
+ import { costToRiskOf } from '../shared/tradeCost';
+ import type { AccountState, RiskCheckResult } from '../types/risk';
+ import type { Signal } from '../types/signal';
++import { capitalLeft, lossIfAllStopsHit } from './portfolio';
+ import type { MarketView } from './ports';
+ import type { SizeBreakdown } from './sizer';
+ 
+@@ -82,17 +83,18 @@ export const onePositionPerSymbol: RiskCheck = ({ signal, account }) => {
+ };
+ 
+ /**
+- * One bet per sector (F6), counting approved entries that have not filled yet.
++ * One bet per sector (F6) and per business group, counting approved entries
++ * that have not filled yet. An unknown sector counts as related.
+  * The signal engine applies F6 when it evaluates; two signals from the same
+  * candle are only seen one after the other here.
+  */
+ export const oneSectorPosition: RiskCheck = ({ market }) =>
+   result(
+     'SECTOR_LIMIT',
+-    market.sectorHeldBy === undefined,
+-    market.sectorHeldBy
+-      ? `${market.sectorHeldBy} is open or pending in the same sector`
+-      : 'no other position in the sector',
++    market.relatedHolding === undefined,
++    market.relatedHolding
++      ? `${market.relatedHolding.symbol} is open or pending: ${market.relatedHolding.reason}`
++      : 'no related position',
+   );
+ 
+ export const lossStreak: RiskCheck = ({ account, cfg }) =>
+@@ -206,6 +208,32 @@ export const marginAvailable: RiskCheck = ({ account, size }) =>
+     `available margin ${account.availableMargin} allows ${size.byMargin} shares`,
+   );
+ 
++/** Only money not already used by other trades may be spent. */
++export const capitalAvailable: RiskCheck = ({ account, size }) =>
++  result(
++    'CAPITAL_AVAILABLE',
++    size.byCapital >= 1,
++    `₹${capitalLeft(account).toFixed(2)} not yet used allows ${
++      size.byCapital
++    } shares`,
++  );
++
++/**
++ * If every open and pending trade and this one were stopped out, the day must
++ * still end within the daily loss limit.
++ */
++export const totalOpenRisk: RiskCheck = ({ account, cfg, size }) => {
++  const limit = account.capital * cfg.dailyLossLimitPct;
++  const worst = lossIfAllStopsHit(account) + size.quantity * size.riskPerShare;
++  return result(
++    'TOTAL_OPEN_RISK',
++    worst <= limit + EPSILON,
++    `₹${worst.toFixed(2)} lost if all stops are hit, limit ₹${limit.toFixed(
++      2,
++    )}`,
++  );
++};
++
+ export const priceSanity: RiskCheck = ({ signal, market, cfg }) => {
+   const ltp = market.quote?.ltp;
+   if (ltp === undefined || !(ltp > 0)) {
+@@ -355,6 +383,8 @@ export const RISK_CHECKS: readonly RiskCheck[] = [
+   riskPerTrade,
+   maxPositionValue,
+   marginAvailable,
++  capitalAvailable,
++  totalOpenRisk,
+   priceSanity,
+   spreadCheck,
+   depthCheck,
+diff --git a/apps/backend/src/risk-manager/decide.ts b/apps/backend/src/risk-manager/decide.ts
+index e4eb905..e7618b9 100644
+--- a/apps/backend/src/risk-manager/decide.ts
++++ b/apps/backend/src/risk-manager/decide.ts
+@@ -24,7 +24,7 @@ export function decideRisk(
+   checks.push({
+     id: 'QTY_POSITIVE',
+     passed: size.quantity > 0,
+-    detail: `quantity ${size.quantity} (risk ${size.byRisk}, value ${size.byValue}, margin ${size.byMargin})`,
++    detail: `quantity ${size.quantity} (risk ${size.byRisk}, value ${size.byValue}, margin ${size.byMargin}, capital left ${size.byCapital})`,
+   });
+   const approved = checks.every((check) => check.passed);
+   return {
+diff --git a/apps/backend/src/risk-manager/portfolio.spec.ts b/apps/backend/src/risk-manager/portfolio.spec.ts
+new file mode 100644
+index 0000000..9c3955b
+--- /dev/null
++++ b/apps/backend/src/risk-manager/portfolio.spec.ts
+@@ -0,0 +1,132 @@
++import { riskConfig } from '../config/risk';
++import { riskAccount, riskMarket, riskSignal } from '../../test/factories/risk';
++import type { Position } from '../types/order';
++import type { AccountState } from '../types/risk';
++import { capitalAvailable, totalOpenRisk } from './checks';
++import { capitalLeft, lossIfAllStopsHit, riskToStop } from './portfolio';
++import { positionSize } from './sizer';
++
++const held = (overrides: Partial<Position> = {}): Position =>
++  ({
++    id: 'p1',
++    signalId: 's1',
++    symbol: 'NSE:SBIN',
++    side: 'BUY',
++    quantity: 50,
++    entryPrice: 1_000,
++    stopLoss: 990,
++    ...overrides,
++  } as Position);
++const waiting = {
++  signalId: 's2',
++  symbol: 'NSE:LT',
++  side: 'SELL' as const,
++  quantity: 20,
++  entry: 2_000,
++  stopLoss: 2_020,
++  expiresAt: new Date(0),
++};
++const signal = riskSignal({
++  entry: 1_000,
++  stopLoss: 990,
++  riskPerShare: 10,
++  sizeMultiplier: 1,
++});
++const check = (
++  run: typeof totalOpenRisk,
++  parts: Partial<AccountState>,
++): boolean => {
++  const account = riskAccount({ availableMargin: 1_000_000, ...parts });
++  const size = positionSize(signal, account, riskConfig);
++  return run({
++    signal,
++    account,
++    market: riskMarket(),
++    cfg: riskConfig,
++    size,
++  }).passed;
++};
++
++describe('riskToStop', () => {
++  const base = { side: 'BUY' as const, quantity: 50, entry: 1_000 };
++  it.each([
++    ['a long', { ...base, stopLoss: 990 }, 500],
++    ['a short', { ...base, side: 'SELL' as const, stopLoss: 1_010 }, 500],
++    ['a stop past breakeven', { ...base, stopLoss: 1_002 }, 0],
++    ['a missing long stop', { ...base, stopLoss: 0 }, 50_000],
++    [
++      'a missing short stop',
++      { ...base, side: 'SELL' as const, stopLoss: 0 },
++      50_000,
++    ],
++  ])('%s', (_, exposure, expected) => {
++    expect(riskToStop(exposure)).toBe(expected);
++  });
++});
++
++describe('capital left', () => {
++  it('takes off open trades, waiting entries and losses, but adds no profit', () => {
++    const holdings = { openPositions: [held()], pending: [waiting] };
++    expect(capitalLeft(riskAccount(holdings))).toBe(110_000);
++    expect(capitalLeft(riskAccount({ ...holdings, realizedPnl: -3_000 }))).toBe(
++      107_000,
++    );
++    expect(capitalLeft(riskAccount({ ...holdings, realizedPnl: 3_000 }))).toBe(
++      110_000,
++    );
++  });
++
++  it('sizes the next trade from what is left, whatever the margin allows', () => {
++    const account = riskAccount({
++      availableMargin: 1_000_000,
++      openPositions: [held({ quantity: 180 })],
++    });
++    // 2,00,000 - 1,80,000 = 20,000 left; the 25% cap alone would allow 50.
++    expect(positionSize(signal, account, riskConfig)).toMatchObject({
++      byValue: 50,
++      byCapital: 20,
++      quantity: 20,
++    });
++  });
++
++  it.each([
++    [199, true],
++    [200, false],
++  ])('CAPITAL_AVAILABLE with %s shares at 1,000 held: %s', (quantity, ok) => {
++    expect(
++      check(capitalAvailable, { openPositions: [held({ quantity })] }),
++    ).toBe(ok);
++  });
++});
++
++describe('TOTAL_OPEN_RISK (daily loss limit 4,000, this trade risks 500)', () => {
++  it('adds the loss so far and every stop', () => {
++    expect(
++      lossIfAllStopsHit(
++        riskAccount({
++          realizedPnl: -1_000,
++          unrealizedPnl: -200,
++          openPositions: [held()],
++          pending: [waiting],
++        }),
++      ),
++    ).toBe(1_900);
++  });
++
++  it.each([
++    [-3_000, true],
++    [-3_001, false],
++  ])('realized %s with one open trade risking 500: %s', (realizedPnl, ok) => {
++    expect(check(totalOpenRisk, { realizedPnl, openPositions: [held()] })).toBe(
++      ok,
++    );
++  });
++
++  it('a profit earlier in the day does not allow more risk', () => {
++    const wide = held({ quantity: 90, stopLoss: 960 });
++    expect(check(totalOpenRisk, { openPositions: [wide] })).toBe(false);
++    expect(
++      check(totalOpenRisk, { realizedPnl: 5_000, openPositions: [wide] }),
++    ).toBe(false);
++  });
++});
+diff --git a/apps/backend/src/risk-manager/portfolio.ts b/apps/backend/src/risk-manager/portfolio.ts
+new file mode 100644
+index 0000000..c3493d5
+--- /dev/null
++++ b/apps/backend/src/risk-manager/portfolio.ts
+@@ -0,0 +1,63 @@
++import type { AccountState } from '../types/risk';
++import type { Side } from '../types/core';
++
++/** The part of the account that says what is already committed. */
++export type Holdings = Pick<
++  AccountState,
++  'capital' | 'realizedPnl' | 'unrealizedPnl' | 'openPositions' | 'pending'
++>;
++
++interface Exposure {
++  side: Side;
++  quantity: number;
++  entry: number;
++  stopLoss: number;
++}
++
++const usable = (value: number): boolean => Number.isFinite(value) && value > 0;
++
++/**
++ * Loss if the stop is hit, before charges. A stop beyond the entry (breakeven,
++ * trailing) risks nothing; a missing stop risks the whole position.
++ */
++export function riskToStop(e: Exposure): number {
++  if (!usable(e.stopLoss)) return e.quantity * e.entry;
++  const perShare =
++    e.side === 'BUY' ? e.entry - e.stopLoss : e.stopLoss - e.entry;
++  return e.quantity * Math.max(0, perShare);
++}
++
++/** Open positions plus approved entries that have not filled yet. */
++function exposures(account: Holdings): Exposure[] {
++  return [
++    ...account.openPositions.map((p) => ({
++      side: p.side,
++      quantity: p.quantity,
++      entry: p.entryPrice,
++      stopLoss: p.stopLoss,
++    })),
++    ...account.pending,
++  ];
++}
++
++/**
++ * Own money still free for a new trade: the capital less today's loss and the
++ * full value of everything open or pending. Today's profit is not added, and
++ * leverage is not counted.
++ */
++export function capitalLeft(account: Holdings): number {
++  const pnl = Math.min(0, account.realizedPnl + account.unrealizedPnl);
++  const used = exposures(account).reduce((s, e) => s + e.quantity * e.entry, 0);
++  return account.capital + pnl - used;
++}
++
++/**
++ * Loss for the day if every open and pending trade is stopped out. Realized
++ * profit is not used to allow more risk.
++ */
++export function lossIfAllStopsHit(account: Holdings): number {
++  return exposures(account).reduce(
++    (sum, e) => sum + riskToStop(e),
++    Math.max(0, -account.realizedPnl),
++  );
++}
+diff --git a/apps/backend/src/risk-manager/ports.ts b/apps/backend/src/risk-manager/ports.ts
+index a966883..c0c5c2b 100644
+--- a/apps/backend/src/risk-manager/ports.ts
++++ b/apps/backend/src/risk-manager/ports.ts
+@@ -42,8 +42,8 @@ export interface MarketView {
+   feed: FeedState | undefined;
+   quote: Quote | undefined;
+   restricted: boolean;
+-  /** Another stock of the same sector that is open or has an entry pending. */
+-  sectorHeldBy?: string;
++  /** An open or pending stock that would likely fall together with this one. */
++  relatedHolding?: { symbol: string; reason: string };
+   /** HIGH-impact news for the symbol inside the lookback window. */
+   recentNews: readonly NewsFlag[];
+ }
+diff --git a/apps/backend/src/risk-manager/riskManager.spec.ts b/apps/backend/src/risk-manager/riskManager.spec.ts
+index 6548453..2b90d93 100644
+--- a/apps/backend/src/risk-manager/riskManager.spec.ts
++++ b/apps/backend/src/risk-manager/riskManager.spec.ts
+@@ -15,6 +15,7 @@ function setup(
+     margin?: MarginProvider;
+     restricted?: boolean;
+     sectorOf?: (symbol: string) => string | undefined;
++    groupOf?: (symbol: string) => string | undefined;
+   } = {},
+ ) {
+   const clock = new SimClock(istTime('10:29:50'));
+@@ -36,7 +37,9 @@ function setup(
+     restricted: { isRestricted: () => options.restricted ?? false },
+     store,
+     logger,
+-    ...(options.sectorOf ? { sectorOf: options.sectorOf } : {}),
++    // By default every stock is its own sector, so nothing is related.
++    sectorOf: options.sectorOf ?? ((symbol) => symbol),
++    groupOf: options.groupOf ?? (() => undefined),
+   });
+   const signals = hub.forModule('signal-engine');
+   const exec = hub.forModule('execution');
+@@ -115,14 +118,16 @@ describe('RiskManager decisions', () => {
+   });
+ 
+   it.each([
+-    ['same sector', 'IT', false],
+-    ['different sectors', 'BANK', true],
+-    ['unknown sector', undefined, true],
++    ['same sector', 'IT', undefined, false],
++    ['different sectors', 'BANK', undefined, true],
++    ['different sectors, same group', 'BANK', 'TATA', false],
++    ['unknown sector', undefined, undefined, false],
+   ])(
+     'two signals in one candle, %s: the pending order counts',
+-    async (_name, second, approved) => {
++    async (_name, second, group, approved) => {
+       const h = await started({
+         sectorOf: (symbol) => (symbol === 'NSE:TCS' ? 'IT' : second),
++        groupOf: () => group,
+       });
+       const signals = ['NSE:TCS', 'NSE:INFY'].map((symbol, i) =>
+         riskSignal({ id: `sig-${i}`, symbol }),
+@@ -139,6 +144,34 @@ describe('RiskManager decisions', () => {
+     },
+   );
+ 
++  it('a stock with an unknown sector may trade while nothing else is open', async () => {
++    const h = await started({ sectorOf: () => undefined });
++    await decide(h);
++    expect(h.ofType('risk.approved')).toHaveLength(1);
++  });
++
++  it('a waiting entry uses capital, and gives it back when it expires', async () => {
++    const h = await started();
++    const send = async (id: string, symbol: string) => {
++      const s = riskSignal({ id, symbol });
++      h.signals.emit('signal.created', s, { correlationId: id });
++      await h.manager.settle();
++      const all = [...h.ofType('risk.approved'), ...h.ofType('risk.rejected')];
++      const decision = all.find((e) => e.payload.signal.id === id)?.payload
++        .decision;
++      return decision?.checks.find((c) => c.id === 'CAPITAL_AVAILABLE')?.detail;
++    };
++
++    expect(await send('a', 'NSE:TCS')).toContain('₹200000.00');
++    const [first] = h.ofType('risk.approved');
++    const { signal, decision } = first.payload;
++    const left = 200_000 - decision.quantity * signal.entry;
++    expect(await send('b', 'NSE:SBIN')).toContain(`₹${left.toFixed(2)}`);
++    for (const signalId of ['a', 'b'])
++      h.signals.emit('signal.expired', { signalId, reason: 'test' });
++    expect(await send('c', 'NSE:LT')).toContain('₹200000.00');
++  });
++
+   it('rejects and lists every failed check', async () => {
+     const h = await started({ restricted: true });
+     h.feed.emit('feed.health', { state: 'DOWN', staleSymbols: ['NSE:TCS'] });
+diff --git a/apps/backend/src/risk-manager/riskManager.ts b/apps/backend/src/risk-manager/riskManager.ts
+index 85bf5e4..582bc44 100644
+--- a/apps/backend/src/risk-manager/riskManager.ts
++++ b/apps/backend/src/risk-manager/riskManager.ts
+@@ -17,6 +17,7 @@ import {
+ import type {
+   DailyStateStore,
+   MarginProvider,
++  MarketView,
+   QuoteProvider,
+   RestrictedList,
+ } from './ports';
+@@ -28,8 +29,10 @@ export interface RiskManagerDeps {
+   quotes: QuoteProvider;
+   margin: MarginProvider;
+   restricted: RestrictedList;
+-  /** Sector of a stock, when known; unknown sectors are not limited. */
+-  sectorOf?: (symbol: string) => string | undefined;
++  /** Sector of a stock. Without one it cannot join another position. */
++  sectorOf: (symbol: string) => string | undefined;
++  /** Business group (e.g. Adani), for the few stocks that have one. */
++  groupOf: (symbol: string) => string | undefined;
+   store: DailyStateStore;
+   logger: AppLogger;
+   /** Read-only limits; defaults to `config/risk.ts` and is never modified. */
+@@ -185,7 +188,7 @@ export class RiskManager {
+       });
+     }
+ 
+-    const sectorHeldBy = this.sectorHeldBy(signal.symbol);
++    const relatedHolding = this.relatedHolding(signal.symbol);
+     const decision = decideRisk(
+       signal,
+       this.account.snapshot(),
+@@ -194,7 +197,7 @@ export class RiskManager {
+         feed: this.feed,
+         quote: this.deps.quotes.quote(signal.symbol),
+         restricted: this.deps.restricted.isRestricted(signal.symbol),
+-        ...(sectorHeldBy ? { sectorHeldBy } : {}),
++        ...(relatedHolding ? { relatedHolding } : {}),
+         recentNews: this.account.recentNews(
+           signal.symbol,
+           now,
+@@ -205,7 +208,7 @@ export class RiskManager {
+       now,
+     );
+ 
+-    if (decision.approved) this.reserve(signal);
++    if (decision.approved) this.reserve(signal, decision.quantity);
+     const account = this.account.snapshot();
+     this.deps.logger.info(
+       decision.approved ? 'Risk approved' : 'Risk rejected',
+@@ -233,19 +236,39 @@ export class RiskManager {
+     );
+   }
+ 
+-  /** Another open or pending stock in the same sector, if any. */
+-  private sectorHeldBy(symbol: string): string | undefined {
+-    const sector = this.deps.sectorOf?.(symbol);
+-    if (sector === undefined) return undefined;
++  /** An open or pending stock that would likely fall together with `symbol`. */
++  private relatedHolding(symbol: string): MarketView['relatedHolding'] {
++    const { sectorOf, groupOf } = this.deps;
++    const sector = sectorOf(symbol);
++    const group = groupOf(symbol);
+     const { openPositions, pending } = this.account.snapshot();
+-    return [...openPositions, ...pending]
+-      .map((held) => held.symbol)
+-      .find((held) => held !== symbol && this.deps.sectorOf?.(held) === sector);
++    for (const held of [...openPositions, ...pending]) {
++      if (held.symbol === symbol) continue;
++      const other = sectorOf(held.symbol);
++      const reason =
++        sector === undefined || other === undefined
++          ? `sector of ${sector === undefined ? symbol : held.symbol} unknown`
++          : other === sector
++          ? `same sector (${sector})`
++          : group !== undefined && groupOf(held.symbol) === group
++          ? `same business group (${group})`
++          : undefined;
++      if (reason) return { symbol: held.symbol, reason };
++    }
++    return undefined;
+   }
+ 
+   /** Holds a slot for an approved entry until it fills, expires or fails. */
+-  private reserve(signal: Signal): void {
+-    this.account.reserve(signal.id, signal.symbol, signal.validUntil);
++  private reserve(signal: Signal, quantity: number): void {
++    this.account.reserve({
++      signalId: signal.id,
++      symbol: signal.symbol,
++      side: signal.side,
++      quantity,
++      entry: signal.entry,
++      stopLoss: signal.stopLoss,
++      expiresAt: signal.validUntil,
++    });
+     const wait = Math.max(
+       0,
+       signal.validUntil.getTime() - this.deps.clock.now().getTime(),
+diff --git a/apps/backend/src/risk-manager/sizer.spec.ts b/apps/backend/src/risk-manager/sizer.spec.ts
+index 70b0f70..c1173ca 100644
+--- a/apps/backend/src/risk-manager/sizer.spec.ts
++++ b/apps/backend/src/risk-manager/sizer.spec.ts
+@@ -1,14 +1,17 @@
+ import { riskConfig } from '../config/risk';
++import { riskAccount } from '../../test/factories/risk';
+ import { positionSize } from './sizer';
+ 
+ const cfg = riskConfig; // capital 2,00,000; risk 1%; position value 25%; margin factor 0.2
+ 
++const account = (availableMargin: number) => riskAccount({ availableMargin });
++
+ describe('positionSize', () => {
+   it('matches the worked example: 250 by risk, 50 by position value -> 50 shares', () => {
+     // risk budget 2,000 / 8 per share = 250; 25% of 2,00,000 = 50,000 / 1,000 = 50
+     const size = positionSize(
+       { entry: 1_000, stopLoss: 992, sizeMultiplier: 1 },
+-      { capital: 200_000, availableMargin: 1_000_000 },
++      account(1_000_000),
+       cfg,
+     );
+ 
+@@ -23,7 +26,7 @@ describe('positionSize', () => {
+   it('is limited by the risk budget when the stop is wide relative to the price', () => {
+     const size = positionSize(
+       { entry: 100, stopLoss: 98, sizeMultiplier: 1 },
+-      { capital: 200_000, availableMargin: 1_000_000 },
++      account(1_000_000),
+       cfg,
+     );
+ 
+@@ -31,7 +34,7 @@ describe('positionSize', () => {
+     expect(size.quantity).toBe(500);
+     const wide = positionSize(
+       { entry: 100, stopLoss: 95, sizeMultiplier: 1 },
+-      { capital: 200_000, availableMargin: 1_000_000 },
++      account(1_000_000),
+       cfg,
+     );
+     expect(wide).toMatchObject({ byRisk: 400, quantity: 400 });
+@@ -40,7 +43,7 @@ describe('positionSize', () => {
+   it('is limited by available margin', () => {
+     const size = positionSize(
+       { entry: 1_000, stopLoss: 992, sizeMultiplier: 1 },
+-      { capital: 200_000, availableMargin: 4_000 },
++      account(4_000),
+       cfg,
+     );
+ 
+@@ -51,7 +54,7 @@ describe('positionSize', () => {
+   it('floors every cap (never rounds up)', () => {
+     const size = positionSize(
+       { entry: 1_000, stopLoss: 993, sizeMultiplier: 1 },
+-      { capital: 200_000, availableMargin: 1_000_000 },
++      account(1_000_000),
+       cfg,
+     );
+ 
+@@ -61,7 +64,7 @@ describe('positionSize', () => {
+   it('scales the risk budget by the size multiplier (SIDEWAYS regime = 0.5)', () => {
+     const size = positionSize(
+       { entry: 100, stopLoss: 95, sizeMultiplier: 0.5 },
+-      { capital: 200_000, availableMargin: 1_000_000 },
++      account(1_000_000),
+       cfg,
+     );
+ 
+@@ -72,7 +75,7 @@ describe('positionSize', () => {
+     const at = (sizeMultiplier: number) =>
+       positionSize(
+         { entry: 1_000, stopLoss: 992, sizeMultiplier },
+-        { capital: 200_000, availableMargin: 1_000_000 },
++        account(1_000_000),
+         cfg,
+       );
+ 
+@@ -83,7 +86,7 @@ describe('positionSize', () => {
+   it('clamps a multiplier above 1 so a signal cannot enlarge its own size', () => {
+     const size = positionSize(
+       { entry: 100, stopLoss: 95, sizeMultiplier: 5 },
+-      { capital: 200_000, availableMargin: 1_000_000 },
++      account(1_000_000),
+       cfg,
+     );
+ 
+@@ -93,7 +96,7 @@ describe('positionSize', () => {
+   it('recomputes the risk per share from entry and stop for SELL signals too', () => {
+     const size = positionSize(
+       { entry: 100, stopLoss: 105, sizeMultiplier: 1 },
+-      { capital: 200_000, availableMargin: 1_000_000 },
++      account(1_000_000),
+       cfg,
+     );
+ 
+@@ -107,11 +110,7 @@ describe('positionSize', () => {
+     ['zero entry', { entry: 0, stopLoss: -5, sizeMultiplier: 1 }],
+     ['negative multiplier', { entry: 100, stopLoss: 95, sizeMultiplier: -1 }],
+   ])('sizes 0 for %s', (_name, signal) => {
+-    const size = positionSize(
+-      signal,
+-      { capital: 200_000, availableMargin: 1_000_000 },
+-      cfg,
+-    );
++    const size = positionSize(signal, account(1_000_000), cfg);
+ 
+     expect(size.quantity).toBe(0);
+   });
+@@ -119,13 +118,7 @@ describe('positionSize', () => {
+   it('sizes 0 when the margin is zero or unknown', () => {
+     const base = { entry: 1_000, stopLoss: 992, sizeMultiplier: 1 };
+ 
+-    expect(
+-      positionSize(base, { capital: 200_000, availableMargin: 0 }, cfg)
+-        .quantity,
+-    ).toBe(0);
+-    expect(
+-      positionSize(base, { capital: 200_000, availableMargin: Number.NaN }, cfg)
+-        .quantity,
+-    ).toBe(0);
++    expect(positionSize(base, account(0), cfg).quantity).toBe(0);
++    expect(positionSize(base, account(Number.NaN), cfg).quantity).toBe(0);
+   });
+ });
+diff --git a/apps/backend/src/risk-manager/sizer.ts b/apps/backend/src/risk-manager/sizer.ts
+index 90295a0..9f9cf39 100644
+--- a/apps/backend/src/risk-manager/sizer.ts
++++ b/apps/backend/src/risk-manager/sizer.ts
+@@ -1,13 +1,15 @@
+ import type { RiskConfig } from '../config/risk';
+ import type { AccountState } from '../types/risk';
+ import type { Signal } from '../types/signal';
++import { capitalLeft, type Holdings } from './portfolio';
+ 
+ export interface SizeBreakdown {
+-  /** Final quantity: the smallest of the three caps (0 if any cap is 0). */
++  /** Final quantity: the smallest of the four caps (0 if any cap is 0). */
+   quantity: number;
+   byRisk: number;
+   byValue: number;
+   byMargin: number;
++  byCapital: number;
+   /** Per-share loss used for sizing: |entry - stop|, never the signal's own claim. */
+   riskPerShare: number;
+ }
+@@ -17,11 +19,12 @@ const floorSafe = (value: number): number =>
+ 
+ /**
+  * Position size: the smallest of what the risk budget, the maximum position
+- * value and the available margin allow.
++ * value, the available margin and the capital still free allow.
+  *
+  *   byRisk   = floor(capital x riskPct x sizeMultiplier / riskPerShare)
+  *   byValue  = floor(capital x maxPositionValuePct x sizeMultiplier / entry)
+  *   byMargin = floor(availableMargin / (entry x marginFactor))
++ *   byCapital = floor(capital not yet used by other trades / entry)
+  *
+  * The multiplier scales the value cap too: with tight intraday stops that cap is
+  * the one that binds, so scaling the risk budget alone would not reduce the size.
+@@ -31,7 +34,7 @@ const floorSafe = (value: number): number =>
+  */
+ export function positionSize(
+   signal: Pick<Signal, 'entry' | 'stopLoss' | 'sizeMultiplier'>,
+-  account: Pick<AccountState, 'capital' | 'availableMargin'>,
++  account: Holdings & Pick<AccountState, 'availableMargin'>,
+   cfg: RiskConfig,
+ ): SizeBreakdown {
+   const riskPerShare = Math.abs(signal.entry - signal.stopLoss);
+@@ -45,11 +48,13 @@ export function positionSize(
+   const byMargin = floorSafe(
+     account.availableMargin / (signal.entry * cfg.marginFactor),
+   );
++  const byCapital = floorSafe(capitalLeft(account) / signal.entry);
+   return {
+-    quantity: Math.min(byRisk, byValue, byMargin),
++    quantity: Math.min(byRisk, byValue, byMargin, byCapital),
+     byRisk,
+     byValue,
+     byMargin,
++    byCapital,
+     riskPerShare,
+   };
+ }
+diff --git a/apps/backend/src/simulator/simRunner.ts b/apps/backend/src/simulator/simRunner.ts
+index 207fd98..1c6c3ae 100644
+--- a/apps/backend/src/simulator/simRunner.ts
++++ b/apps/backend/src/simulator/simRunner.ts
+@@ -3,6 +3,7 @@ import type { Clock } from '../clock/clock';
+ import { formatIst, istDayStart, parseHhmm } from '../clock/ist';
+ import { SimClock } from '../clock/simClock';
+ import type { RulesConfig } from '../config/rules';
++import { REFERENCE_DATA_DIR } from '../config/referenceData';
+ import { scannerConfig } from '../config/scanner';
+ import {
+   simulatorConfig,
+@@ -10,6 +11,7 @@ import {
+   type SimulatorConfig,
+ } from '../config/simulator';
+ import type { AppLogger } from '../logger/appLogger';
++import { Nifty100CsvUniverse } from '../scanner/universe';
+ import { attachFlowTracer } from '../logger/flowTracer';
+ import { createTradingSystem } from '../orchestrator/tradingSystem';
+ import type { CircuitLimits, CircuitSource } from '../orchestrator/circuits';
+@@ -190,6 +192,13 @@ export class SimRunner {
+         dailyStateStore: new SimDailyStateStore(),
+         circuits: this.circuits(logger),
+         scannerConfig: { ...scannerConfig, enabled: false },
++        // Only for sectors: a replay trades the recorded stocks.
++        universe: Nifty100CsvUniverse.inDirectory(
++          REFERENCE_DATA_DIR,
++          scannerConfig.nifty100File,
++          () => this.clock.now(),
++          scannerConfig.universeFileMaxAgeDays,
++        ),
+         newId: () => `sim-${(id += 1)}`,
+         sleep: async () => undefined,
+         onDayEnded: async () => dayEnded(),
+diff --git a/apps/backend/src/types/risk.ts b/apps/backend/src/types/risk.ts
+index 4333963..99eef26 100644
+--- a/apps/backend/src/types/risk.ts
++++ b/apps/backend/src/types/risk.ts
+@@ -1,3 +1,4 @@
++import type { Side } from './core';
+ import type { Position } from './order';
+ import type { Signal } from './signal';
+ 
+@@ -5,6 +6,10 @@ import type { Signal } from './signal';
+ export interface PendingEntry {
+   signalId: string;
+   symbol: string;
++  side: Side;
++  quantity: number;
++  entry: number;
++  stopLoss: number;
+   expiresAt: Date;
+ }
+ 
+diff --git a/docs/implementation-notes.md b/docs/implementation-notes.md
+index 91b9de1..d4e13dd 100644
+--- a/docs/implementation-notes.md
++++ b/docs/implementation-notes.md
+@@ -89,7 +89,8 @@ sectors and the event calendar are static config (`config/instruments.ts`).
+ ## Risk manager (M4)
+ - **All checks always run**; a rejection lists every failed check, and `QTY_POSITIVE` is the last one.
+   Checks: KILL_SWITCH, DAILY_LOSS_LIMIT, MAX_TRADES_DAY, MAX_OPEN_POSITIONS, ONE_POSITION_PER_SYMBOL,
+-  SECTOR_LIMIT (open or pending; the engine's F6 cannot see two signals of one candle),
++  SECTOR_LIMIT (open or pending, same sector or business group, unknown sector = related; the engine's
++  F6 cannot see two signals of one candle), CAPITAL_AVAILABLE and TOTAL_OPEN_RISK (`portfolio.ts`),
+   LOSS_STREAK, TIME_WINDOW, STOP_LOSS_PRESENT, MIN/MAX_STOP_DISTANCE, MIN_REWARD_RISK, COST_TO_RISK, RISK_PER_TRADE,
+   MAX_POSITION_VALUE, MARGIN_AVAILABLE, PRICE_SANITY, SPREAD_CHECK, DEPTH_CHECK, CIRCUIT_CHECK,
+   ASM_GSM, HIGH_IMPACT_NEWS, SIGNAL_FRESH, COOLDOWN, FEED_HEALTH.
+diff --git a/docs/user-manual.md b/docs/user-manual.md
+index ae7fc82..c5f656b 100644
+--- a/docs/user-manual.md
++++ b/docs/user-manual.md
+@@ -139,10 +139,12 @@ Invalid or missing files prevent the enabled pipeline from starting.
+   as `BANK` counts as a separate sector and the scanner warns. Each day the
+   scanner's sector cap and the signal engine's same-sector filter (F6) use the
+   universe file's industries with these overrides on top. A pick with no
+-  sector anywhere still passes F6, and the day start logs it.
++  sector anywhere can only trade while nothing else is open, and the day start
++  logs it.
+ - `groups.json` (optional) maps `NSE:SYMBOL` to a business group, for example
+   `{"NSE:ADANIENT":"ADANI"}`. Stocks of one group move together on group news
+-  even across sectors, so the scanner picks at most `maxPerGroup` of them. The
++  even across sectors, so the scanner picks at most `maxPerGroup` of them and
++  only one can be open or waiting to fill at a time. The
+   shipped file lists the Adani group's Nifty 100 stocks.
+ - `events.json` is an array such as
+   `[{"name":"RBI policy","at":"2027-02-05T10:00:00+05:30","scope":"ALL"}]`.
+@@ -389,7 +391,13 @@ Rules are checked top to bottom on every closed 5m candle; any layer can stop th
+ | 5 Stop          | Where is the stop?                  | Structure stop, bounded by ATR                                                      |
+ | 6 Target        | Where is the profit?                | Next level or 2R; T1 takes half and moves the stop to breakeven plus costs          |
+ 
+-Then the **Risk Manager** runs its own checks (daily loss, max trades, max open positions, one position per symbol, loss streak, time window, stop on the correct side and within distance limits, reward:risk, price sanity versus the last price, spread, circuit proximity, ASM/GSM, adverse high-impact news, signal freshness, cooldown, feed health) and sizes the position so that the stop-out loss equals the risk per trade, capped by position value and margin. Every check is logged with the reason.
++Then the **Risk Manager** runs its own checks (daily loss, max trades, max open positions, one position per symbol, loss streak, time window, stop on the correct side and within distance limits, reward:risk, price sanity versus the last price, spread, circuit proximity, ASM/GSM, adverse high-impact news, signal freshness, cooldown, feed health) and sizes the position so that the stop-out loss equals the risk per trade, capped by position value, margin and the capital still free. Every check is logged with the reason.
++
++It also protects the portfolio as a whole. Open positions and entries waiting to fill both count:
++
++- **Capital left** (`CAPITAL_AVAILABLE`): a trade is sized from your capital less today's loss and the full value of the other trades. Leverage and today's profit are not used.
++- **Related stocks** (`SECTOR_LIMIT`): one position per sector and per business group. A stock with an unknown sector cannot join another position.
++- **All stops together** (`TOTAL_OPEN_RISK`): today's realized loss plus the loss if every stop is hit must stay within `dailyLossLimitPct`. Charges, and prices jumping past a stop, come on top.
+ 
+ **Execution then manages the trade** (priority order): protective stop at the broker → 15:15 square-off → kill switch → T1 partial and breakeven → T2 → exit if a 5m candle closes beyond VWAP against the trade → time stop → adverse high-impact news.
+ 

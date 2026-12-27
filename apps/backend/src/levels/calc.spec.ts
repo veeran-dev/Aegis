@@ -55,6 +55,33 @@ describe('computePivots (hand-calculated)', () => {
   });
 });
 
+describe('buildLevelsSnapshot with what-if CPR widths', () => {
+  it('uses the given widths for the day type', () => {
+    const daily = Array.from({ length: 30 }, (_, i) => ({
+      symbol: 'NSE:TCS',
+      tradeDate: `2026-11-${String(i + 1).padStart(2, '0')}`,
+      open: 100,
+      high: 102,
+      low: 98,
+      close: 101.5,
+      volume: 1_000,
+    }));
+    const input = {
+      symbol: 'NSE:TCS',
+      tradeDate: '2026-12-01',
+      daily,
+      atr5: 1,
+    };
+    const { cprWidthPct, dayType } = buildLevelsSnapshot(input);
+    expect(cprWidthPct).toBeGreaterThan(0.75);
+    expect(dayType).toBe('RANGE_LIKELY');
+    expect(
+      buildLevelsSnapshot(input, undefined, { narrowPct: 5, widePct: 9 })
+        .dayType,
+    ).toBe('TREND_LIKELY');
+  });
+});
+
 describe('dayTypeFromCpr (boundaries)', () => {
   it.each([
     [0.249, 'TREND_LIKELY'],
