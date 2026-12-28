@@ -8,6 +8,7 @@ import { sessionsEndingAt } from '../swing/calendar';
 import type { SwingBar } from '../swing/types';
 import { choose, profitOf, type Prepared } from './choose';
 import { featureRows, rankToUnit } from './features';
+import { missingFundamentals } from './fundamentals';
 import { dot, Ridge } from './model';
 import { bestMove, playOut, stopPctOf } from './outcome';
 import type { OpenPick, PicksStore } from './ports';
@@ -498,6 +499,20 @@ describe('PicksService', () => {
     for (const text of ['Nifty 100', 'No news', 'No fundamentals', 'No AI']) {
       expect(notes).toContain(text);
     }
+  });
+
+  it('says which stocks were refused by the rate limit', async () => {
+    const { service } = setup({
+      inputs: {
+        foList: async () => NAMES,
+        announcements: async () => [],
+        fundamentals: async () => missingFundamentals('RATE_LIMITED'),
+      },
+    });
+    const { run } = await service.run({ save: false });
+    expect(run.notes.join()).toContain('rate limit reached');
+    expect(run.notes.join()).not.toContain('Not available');
+    expect(formatRun(run)).toContain('Fundamentals: Not fetched: DalalOS rate');
   });
 
   it('stops when the ASM/GSM list is missing', async () => {

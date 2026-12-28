@@ -2,7 +2,7 @@ import {
   BadGatewayException,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { DalalosClient } from './dalalos.client';
+import { DalalosClient, DalalosLimitError } from './dalalos.client';
 
 const mockConnect = jest.fn();
 const mockCallTool = jest.fn();
@@ -62,6 +62,43 @@ describe('DalalosClient MCP', () => {
       new DalalosClient().shareholding('TCS'),
     ).rejects.toBeInstanceOf(BadGatewayException);
     expect(mockClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks for the yearly results with the annual figures', async () => {
+    mockCallTool.mockResolvedValue({ structuredContent: response });
+    await new DalalosClient().financials('TCS');
+    expect(mockCallTool.mock.calls[0][0]).toEqual({
+      name: 'get_financials',
+      arguments: { query: 'TCS', period_type: 'annual', limit: 5 },
+    });
+  });
+
+  it.each([
+    ['HTTP 429', Object.assign(new Error('x'), { code: 429 }), 'RATE_LIMITED'],
+    ['HTTP 402', Object.assign(new Error('x'), { code: 402 }), 'CREDITS_USED'],
+  ])('tells a limit from a failure: %s', async (_, error, limit) => {
+    mockCallTool.mockRejectedValue(error);
+    const failed = new DalalosClient().financials('TCS');
+    await expect(failed).rejects.toBeInstanceOf(DalalosLimitError);
+    await expect(failed).rejects.toMatchObject({ limit });
+  });
+
+  it.each([
+    ['rate_limited', 'RATE_LIMITED'],
+    ['concurrency_limited', 'RATE_LIMITED'],
+    ['quota_exceeded', 'CREDITS_USED'],
+  ])('reads the reason code %s from the answer', async (reason_code, limit) => {
+    const refusal = { status: 'error', reason_code };
+    for (const answer of [
+      { structuredContent: refusal },
+      { isError: true, structuredContent: refusal },
+      { content: [{ type: 'text', text: JSON.stringify(refusal) }] },
+    ]) {
+      mockCallTool.mockResolvedValue(answer);
+      await expect(
+        new DalalosClient().shareholding('TCS'),
+      ).rejects.toMatchObject({ limit });
+    }
   });
 
   it('reports a missing API key before connecting', async () => {

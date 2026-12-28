@@ -1,6 +1,6 @@
 import type { Pool } from 'pg';
 import type { OpenPick, PicksStore } from './ports';
-import type { Pick, PickResult, PicksRun } from './types';
+import type { Fundamentals, Pick, PickResult, PicksRun } from './types';
 
 /** Column of each stored field, in order. */
 const COLUMNS: [column: string, value: (p: Pick) => unknown][] = [
@@ -94,6 +94,27 @@ export class PgPicksStore implements PicksStore {
         WHERE p.outcome IS NULL ORDER BY p.trade_date, p.place`,
     );
     return rows;
+  }
+
+  /** Lists saved before `asOf` existed count from their own evening. */
+  async fundamentals(
+    symbol: string,
+    since: string,
+  ): Promise<Fundamentals | undefined> {
+    const { rows } = await this.pool.query<{
+      fundamentals: Fundamentals;
+      asOf: string;
+    }>(
+      `SELECT fundamentals, as_of AS "asOf" FROM (
+         SELECT p.fundamentals,
+                COALESCE(p.fundamentals->>'asOf', r.signal_date::text) AS as_of
+           FROM daily_picks p JOIN daily_pick_runs r USING (trade_date)
+          WHERE p.symbol = $1 AND p.fundamentals IS NOT NULL
+            AND NOT p.fundamentals ? 'missing') saved
+        WHERE as_of >= $2 ORDER BY as_of DESC LIMIT 1`,
+      [symbol, since],
+    );
+    return rows[0] && { ...rows[0].fundamentals, asOf: rows[0].asOf };
   }
 
   async saveResults(results: readonly PickResult[]): Promise<void> {

@@ -9,6 +9,7 @@ import { nextSession } from '../swing/calendar';
 import { askAi } from './ai';
 import { choose, type Prepared } from './choose';
 import { reasonFor } from './explain';
+import { MISSING_NOTES, missingFundamentals } from './fundamentals';
 import { bestMove, playOut } from './outcome';
 import type { PicksInputs, PicksStore, PriceSource } from './ports';
 import { Predictor } from './predict';
@@ -181,15 +182,18 @@ export class PicksService {
     const { companies, inputs } = this.deps;
     const known = new Map(companies.map((c) => [c.symbol, c]));
     const news = await this.news(listed, known, notes);
-    const failed: string[] = [];
+    const missing = new Map<string, string[]>();
     const prepared: Prepared[] = [];
     for (const p of listed) {
       let fundamentals: Prepared['fundamentals'];
       if (inputs.fundamentals) {
-        try {
-          fundamentals = await inputs.fundamentals(p.symbol);
-        } catch {
-          failed.push(p.symbol);
+        fundamentals = await inputs
+          .fundamentals(p.symbol)
+          .catch(() => missingFundamentals('FAILED'));
+        const why = fundamentals.missing;
+        if (why) {
+          const note = MISSING_NOTES[why];
+          missing.set(note, [...(missing.get(note) ?? []), p.symbol]);
         }
       }
       prepared.push({
@@ -203,8 +207,9 @@ export class PicksService {
     }
     if (!inputs.fundamentals) {
       notes.push('No fundamentals: DALALOS_API_KEY is not set');
-    } else if (failed.length) {
-      notes.push(`No fundamentals for ${failed.join(', ')}`);
+    }
+    for (const [note, symbols] of missing) {
+      notes.push(`No fundamentals for ${symbols.join(', ')}. ${note}`);
     }
     return prepared;
   }

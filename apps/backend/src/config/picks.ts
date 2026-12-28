@@ -67,6 +67,17 @@ export const picksConfig = deepFreeze({
     perStock: 5,
     maxChars: 600,
   },
+  fundamentals: {
+    /** Saved fundamentals this recent are used without asking DalalOS. */
+    reuseDays: 7,
+    /** Older ones, up to this age, are used only when DalalOS fails. */
+    fallbackDays: 30,
+    /** Least time between calls. DalalOS's free plan allows 30 a minute. */
+    gapMs: 2_200,
+    /** After a rate limit: how long to wait, and how often in one run. */
+    retryWaitMs: 60_000,
+    retries: 2,
+  },
   ai: {
     /** One request a day for the whole list. Needs ANTHROPIC_API_KEY. */
     model: 'claude-opus-5-6',

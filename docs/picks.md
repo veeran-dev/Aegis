@@ -29,13 +29,19 @@ files (shared with the swing commands). A list cannot be saved once its session 
 4. **Stop and target:** intraday stop 0.5 daily ATR, kept between 0.75% and 1.5%; swing stop 2 ATR. The target is 1.5, 2
    or 2.5 times the stop, whichever did best among similar past picks.
 5. **Beside the target:** how often similar picks reached it before the stop, and the price about half of them touched.
-6. **News, fundamentals, AI:** NSE announcements of the last 72 hours, the DalalOS score (`DALALOS_API_KEY`), and one
+6. **News, fundamentals, AI:** NSE announcements of the last 72 hours, the DalalOS score (`DALALOS_API_KEY`, below), and one
    Claude request for the whole list (`ANTHROPIC_API_KEY`). The AI gives its own target, a verdict and a risk. Each
    part may be missing; the list then says so.
 7. **Choice:** the budget (₹1,00,000) is split equally between 2 intraday and 1 swing stock. Quantity stays inside the
    order size and risk per trade of `risk.ts`. A stock is rejected when one share is over its part of the budget, the
    profit at the target after charges is under ₹240, the likely move does not cover the charges, a swing stock has weak
    fundamentals, or the AI says avoid. One stock per industry.
+
+**DalalOS limits.** Each stock costs two MCP credits. Its free plan gives 500 MCP credits a month and 30 calls a minute
+([prices](https://dalalos.in/pricing), read on 28 December 2026), so calls go one at a time, 2.2 seconds apart. Fundamentals
+saved with a pick in the last 7 days are used again without asking. After a rate limit the run waits 60 seconds, at most
+twice. If DalalOS still fails, saved ones up to 30 days old are used, with their date. Otherwise the list says why they are
+missing: rate limit, monthly credits used up, or not available.
 
 Settings are in `src/config/picks.ts`. The next run fills in how earlier picks did, from NSE's daily prices, assuming entry
 at the open. When a day touched both the stop and the target, the stop counts.

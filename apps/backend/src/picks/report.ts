@@ -31,7 +31,7 @@ function details(p: Pick): string {
         p.fundamentals.score === null
           ? p.fundamentals.note
           : `${p.fundamentals.score} of 100`
-      }`,
+      }${p.fundamentals.asOf ? ` (checked ${p.fundamentals.asOf})` : ''}`,
     );
   }
   if (p.ai) {

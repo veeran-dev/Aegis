@@ -135,7 +135,7 @@
         if (p.fundamentals) {
           const f = p.fundamentals;
           const facts = f.facts.filter((x) => x.value !== null).map((x) => `${factNames[x.name] ?? x.name} ${x.passed ? 'good' : 'weak'}`);
-          box.append(el('p', `Fundamentals: ${f.score === null ? f.note : `${f.score} of 100`}${facts.length ? ` (${facts.join(', ')})` : ''}`));
+          box.append(el('p', `Fundamentals: ${f.score === null ? f.note : `${f.score} of 100`}${facts.length ? ` (${facts.join(', ')})` : ''}${f.asOf ? `, checked ${f.asOf}` : ''}`));
         }
         if (p.news.length) {
           const list = el('ul');

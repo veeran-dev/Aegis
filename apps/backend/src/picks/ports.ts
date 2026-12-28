@@ -32,6 +32,6 @@ export interface PicksStore {
 export interface PicksInputs {
   foList(): Promise<string[]>;
   announcements(): Promise<Announcement[]>;
-  /** Undefined when no fundamentals service is set up. */
+  /** Undefined when no DalalOS key is set. Says itself what is missing. */
   fundamentals?: (symbol: string) => Promise<Fundamentals>;
 }

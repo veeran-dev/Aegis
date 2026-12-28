@@ -110,6 +110,10 @@ export interface Fundamentals {
   score: number | null;
   note: string | null;
   facts: { name: string; value: number | null; passed: boolean | null }[];
+  /** Day DalalOS was asked, IST. */
+  asOf?: string;
+  /** Why there is nothing here. */
+  missing?: 'RATE_LIMITED' | 'CREDITS_USED' | 'FAILED';
 }
 
 export type AiVerdict = 'AGREE' | 'CAUTION' | 'AVOID';

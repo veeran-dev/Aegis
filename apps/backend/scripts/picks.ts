@@ -6,14 +6,13 @@ import { RealClock } from '../src/clock/realClock';
 import { loadTradingEnv } from '../src/config/env';
 import { picksConfig } from '../src/config/picks';
 import { DalalosClient } from '../src/fundamental-analysis/dalalos.client';
-import { FundamentalAnalysisService } from '../src/fundamental-analysis/fundamental-analysis.service';
-import { FundamentalReportStore } from '../src/fundamental-analysis/fundamental-report.store';
 import { AnthropicClient } from '../src/news/anthropicClient';
 import { NseRssAnnouncementSource } from '../src/news/nseRssSource';
+import { PicksFundamentals } from '../src/picks/fundamentals';
 import { PgPicksStore } from '../src/picks/pgStore';
 import { formatRun } from '../src/picks/report';
 import { PicksService } from '../src/picks/service';
-import { swingPrices, toFundamentals } from '../src/picks/sources';
+import { swingPrices } from '../src/picks/sources';
 import { fetchFoList, parseIndexList } from '../src/picks/universe';
 import { NseSwingSource } from '../src/swing/nseSource';
 import { PgSwingStore } from '../src/swing/pgStore';
@@ -37,8 +36,6 @@ async function main(): Promise<void> {
   if (unknown.length) throw new Error(`Unknown option ${unknown.join(' ')}`);
   const env = loadTradingEnv();
   const key = process.env.DALALOS_API_KEY?.trim();
-  const reports = new FundamentalReportStore();
-  const analysis = new FundamentalAnalysisService(new DalalosClient(), reports);
   const pool = new Pool({ connectionString: env.databaseUrl, max: 6 });
   const lock = await pool.connect();
   try {
@@ -48,6 +45,14 @@ async function main(): Promise<void> {
     );
     if (!rows[0].ok) throw new Error('A swing or picks command is running');
     const clock = new RealClock();
+    const store = new PgPicksStore(pool);
+    const fundamentals = new PicksFundamentals({
+      clock,
+      provider: new DalalosClient(),
+      saved: (symbol, since) => store.fundamentals(symbol, since),
+      sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
+      progress: print,
+    });
     const service = new PicksService({
       clock,
       prices: swingPrices({
@@ -61,13 +66,10 @@ async function main(): Promise<void> {
         foList: () => fetchFoList(),
         announcements: () => new NseRssAnnouncementSource().fetch(),
         ...(key && key !== 'replace-me'
-          ? {
-              fundamentals: async (symbol: string) =>
-                toFundamentals(await analysis.report(symbol)),
-            }
+          ? { fundamentals: (symbol: string) => fundamentals.get(symbol) }
           : {}),
       },
-      store: new PgPicksStore(pool),
+      store,
       nifty100: list('ind_nifty100list.csv'),
       companies: list('ind_nifty500list.csv'),
       ...(env.anthropicApiKey && !args.includes('--no-ai')
@@ -99,7 +101,6 @@ async function main(): Promise<void> {
   } finally {
     lock.release(true);
     await pool.end();
-    await reports.onApplicationShutdown();
   }
 }
 
