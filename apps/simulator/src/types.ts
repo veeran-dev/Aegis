@@ -128,7 +128,7 @@ export interface SimReport {
   breaksAt: FunnelStage | null;
 }
 
-export type SourceName = 'recorded' | 'candles';
+export type SourceName = 'recorded' | 'history' | 'candles';
 
 export interface DayOption {
   date: string;
@@ -164,6 +164,7 @@ export interface SetupChoice {
 export interface SimOptions {
   /** Newest day first. */
   recorded: { days: DayOption[]; error?: string };
+  history: { days: DayOption[]; error?: string };
   candles: { days: DayOption[]; error?: string };
   speeds: string[];
   rules: Array<{ key: string; value: number }>;

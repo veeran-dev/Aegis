@@ -69,7 +69,7 @@ function Controls({
   const [showRules, setShowRules] = useState(false);
   const days = useMemo(
     () =>
-      (['recorded', 'candles'] as const).flatMap((source) =>
+      (['recorded', 'history', 'candles'] as const).flatMap((source) =>
         (options?.[source].days ?? []).map((d) => ({ ...d, source, key: `${source}:${d.date}` })),
       ),
     [options],
@@ -107,7 +107,7 @@ function Controls({
         <select value={dayKey} disabled={active} onChange={(e) => setDayKey(e.target.value)}>
           {days.map((d) => (
             <option key={d.key} value={d.key}>
-              {d.date} ({d.source === 'recorded' ? 'recorded' : 'candles'}, {d.instruments.length} instruments)
+              {d.date} ({d.source}, {d.instruments.length} instruments)
             </option>
           ))}
         </select>

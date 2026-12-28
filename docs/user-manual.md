@@ -283,6 +283,22 @@ SELECT symbol, stage, rank, round(score, 3) AS score, selected,
 FROM watchlist WHERE trade_date = current_date ORDER BY selected DESC, rank;
 ```
 
+**Searching and watching more stocks (both off).** Two switches in
+`src/config/scanner.ts`; change one, rebuild and restart outside 09:15–15:30:
+
+| Switch               | When on                                                                                                                                               |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `widerPool.enabled`  | Searches the 200 most-traded stocks (20-day average of price × volume) of the Nifty 500 instead of `universe`. Needs `data-ref/ind_nifty500list.csv`. |
+| `widerWatch.enabled` | Picks 40 stocks a day instead of `topN` (20). The sector and group caps still apply, so fewer may be picked.                                          |
+
+- With `widerPool` on, the first scan downloads daily candles for all 500 stocks,
+  about 3 minutes at Kite's limit. Log in by 09:00. Later days fetch only the
+  missing days, still one request per stock.
+- Watching 40 stocks loads history for 20 more, about 1 second each.
+- News is read only for the 200 stocks kept, not the whole index.
+- Old recordings hold only the stocks watched on that day, so these two switches
+  cannot be judged by replaying them. Use `scanner:scorecard` and paper days.
+
 **Were they the right stocks?** The next morning, once the day's daily candles
 are stored, compare the picks with how every stock in the universe moved:
 
@@ -458,12 +474,12 @@ You get the profit after charges, net R, every trade, why trades closed, why sig
 
 News is not replayed, so news settings are not on the screen. The **Watch a day** tab is the step-by-step replay with the full log.
 
-**Days without recorded ticks.** The screen has two kinds of days:
+**Days without recorded ticks.** The screen has recorded days and candle days:
 
-| Days               | From                                         | How exact                                                                                                          |
-| ------------------ | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| Recorded by Aegis  | `market_ticks`, for days the app was running | Real ticks, spread and depth                                                                                       |
-| Downloaded candles | `apps/backend/data/sim-candles/*.json.gz`    | Price moves inside each minute, the spread (one price step) and depth are assumed, so real results are a bit worse |
+| Days                  | From                                              | How exact                                                                                                          |
+| --------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Recorded by Aegis     | `market_ticks`, for days the app was running      | Real ticks, spread and depth                                                                                       |
+| Candle files, history | `data/sim-candles/*.json.gz`, table `sim_candles` | Price moves inside each minute, the spread (one price step) and depth are assumed, so real results are a bit worse |
 
 To download 1-minute candles, stop Aegis first (it needs its own Kite login), then:
 
@@ -471,6 +487,32 @@ To download 1-minute candles, stop Aegis first (it needs its own Kite login), th
 npm run sim:download -- --symbol NSE:TCS --symbol NSE:INFY --days 90
 npm run sim:download      # later: the same stocks again, with the newest days
 ```
+
+#### Six months from your own database
+
+This keeps downloaded history in the table `sim_candles`, which only the simulator uses. Live and paper records are not touched. Stop Aegis before the download.
+
+```bash
+npm run migrate                                                # once: creates the table
+npm run history:download                                       # 20 stocks and Nifty, last 6 months
+npm run history:test                                           # replay them with the rules as they are now
+npm run history:test -- --with scoring --config bigger-moves   # replay with a config
+```
+
+- **Download.** Prints a link to log in to Kite. Each stock is saved when it is complete, so you can stop with Ctrl+C and run the same command again: it goes on with what is missing. Run it again later to add new days. `--months 3` and `--symbol NSE:TCS` change the range and the stocks. The 20 stocks and how they were picked are in `src/config/simulator.ts` (`history`).
+- **Test.** Prints a line for each signal, each check that refused it, each fill, stop move and exit, and the result after charges. Then a table by month. The same lines are saved in `logs/sim/history-test_<time>.log`.
+- **Fewer days.** `--date 2026-11-12`, or `--from` and `--to`. `--refused` also shows setups that were dropped before they became a signal. Several `--config` give one run each.
+- **On the screen.** The same days are on the simulator screen under **History in the database**. **Watch a day** there shows the complete log of one day.
+
+```
+=== 2026-10-30 (day 11 of 11) bigger-moves + scoring ===
+  12:00  SIGNAL     BAJFINANCE   BUY VWAP_PULLBACK: entry 941.55, stop 934.55 (0.74%), target 958.3 (1.78%)
+  12:00  ACCEPTED   BAJFINANCE   all 28 risk checks passed, 26 shares
+  12:04  BOUGHT     BAJFINANCE   26 shares at 942.30
+  15:15  SOLD       BAJFINANCE   at 939.05, Closed at 15:15. Gross -₹84.50 - charges ₹25.97 = net -₹110.47 (-0.61R)
+```
+
+These are candle days, so they are as exact as the second row of the table above.
 
 #### From the command line
 
@@ -492,7 +534,18 @@ The report shows the funnel (where trades stop), the rules that block most, and 
 | `sidewaysAllSetups` | On a SIDEWAYS Nifty, ORB and level breakouts may run too, not only pullbacks, still at the sideways half size (`regime.sidewaysSetups: 'ALL'`). ORB-lite needs this to run on sideways days.                                                                                                                                                                                     |
 | `scoring`           | Confirmations cost penalty points instead of blocking the trade; see [Penalty scoring](#penalty-scoring) (`scoring.mode: 'ON'`).                                                                                                                                                                                                                                                 |
 
-Experiments are off in `config/rules.ts`.
+| Experiment    | What it changes                                                                                                                                                    |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `dayRank`     | Ranks the watched stocks at 09:45 and every 30 minutes; only the first 10 may open a trade (`dayRank.enabled`).                                                    |
+| `roomCheck`   | Skips a trade without enough real room to move (`room.enabled`).                                                                                                   |
+| `minProfit`   | Skips a trade whose planned profit after charges and slippage is under ₹200 (`plannedProfit.enabled`).                                                             |
+| `biggerMoves` | Setups on 15-minute candles, a 5-minute candle times the entry, stop beyond the 15-minute swing, one target at R1 to R3 or S1 to S3 (`docs/rules.md` section 8.3). |
+| `nextLevel`   | With `biggerMoves`: when a level breaks on strong volume, the stop moves up behind it and the target moves to the next level (`docs/rules.md` section 10.2).       |
+| `volumeExit`  | Closes a trade when a heavy 5-minute candle closes against it (`docs/rules.md` section 10.2).                                                                      |
+
+The three are explained in `docs/rules.md` section 7.1. Experiments are off in `config/rules.ts`.
+
+**The scanner's filters apply in replays too** (`simulatorConfig.applyScannerFilters`): a recorded stock that the live scanner would refuse, for example because it usually moves too little in a day, is not traded. The filters use only daily candles from before that day. Results stored before this change included such stocks, so do not compare them with new ones; rerun the days with `npm run sim:nightly -- --date YYYY-MM-DD`.
 
 **Volume ratios in rule details.** Every volume rule shows both measures, for example `volume ratio 0.71 >= 1.2 [0.71x last 20 candles; 1.50x usual for 11:40 (10 sessions)]`: the first number is the one the rule used. C6 (pullback trigger) lists its three parts, for example `candle red: ok; close 5342.5 below previous low 5341: FAIL; volume ratio 1.41 >= 1.2: ok`.
 
@@ -541,7 +594,7 @@ Do not use these entries with real money unless they show a net profit over at l
 
 ### Rule configurations (configs/\*.json)
 
-A configuration is a file in `apps/backend/configs/`: a name, a description, experiments and numeric overrides. It changes nothing live, and `risk.ts` can never be overridden. Six ship with the code:
+A configuration is a file in `apps/backend/configs/`: a name, a description, experiments and numeric overrides. It changes nothing live, and `risk.ts` can never be overridden. Twelve ship with the code:
 
 | Config               | Tests                                                                                                |
 | -------------------- | ---------------------------------------------------------------------------------------------------- |
@@ -551,6 +604,12 @@ A configuration is a file in `apps/backend/configs/`: a name, a description, exp
 | `combined`           | the three above                                                                                      |
 | `scoring`            | `scoring` alone                                                                                      |
 | `practice`           | `practice` alone: what `PRACTICE_MODE=on` trades                                                     |
+| `day-rank`           | `dayRank` alone (needs days with more than 10 stocks)                                                |
+| `room-check`         | `roomCheck` alone                                                                                    |
+| `min-profit`         | `minProfit` alone                                                                                    |
+| `bigger-moves`       | `biggerMoves` alone                                                                                  |
+| `next-level`         | `biggerMoves` and `nextLevel`                                                                        |
+| `volume-exit`        | `biggerMoves` and `volumeExit`                                                                       |
 
 ```bash
 npm run sim:compare -- --all-configs --date 2026-12-23
@@ -579,6 +638,19 @@ npm run sim:compare -- --experiment orbTrendGate --from 2026-12-17 --to 2026-12-
 
 Runs every recorded day (or `--date`, `--from`/`--to`, `--symbol`) once with the live rules and once per experiment, then prints signals, trades, win rate, gross and net P&L after charges, net R and the worst drawdown. It also lists every signal the risk manager rejected, with each failed check. All stocks with recorded ticks that day are simulated, so results can differ from the day's real picks. Days without Nifty ticks are skipped.
 
+For each day the output also says:
+
+- which stocks the scanner's filters left out, and why. "average range 1.61% below 2x the smallest target (1.06%)" means the stock usually moves less in a day than a trade needs to pay its charges;
+- under each run, why its checks gave no signal (one check per stock and 5-minute candle). A run with exactly the same reasons as the first one has no such line.
+
+**When the live rules give no signals**, rules that only refuse signals (`day-rank`, `room-check`, `min-profit`) have nothing to act on, so every run shows 0. `--with NAME` switches an experiment on in every run, the baseline included, so there is something to compare:
+
+```bash
+npm run sim:compare -- --with scoring --config room-check --config min-profit
+```
+
+Recorded days are kept in memory in a compact form, one day at a time, so a day with over 500,000 ticks fits in Node's default memory.
+
 Turn an experiment on in `config/rules.ts` only if it beats the baseline on net R over many days, including range days. Then run it in paper mode for a few weeks before anything else.
 
 ## 12. Command and endpoint reference
@@ -596,6 +668,8 @@ Run npm commands in `apps/backend`.
 | `npm run sim -- ...`                      | Simulate a recorded day (section 11)   |
 | `npm run sim:download -- ...`             | Candles for the simulator (section 11) |
 | `npm run sim:compare -- ...`              | Compare rules over days (section 11)   |
+| `npm run history:download`                | 6 months of candles into the database  |
+| `npm run history:test -- ...`             | Replay them with a readable log (11)   |
 | `npm run sim:nightly -- ...`              | Replay a day for every config (11)     |
 | `npm run sim:scorecard -- ...`            | Running totals per config (11)         |
 | `npm run scanner:scorecard -- ...`        | Check the scanner's picks (5.5)        |

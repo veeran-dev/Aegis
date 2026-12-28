@@ -371,6 +371,21 @@ const failed = filters.map(f => f(setup, s)).filter(r => !r.passed);
 if (failed.length) { log("FILTER_REJECT", failed); return null; }
 ```
 
+### 7.1 Trade plan checks (all off)
+
+Three checks on a finished signal, each with its own switch in `config/rules.ts`. They can only skip a signal; they never change its entry, stop, targets or size, and the risk manager still checks everything after them. They apply to practice entries too. A skipped signal reads `trade plan failed: <IDs>`.
+
+| ID | Switch | Rule |
+|---|---|---|
+| `DAY_RANK` | `dayRank.enabled` | The stock is in the first 10 of the watched stocks. Ranked at 09:45 and every 30 minutes, half on volume so far against the usual volume by that time, half on the usual daily move (daily ATR %) |
+| `ROOM` | `room.enabled` | Room ahead ≥ 1.5 × the stop distance and ≥ the smallest target the risk limits allow (about 1.06% at current charges) |
+| `MIN_PROFIT` | `plannedProfit.enabled` | Planned profit after charges and 0.15% slippage ≥ ₹200 |
+
+- **Volume only raises a rank.** Normal, low and unknown volume all count the same, so a steady stock that usually moves well can rank high on a normal-volume day.
+- **Room ahead** is the nearer of the next real level (yesterday's high or low, daily swings; pivots are not counted) and what is left of the usual daily move, measured from today's opposite extreme. Example (SELL at 500, today's high 504, usual move 10): the usual move ends at 494, so at most 6 is left.
+- **Planned profit** is half at T1 and half at T2, at the size the risk limits give, including half size on sideways days. A target beyond the room counts only up to the room, so a far target cannot pass the check.
+- If levels or charge rates are missing, `ROOM` and `MIN_PROFIT` skip the trade.
+
 ---
 
 ## 8. Layer 5: Stop loss
@@ -411,6 +426,37 @@ function stopLoss(side: Side, entry: number, structureStop: number, atr5: number
 | S7 | Stop is only ever moved **in the trade's favour**, never away |
 
 Quantity is not decided here; the risk manager sizes the position so that `risk × qty ≤ 1% of capital`.
+
+### 8.3 Trades built for bigger moves (`biggerMoves`, off)
+
+**The problem.** S4 and the risk manager's charges limit work against each other. An average 5-minute candle is about 0.23% of the price, so S4 allows a stop of about 0.34%. The charges limit (15% of the risk) needs about 0.71%. In a check of 37,027 candles, 98.6% could not give an approved trade, whatever the setup.
+
+**The rule.** With `biggerMoves.enabled` on, this replaces S2–S4 and section 9 for every setup of the rule set, with or without scoring. Practice entries keep their own plan. `risk.ts` is unchanged and still decides.
+
+- **15-minute candles find the setup.** The setups and filters read the last closed 15-minute candle and its indicators. Wherever they say ATR5, it is then the 15-minute ATR.
+- **5-minute candles only time the entry.** A setup can be entered during the 15 minutes after its candle closed.
+
+| ID | Rule |
+|---|---|
+| `BIG_ENTRY` | For a buy, a 5-minute candle closes above its open and above the 15-minute setup candle's close. The order is a stop order one tick above that 5-minute candle, valid for 3 candles |
+| `BIG_STOP` | Stop 0.05% beyond the latest 15-minute swing of today (for a buy, a low with a higher low on both sides; today's low if there is none) and beyond the setup's own level. Moved out to 1.05 × the smallest stop the charges limit accepts if closer. Skipped if more than the risk limits' widest stop (1.5%) |
+| `BIG_TARGET` | One target for the whole position, 0.1R before the first level that is at least 2R away: R1, R2, R3 for a buy, S1, S2, S3 for a sell. The pivot, the previous day's high and low and the daily swings count too. If the usual daily move ends sooner, the target is there. Skipped when that is under 2R |
+| `BIG_COST` | The charges fit the limit for this exact stop and target |
+
+R1, R2, S1, S2 are the pivots of section 2. The third pair uses the same previous day (P is the pivot):
+
+```
+R3 = high + 2 × (P − low)
+S3 = low − 2 × (high − P)
+```
+
+All of them come from the previous day, so they do not change during the day.
+
+Example: buy at 500. The latest 15-minute low is 497, only 0.6% away, so the stop moves out to about 496.25 (0.75%) and the target must be at least 507.50. R1 is 504, too close, so it is passed. R2 is 511, so the target is about 510.60, or 2.8 times the risk. If the usual daily move ended at 506, the trade would be skipped.
+
+**Exits.** Only the stop, the target, bad news, the kill switch and 15:15 close such a trade. There is no half exit at 1R, and the VWAP exit (M5), time stop (M6) and trailing (M8, M9) are not used, because they are sized for tight stops. T1 and T2 hold the same price, which is how the app recognises these trades after a restart.
+
+**It removes the clash, not the losses.** In a candle replay of 71 days (17 April to 2 November 2026, 30 stocks a day) with scoring on, approved signals went from 2 to 44. The 29 trades made a net loss of ₹475 (−0.16R on average).
 
 ---
 
@@ -483,7 +529,29 @@ function manage(p: Position, tick: NormalizedTick, closed?: Candle): Action {
 | M9 | **Stall at level**: price reaches within 0.1 × ATR5 of a major level and the next candle closes back → tighten stop to that candle's low |
 | M10 | Never add to a losing position; never widen a stop |
 
-### 10.2 Management as a state machine
+### 10.2 Optional management rules (off)
+
+Two switches, tested one at a time in replay. Both read the volume ratio the entry rules use.
+
+**`nextLevel`: follow the price from level to level.** Works on trades with one target, so it needs `biggerMoves`.
+
+- When a 5-minute candle closes beyond a level (R1, R2, R3 or another level of section 8.3) with volume of at least 1.2 × usual, the stop moves to 0.2% behind that level.
+- When the price reaches the target, the trade is not closed at once. The stop moves to 0.25% behind the target and the 5-minute close decides. If it closes beyond the target's level with that volume, the target becomes 0.1% before the next level at least 0.4% away. Otherwise the profit is taken.
+
+Example: buy at 1,000 with the target just before R2 at 1,035. R1 at 1,018 breaks on strong volume, so the stop goes to about 1,016. If R2 breaks the same way, the target becomes R3.
+
+**`volumeExit`: leave when volume turns against the trade.** For a buy, close the trade (reason `VOLUME`) when a 5-minute candle falls with volume of at least 1.8 × usual, a body of at least half its range, and a close below the previous candle's low. It applies to every trade except practice trades.
+
+Replay result (17 April to 2 November 2026, 71 days, scoring and `biggerMoves` on):
+
+| Run | Trades | Net | Average |
+|---|---|---|---|
+| `biggerMoves` alone | 29 | −₹475 | −0.16R |
+| plus `nextLevel` | 32 | −₹2,053 | −0.28R |
+| plus `volumeExit` | 31 | −₹924 | −0.22R |
+| plus both | 32 | −₹2,240 | −0.30R |
+
+### 10.3 Management as a state machine
 
 ```
 ENTRY_PENDING ──fill──► OPEN_FULL ──T1──► OPEN_HALF_BE ──T2/trail/exit──► CLOSED
@@ -654,7 +722,14 @@ export const rules = {
               triggerVolRatio: 1.2, rsiMin: 40, rsiMax: 65 },
   filters: { rsiMax: 72, rsiMinShort: 28, minRoomR: 1.5, maxVwapDistAtr: 2, newsBlock: 0.3,
              maxSpreadPct: 0.1, depthMult: 3, cooldownCandles: 2, spikeAtr: 2.5 },
+  dayRank: { enabled: false, top: 10, from: "09:45", everyMinutes: 30, volumeWeight: 0.5,
+             dailyMoveWeight: 0.5 },
+  room: { enabled: false, minStopMultiple: 1.5, levelReachedPct: 0.1 },
+  plannedProfit: { enabled: false, minRupees: 200, slippagePct: 0.15 },
   stop: { bufferAtr: 0.1, bufferTicks: 2, minRiskAtr: 0.5, maxRiskAtr: 1.5 },
+  biggerMoves: { enabled: false, entryValidCandles: 3, minTargetR: 2, bufferPct: 0.05, minStopMargin: 1.05 },
+  nextLevel: { enabled: false, minVolRatio: 1.2, stopBehindPct: 0.2, lockPct: 0.25, beforeLevelPct: 0.1, minNextPct: 0.4 },
+  volumeExit: { enabled: false, minVolRatio: 1.8, minBodyPct: 0.5 },
   targets: { t1R: 1, t1ExitFrac: 0.5, t2R: 2, levelOffsetR: 0.1 },
   manage: { vwapExitAtr: 0.2, timeStopCandles: 12, timeStopMinR: 0.5, trailCandles: 2, trailEmaAtr: 0.2,
             newsExitScore: 0.5 },

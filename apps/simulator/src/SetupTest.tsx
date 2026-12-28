@@ -61,6 +61,18 @@ function RiskLimits({ risk }: { risk: SimOptions['risk'] }) {
   );
 }
 
+const SOURCE_NAMES: Record<SourceName, string> = {
+  recorded: 'Recorded by Aegis',
+  history: 'History in the database',
+  candles: 'Candle files',
+};
+const NO_DAYS: Record<SourceName, string> = {
+  recorded: 'No recorded days found. Aegis records a day while it runs in market hours.',
+  history: 'No history found. Stop Aegis, then run npm run migrate and npm run history:download.',
+  candles:
+    'No candle files found. Put a candle file in apps/backend/data/sim-candles, or run npm run sim:download.',
+};
+
 export function SetupTest({
   options,
   test,
@@ -70,7 +82,9 @@ export function SetupTest({
   test: TestState;
   onError: (message: string | null) => void;
 }) {
-  const [source, setSource] = useState<SourceName>(options.recorded.days.length > 0 ? 'recorded' : 'candles');
+  const [source, setSource] = useState<SourceName>(
+    (['recorded', 'history', 'candles'] as const).find((s) => options[s].days.length > 0) ?? 'recorded',
+  );
   const available = options[source].days;
   const [from, setFrom] = useState(available[0]?.date ?? '');
   const [to, setTo] = useState(available[0]?.date ?? '');
@@ -191,7 +205,7 @@ export function SetupTest({
           <fieldset className="controls plain" disabled={running}>
             <h2>1. Days and stocks</h2>
             <div className="segmented wide">
-              {(['recorded', 'candles'] as const).map((s) => (
+              {(['recorded', 'history', 'candles'] as const).map((s) => (
                 <button
                   key={s}
                   type="button"
@@ -199,16 +213,14 @@ export function SetupTest({
                   className={source === s ? 'active' : ''}
                   onClick={() => changeSource(s)}
                 >
-                  {s === 'recorded' ? 'Recorded by Aegis' : 'Downloaded candles'} ({options[s].days.length})
+                  {SOURCE_NAMES[s]} ({options[s].days.length})
                 </button>
               ))}
             </div>
             {options[source].error && <p className="field-error">Could not read these days: {options[source].error}</p>}
             {available.length === 0 ? (
               <p className="subcopy">
-                {source === 'recorded'
-                  ? 'No recorded days found. Aegis records a day while it runs in market hours.'
-                  : 'No downloaded candles found. Put a candle file in apps/backend/data/sim-candles, or run npm run sim:download.'}
+                {NO_DAYS[source]}
               </p>
             ) : (
               <>
