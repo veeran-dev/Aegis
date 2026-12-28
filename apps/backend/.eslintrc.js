@@ -15,6 +15,7 @@ const TRADING_DIRS = [
   'scanner',
   'simulator',
   'swing',
+  'picks',
 ];
 
 // Pipeline files inside the pre-existing market-data directory.

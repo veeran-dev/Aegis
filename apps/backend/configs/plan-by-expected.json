@@ -1,0 +1,7 @@
+{
+  "name": "plan-by-expected",
+  "description": "The same table ranked by the average result of each stock's own past breaks, after costs.",
+  "experiments": [
+    "planByExpected"
+  ]
+}

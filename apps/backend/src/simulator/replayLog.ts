@@ -4,6 +4,7 @@ import type { Position } from '../types/order';
 import type { Signal } from '../types/signal';
 import { tradeResults, type DayResult, type TradeResult } from './compare';
 import { EXIT_LABELS } from './setupAnalysis';
+import { rankText } from '../shared/planText';
 
 const rupees = (value: number): string =>
   `${value < 0 ? '-' : ''}₹${Math.abs(value).toFixed(2)}`;
@@ -56,6 +57,31 @@ export class ReplayLog {
           e.symbol,
           `${e.reason ?? 'refused'}${last ? ` (${last.detail})` : ''}`,
         );
+      }
+      case 'plan.ready': {
+        const { stage, plans } = event.payload;
+        for (const p of plans) {
+          const text = rankText(p);
+          if (!text) continue;
+          line(stage === 'BEFORE_OPEN' ? 'RANK' : 'RANK 09:30', p.symbol, text);
+        }
+        for (const p of plans) {
+          line(
+            stage === 'BEFORE_OPEN' ? 'PLAN' : 'PLAN 09:30',
+            p.symbol,
+            p.reason
+              ? `no plan: ${p.reason}`
+              : p.sides
+                  .map(
+                    (s) =>
+                      `${s.side} ${s.side === 'BUY' ? 'above' : 'below'} ${
+                        s.level
+                      } (${s.source}), stop ${s.stop}, target ${s.target}`,
+                  )
+                  .join(' | '),
+          );
+        }
+        return;
       }
       case 'signal.created': {
         const s = event.payload;

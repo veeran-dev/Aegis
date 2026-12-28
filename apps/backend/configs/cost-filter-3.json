@@ -1,0 +1,5 @@
+{
+  "name": "cost-filter-3",
+  "description": "Skip a trade whose target gain is under 3 times its full cost (brokerage, STT, GST, other charges and slippage).",
+  "experiments": ["costFilter"]
+}

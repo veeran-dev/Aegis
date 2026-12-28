@@ -1,0 +1,5 @@
+{
+  "name": "daily-movers",
+  "description": "Watch only stocks that ranged 1.5% or more with 100 crore rupees or more traded on at least 8 of their last 10 days.",
+  "experiments": ["dailyMovers"]
+}

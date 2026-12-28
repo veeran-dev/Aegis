@@ -17,6 +17,8 @@ const imports = (file: string): string[] =>
     relative(SRC, resolve(file, '..', m[1])),
   );
 const isSwing = (path: string) => /^(swing\/|config\/swing)/.test(path);
+/** Daily picks: a separate reader of the same prices, tested in picks/. */
+const isPicks = (path: string) => /^picks\//.test(path);
 const all = files(SRC).map((f) => relative(SRC, f));
 
 describe('swing and intraday stay apart', () => {
@@ -32,7 +34,7 @@ describe('swing and intraday stay apart', () => {
 
   it('no intraday file uses swing', () => {
     const users = all.filter(
-      (f) => !isSwing(f) && imports(join(SRC, f)).some(isSwing),
+      (f) => !isSwing(f) && !isPicks(f) && imports(join(SRC, f)).some(isSwing),
     );
     expect(users).toEqual([]);
   });

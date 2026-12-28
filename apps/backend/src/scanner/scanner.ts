@@ -1,6 +1,7 @@
 import type { Bus } from '../bus/bus';
 import type { Cancel, Clock } from '../clock/clock';
 import { istDate, istDayStart, parseHhmm } from '../clock/ist';
+import type { RulesConfig } from '../config/rules';
 import { scannerConfig, type ScannerConfig } from '../config/scanner';
 import type { AppLogger } from '../logger/appLogger';
 import type { DailyCandleStore } from '../market-data/candleRepository';
@@ -45,6 +46,8 @@ export interface ScannerDeps {
   logger: AppLogger;
   alert: (level: AlertLevel, message: string) => void;
   config?: ScannerConfig;
+  /** rules.ts `dailyMovers`; applied only while enabled. */
+  dailyMovers?: RulesConfig['dailyMovers'];
 }
 
 /**
@@ -147,9 +150,13 @@ export class Scanner {
         stage === 'PRE_OPEN'
           ? await this.quotes(universe.symbols)
           : ({} as Record<string, PreOpenQuote>);
+      const movers = this.deps.dailyMovers?.enabled
+        ? this.deps.dailyMovers
+        : undefined;
       const limit = Math.max(
         this.config.volumeLookbackDays,
         this.config.rangeLookbackDays,
+        ...(movers ? [movers.days] : []),
       );
 
       const exToday = await this.exDatesToday(tradeDate);
@@ -175,6 +182,7 @@ export class Scanner {
               restricted: this.deps.restricted.includes(symbol),
               fundamentalTier: await this.tier(symbol),
               minimumMove: move,
+              ...(movers ? { dailyMovers: movers } : {}),
               ...(tickSize !== undefined ? { tickSize } : {}),
               ...(corporateAction ? { corporateAction } : {}),
             },

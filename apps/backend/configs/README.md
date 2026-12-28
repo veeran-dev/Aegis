@@ -16,11 +16,12 @@ and the nightly comparison. It changes nothing live: the live rules stay in
 - `experiments`: named switches (see `RULE_EXPERIMENTS` in
   `src/simulator/ruleOverrides.ts`): `orbTrendGate`, `volByTimeOfDay`, `orbLite`,
   `sidewaysAllSetups`, `scoring`, `practice`,
-  `dayRank`, `roomCheck`, `minProfit`, `biggerMoves`,
+  `dayRank`, `roomCheck`, `minProfit`, `costFilter`, `biggerMoves`, `atrPlan`, `dailyMovers`, `morningPlan`,
+  `planByProfit`, `planByExpected`, `planByScanner`,
   `nextLevel`, `volumeExit`.
 - `overrides`: numeric thresholds from the allowlist (`orb.*`, `breakout.*`,
   `pullback.*`, `filters.*`, `stop.*`, `targets.*`, `manage.*`, `practice.*`, `scoring.*`,
-  `dayRank.*`, `room.*`, `plannedProfit.*`, `biggerMoves.*`, `nextLevel.*`, `volumeExit.*`,
+  `dayRank.*`, `room.*`, `plannedProfit.*`, `costFilter.*`, `biggerMoves.*`, `atrPlan.*`, `dailyMovers.*`, `morningPlan.*`, `planRank.*`, `nextLevel.*`, `volumeExit.*`,
   `regime.minNiftyMovePct`, ...). The simulator screen can write such a file for you.
 - Keep 2-4 configs at a time, and decide them before looking at results: with
   many configs one always wins by luck.

@@ -80,6 +80,64 @@ describe('ReplayLog', () => {
     );
   });
 
+  it("prints the morning plan with each stock's levels, or why it has none", () => {
+    const lines = play([
+      event('plan.ready', {
+        at: istAt('08:40:00'),
+        stage: 'BEFORE_OPEN',
+        plans: [
+          {
+            symbol: 'NSE:TCS',
+            sides: [
+              {
+                side: 'BUY',
+                level: 505,
+                source: "yesterday's high",
+                stop: 500,
+                target: 515,
+              },
+            ],
+          },
+          { symbol: 'NSE:ITC', sides: [], reason: 'too quiet' },
+        ],
+      }),
+    ]);
+    expect(lines[0]).toContain(
+      "BUY above 505 (yesterday's high), stop 500, target 515",
+    );
+    expect(lines[1]).toMatch(/PLAN +ITC +no plan: too quiet/);
+  });
+
+  it('prints the ranked table above the levels when there is one', () => {
+    const lines = play([
+      event('plan.ready', {
+        at: istAt('08:40:00'),
+        stage: 'BEFORE_OPEN',
+        plans: [
+          {
+            symbol: 'NSE:TCS',
+            sides: [
+              { side: 'BUY', level: 505, source: 'x', stop: 500, target: 515 },
+            ],
+            rank: {
+              place: 1,
+              verdict: 'PICK',
+              price: 500,
+              movePct: 2,
+              quantity: 66,
+              profit: 574.4,
+              sizeMultiplier: 0.5,
+            },
+          },
+        ],
+      }),
+    ]);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(
+      /RANK +TCS +1\. PICK: price 500, BUY target 515, move 2\.00%, 66 shares, profit ₹574/,
+    );
+  });
+
   it('names every check that refused a signal, and entries that never filled', () => {
     const lines = play([
       event('signal.created', signal),

@@ -1,0 +1,5 @@
+{
+  "name": "cost-atr-movers",
+  "description": "The cost filter at 3 times, the ATR stop and target, and the daily movers together.",
+  "experiments": ["costFilter", "atrPlan", "dailyMovers"]
+}

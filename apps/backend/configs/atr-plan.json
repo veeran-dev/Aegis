@@ -1,0 +1,5 @@
+{
+  "name": "atr-plan",
+  "description": "Stop and target from the 5-minute and 15-minute ATR, never closer than the charges allow; one target for the whole position.",
+  "experiments": ["atrPlan"]
+}

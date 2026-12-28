@@ -61,7 +61,7 @@ import { loadCircuits, type CircuitSource } from './circuits';
 import { scheduleDay } from './daySchedule';
 import { checkReferenceData } from './referenceDataChecks';
 import { Scanner } from '../scanner/scanner';
-import type { ScannerConfig } from '../config/scanner';
+import { scannerConfig, type ScannerConfig } from '../config/scanner';
 import type {
   CorporateActionSource,
   FeedControl,
@@ -229,6 +229,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     store: deps.levelsStore,
     logger,
     cpr: rulesConfig.cpr,
+    planRules: rulesConfig,
   });
   const indicators = new IndicatorEngine({
     clock,
@@ -311,7 +312,15 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     symbolForCompany: (name) => newsMapper.map('', name),
     logger,
     alert: (level, message) => alert.emit('system.alert', { level, message }),
-    ...(deps.scannerConfig ? { config: deps.scannerConfig } : {}),
+    // The morning plan sets its own number of picks.
+    config: rulesConfig.morningPlan.enabled
+      ? {
+          ...(deps.scannerConfig ?? scannerConfig),
+          topN: rulesConfig.morningPlan.stocks,
+          widerWatch: { ...scannerConfig.widerWatch, enabled: false },
+        }
+      : deps.scannerConfig ?? scannerConfig,
+    dailyMovers: rulesConfig.dailyMovers,
   });
 
   let cancelSchedule: (() => void) | undefined;

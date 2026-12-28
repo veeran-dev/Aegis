@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Daily picks</title>
+    <style>
+      body { font: 14px/1.45 system-ui, sans-serif; margin: 0; background: #0f1419; color: #e6e9ee; }
+      main { max-width: 1180px; margin: 0 auto; padding: 16px; }
+      h1 { font-size: 20px; margin: 0; }
+      h2 { font-size: 16px; margin: 28px 0 8px; }
+      p { margin: 4px 0; }
+      select { background: #1a212b; color: inherit; border: 1px solid #2e3846; border-radius: 6px; padding: 6px 8px; font: inherit; }
+      .page-nav { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
+      .page-nav a { color: #b7c8d6; border: 1px solid #2e3846; border-radius: 6px; padding: 8px 12px; text-decoration: none; }
+      .page-nav a:hover, .page-nav a[aria-current="page"] { color: #e6e9ee; background: #263545; }
+      a:focus-visible, select:focus-visible, button:focus-visible { outline: 2px solid #75b9ff; outline-offset: 2px; }
+      .top { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+      .muted { color: #9aa7b8; }
+      .pos { color: #3fb950; } .neg { color: #ff7b72; }
+      .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
+      .card { background: #1a212b; border-radius: 8px; padding: 14px; }
+      .card h3 { margin: 0; font-size: 16px; }
+      .card dl { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; margin: 10px 0 0; }
+      .card dt { color: #9aa7b8; } .card dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+      .scroll { overflow-x: auto; }
+      table { border-collapse: collapse; width: 100%; }
+      th, td { text-align: right; padding: 8px; border-bottom: 1px solid #222b37; white-space: nowrap; font-variant-numeric: tabular-nums; }
+      th { color: #9aa7b8; font-weight: 500; }
+      th.l, td.l { text-align: left; }
+      td.why { white-space: normal; text-align: left; padding: 4px 8px 14px; }
+      td.why ul { margin: 4px 0; padding-left: 18px; }
+      button.stock { background: none; border: 0; padding: 0; color: #75b9ff; font: inherit; cursor: pointer; }
+      ul.notes { padding-left: 18px; color: #9aa7b8; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <nav class="page-nav" aria-label="Dashboard navigation">
+        <a href="http://127.0.0.1:5173/" title="Requires the Market Desk development server on port 5173">Market Desk</a>
+        <a href="/chart/index.html">Live Chart</a>
+        <a href="/chart/dashboard.html">Trading Analytics</a>
+        <a href="/chart/picks.html" aria-current="page">Daily Picks</a>
+      </nav>
+      <div class="top">
+        <div><h1 id="title">Daily picks</h1><p class="muted" id="market"></p></div>
+        <label>Session <select id="date"></select></label>
+      </div>
+      <p id="status" role="status"></p>
+      <div id="content" hidden>
+        <h2 id="chosenTitle">Chosen</h2>
+        <div class="cards" id="chosen"></div>
+        <h2>Full list</h2>
+        <p class="muted">Select a stock to see the reason, news, fundamentals and the AI's view. Prices are planned from the last close and move with the opening price.</p>
+        <div class="scroll"><table id="list"></table></div>
+        <h2>What similar picks did before</h2>
+        <div class="scroll"><table id="models"></table></div>
+        <h2>How the saved picks did</h2>
+        <div class="scroll"><table id="score"></table></div>
+        <ul class="notes" id="notes"></ul>
+        <p class="muted">This page records ideas. It does not place orders, and Aegis does not trade from it.</p>
+      </div>
+    </main>
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const el = (tag, text, cls) => {
+        const node = document.createElement(tag);
+        if (text !== undefined) node.textContent = text;
+        if (cls) node.className = cls;
+        return node;
+      };
+      const get = async (path) => {
+        const response = await fetch(`/api/picks${path}`);
+        if (response.status === 404) return null;
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.json();
+      };
+      const price = (v) => Number(v).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      const rupees = (v) => `${v < 0 ? '−' : ''}₹${Math.round(Math.abs(v)).toLocaleString('en-IN')}`;
+      const pct = (v, digits = 2) => (v === null || v === undefined ? '-' : `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(v).toFixed(digits)}%`);
+      const share = (v) => (v === null || v === undefined ? '-' : `${Math.round(v * 100)}%`);
+      const tone = (v) => (v > 0 ? 'pos' : v < 0 ? 'neg' : '');
+      const side = (p) => (p.side === 'BUY' ? 'Buy' : 'Short');
+      const kind = (p) => (p.kind === 'INTRADAY' ? 'Intraday' : 'Swing');
+      const choice = { PICK: 'Chosen', RESERVE: 'Reserve', REJECTED: 'Rejected' };
+      const outcome = { TARGET: 'Target reached', STOP: 'Stopped out', TIME: 'Closed at the end' };
+      const verdict = { AGREE: 'Agrees', CAUTION: 'Careful', AVOID: 'Avoid' };
+      const factNames = {
+        annual_revenue_growth_positive: 'Yearly sales growth',
+        annual_profit_growth_positive: 'Yearly profit growth',
+        annual_net_margin_positive: 'Net margin',
+        promoter_pledge_zero: 'Promoter shares pledged',
+      };
+
+      function row(body, values, tag = 'td') {
+        const tr = body.insertRow();
+        for (const [value, cls] of values) {
+          const cell = el(tag, undefined, cls);
+          if (value instanceof Node) cell.append(value); else cell.textContent = value;
+          tr.append(cell);
+        }
+        return tr;
+      }
+      function table(id, heads) {
+        $(id).replaceChildren();
+        row($(id).createTHead(), heads.map(([text, left]) => [text, left ? 'l' : '']), 'th');
+        return $(id).createTBody();
+      }
+      function definition(list, name, value, cls) { list.append(el('dt', name), el('dd', value, cls)); }
+
+      function card(p) {
+        const box = el('section', undefined, 'card');
+        box.append(el('h3', `${side(p)} ${p.symbol}`), el('p', `${p.company}, ${kind(p).toLowerCase()}`, 'muted'));
+        const list = el('dl');
+        definition(list, 'Last close', price(p.close));
+        definition(list, 'Target', `${price(p.targetPrice)} (${pct(p.side === 'BUY' ? p.targetPct : -p.targetPct, 1)})`);
+        definition(list, 'Reached by similar picks', share(p.targetRate));
+        definition(list, 'Price half of them touched', price(p.likelyPrice));
+        definition(list, 'Stop', price(p.stopPrice));
+        definition(list, 'Quantity', String(p.quantity));
+        definition(list, 'After charges, at the target', rupees(p.profitAtTarget), 'pos');
+        definition(list, 'After charges, at the stop', rupees(-p.lossAtStop), 'neg');
+        if (p.outcome) definition(list, outcome[p.outcome], pct(p.netPct), tone(p.netPct));
+        box.append(list);
+        return box;
+      }
+
+      function why(p) {
+        const box = el('div');
+        box.append(el('p', p.reason));
+        if (p.choiceReason) box.append(el('p', `Not chosen: ${p.choiceReason}.`));
+        if (p.ai) {
+          box.append(el('p', `AI: ${verdict[p.ai.verdict]}, target ${price(p.ai.targetPrice)}, ${Math.round(p.ai.confidence * 100)}% sure, better for ${p.ai.suits.toLowerCase()}. ${p.ai.reason} Risk: ${p.ai.risk}`));
+        }
+        if (p.fundamentals) {
+          const f = p.fundamentals;
+          const facts = f.facts.filter((x) => x.value !== null).map((x) => `${factNames[x.name] ?? x.name} ${x.passed ? 'good' : 'weak'}`);
+          box.append(el('p', `Fundamentals: ${f.score === null ? f.note : `${f.score} of 100`}${facts.length ? ` (${facts.join(', ')})` : ''}`));
+        }
+        if (p.news.length) {
+          const list = el('ul');
+          for (const n of p.news) list.append(el('li', `${new Date(n.publishedAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}: ${n.subject}. ${n.text}`));
+          box.append(el('p', 'Company announcements:'), list);
+        } else box.append(el('p', 'No company announcements in the last 3 days.', 'muted'));
+        return box;
+      }
+
+      function show(day, score) {
+        const m = day.market;
+        $('title').textContent = `Picks for ${new Date(`${day.tradeDate}T00:00:00`).toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}`;
+        $('market').textContent = `Market ${m.regime.toLowerCase()}: Nifty ETF ${pct(m.aboveAveragePct, 1)} against its 100-day average, ${pct(m.move5Pct, 1)} in 5 days. ${Math.round(m.breadthPct)}% of ${day.poolSize} stocks are above their 50-day average.`;
+        const chosen = day.picks.filter((p) => p.choice === 'PICK');
+        $('chosenTitle').textContent = `Chosen: ${chosen.length} from a budget of ${rupees(day.budget)}`;
+        $('chosen').replaceChildren(...(chosen.length ? chosen.map(card) : [el('p', 'No stock passed every check.')]));
+
+        const list = table('list', [['Stock', 1], ['Type', 1], ['Side', 1], ['Decision', 1], ['Price'], ['Half touched'], ['Target'], ['Reached'], ['Stop'], ['Qty'], ['At target'], ['At stop'], ['AI', 1], ['Result']]);
+        for (const p of day.picks) {
+          const open = el('button', p.symbol, 'stock');
+          open.setAttribute('aria-expanded', 'false');
+          row(list, [
+            [open, 'l'], [kind(p), 'l'], [side(p), 'l'], [choice[p.choice], 'l'], [price(p.close)], [price(p.likelyPrice)],
+            [price(p.targetPrice)], [share(p.targetRate)], [price(p.stopPrice)], [String(p.quantity)],
+            [rupees(p.profitAtTarget)], [rupees(-p.lossAtStop)], [p.ai ? verdict[p.ai.verdict] : '-', 'l'],
+            [p.outcome ? pct(p.netPct) : 'Open', p.outcome ? tone(p.netPct) : 'muted'],
+          ]);
+          const more = list.insertRow();
+          more.hidden = true;
+          const cell = more.insertCell();
+          cell.colSpan = 14; cell.className = 'why'; cell.append(why(p));
+          open.addEventListener('click', () => { more.hidden = !more.hidden; open.setAttribute('aria-expanded', String(!more.hidden)); });
+        }
+
+        const models = table('models', [['Type', 1], ['Past picks'], ['Target first'], ['Stop first'], ['Average after costs']]);
+        for (const x of day.models) row(models, [[kind(x), 'l'], [x.record.count.toLocaleString('en-IN')], [share(x.record.targetRate)], [share(x.record.stopRate)], [pct(x.record.meanNetPct), tone(x.record.meanNetPct)]]);
+
+        const lines = score.filter((s) => s.picks > 0);
+        if (lines.length) {
+          const body = table('score', [['Group', 1], ['Finished'], ['Made money'], ['Target reached'], ['Expected'], ['Touched the half price'], ['Average after costs']]);
+          for (const s of lines) row(body, [[s.label, 'l'], [String(s.picks)], [share(s.winRate)], [share(s.targetRate)], [share(s.promisedRate)], [share(s.likelyRate)], [pct(s.netPct), tone(s.netPct)]]);
+        } else {
+          $('score').replaceChildren();
+          row($('score').createTBody(), [['No pick has finished yet. Results appear after the next evening run.', 'l']]);
+        }
+        $('notes').replaceChildren(...day.notes.map((n) => el('li', n)));
+        $('content').hidden = false;
+      }
+
+      async function load(date) {
+        $('status').textContent = 'Loading…';
+        try {
+          const [day, score] = await Promise.all([get(date ? `?date=${date}` : ''), get('/scorecard')]);
+          $('content').hidden = !day;
+          $('status').textContent = day ? '' : 'No list is saved yet. Run "npm run picks" in apps/backend after 18:00.';
+          if (day) show(day, score);
+        } catch (error) {
+          $('content').hidden = true;
+          $('status').textContent = `The picks could not be loaded (${error.message}). Is the database running and migrated?`;
+        }
+      }
+      $('date').addEventListener('change', () => load($('date').value));
+      get('/dates').then((dates) => $('date').replaceChildren(...dates.map((d) => el('option', d)))).catch(() => {}).finally(() => load());
+    </script>
+  </body>
+</html>

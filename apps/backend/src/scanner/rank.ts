@@ -6,6 +6,7 @@ import {
   watchCount,
   type ScannerConfig,
 } from '../config/scanner';
+import type { RulesConfig } from '../config/rules';
 import type { MinimumMove } from '../shared/tradeCost';
 import type { PreOpenQuote } from './ports';
 
@@ -25,6 +26,8 @@ export interface CandidateInput {
   corporateAction?: string;
   /** Smallest stop and target the risk limits allow, in percent of price. */
   minimumMove?: MinimumMove;
+  /** The dailyMovers rule; only passed while it is switched on. */
+  dailyMovers?: RulesConfig['dailyMovers'];
 }
 
 const mean = (xs: readonly number[]) =>
@@ -32,6 +35,28 @@ const mean = (xs: readonly number[]) =>
 
 const finite = (x: number | undefined): x is number =>
   x !== undefined && Number.isFinite(x);
+
+const CRORE = 1e7;
+
+/**
+ * Why a stock is not a daily mover; undefined when it is. Range and turnover
+ * are judged day by day and must both hold on the same day. Pure.
+ */
+export function notADailyMover(
+  daily: readonly DailyCandle[],
+  rule: RulesConfig['dailyMovers'],
+): string | undefined {
+  const recent = daily.slice(-rule.days);
+  const good = recent.filter(
+    (d) =>
+      d.close > 0 &&
+      ((d.high - d.low) / d.close) * 100 >= rule.minRangePct &&
+      d.close * d.volume >= rule.minTurnoverCrore * CRORE,
+  ).length;
+  return good >= rule.minDays
+    ? undefined
+    : `moved ${rule.minRangePct}% with ₹${rule.minTurnoverCrore} crore traded on only ${good} of the last ${recent.length} days, needs ${rule.minDays}`;
+}
 
 /** Measures one stock and applies the hard filters. Pure. */
 export function buildCandidate(
@@ -85,6 +110,9 @@ export function buildCandidate(
       ? (input.tickSize / prevClose) * 100
       : undefined;
   const maxSpreadPct = riskConfig.maxSpreadPct * 100;
+  const quiet = input.dailyMovers
+    ? notADailyMover(daily, input.dailyMovers)
+    : undefined;
   const reason =
     daily.length < config.minHistoryDays
       ? `only ${daily.length} daily candles`
@@ -113,6 +141,8 @@ export function buildCandidate(
       ? `average range ${avgRangePct.toFixed(2)}% below ${
           filters.minRangeToTarget
         }x the smallest target (${input.minimumMove.targetPct.toFixed(2)}%)`
+      : quiet
+      ? quiet
       : finite(gapPct) && Math.abs(gapPct) > filters.maxAbsGapPct
       ? `gap ${gapPct.toFixed(2)}% beyond ${filters.maxAbsGapPct}%`
       : undefined;

@@ -7,6 +7,7 @@ import type { Candle, DailyCandle } from '../types/candle';
 import { sessionCandles } from '../../test/factories/candle';
 import { RecordingLogger } from '../../test/mocks/memoryEventStore';
 import { MemoryLevelsStore } from '../../test/mocks/memoryLevelsStore';
+import { rules, type RulesConfig } from '../config/rules';
 import { LevelsService } from './service';
 
 const ist = (time: string, date = '2026-12-17') =>
@@ -29,7 +30,10 @@ function dailyHistory(symbol: string, count = 25): DailyCandle[] {
   });
 }
 
-async function setup(symbols = ['NSE:TCS', 'NSE:INFY']) {
+async function setup(
+  symbols = ['NSE:TCS', 'NSE:INFY'],
+  planRules?: RulesConfig,
+) {
   const clock = new SimClock(ist('08:15:00'));
   const logger = new RecordingLogger();
   const hub = new InProcessBus(clock, 'paper', logger);
@@ -52,6 +56,7 @@ async function setup(symbols = ['NSE:TCS', 'NSE:INFY']) {
     intraday: repository,
     store,
     logger,
+    planRules,
   });
   const marketBus = hub.forModule('market-data');
   const ofType = <K extends BusEventType>(type: K): TypedEnvelope<K>[] =>
@@ -88,6 +93,25 @@ describe('LevelsService', () => {
     expect(store.saved).toHaveLength(2);
     expect(ofType('levels.ready')).toHaveLength(1);
     expect(ofType('levels.ready')[0].payload).toHaveLength(2);
+  });
+
+  it('adds the past breaks only when the ranked table is on', async () => {
+    const planRules: RulesConfig = {
+      ...rules,
+      morningPlan: { ...rules.morningPlan, stopAtrDaily: 0.1 },
+      planRank: { ...rules.planRank, enabled: true },
+    };
+    for (const [used, breaks] of [
+      [undefined, undefined],
+      [rules, undefined],
+      [planRules, 1],
+    ] as const) {
+      const { service, repository } = await setup(['NSE:TCS'], used);
+      const last = dailyHistory('NSE:TCS').slice(-1)[0];
+      await repository.upsertDaily([{ ...last, high: 111 }]);
+      const [ready] = await service.run(['NSE:TCS']);
+      expect(ready.pastBreaks?.breaks).toBe(breaks);
+    }
   });
 
   it('excludes a symbol with missing history and alerts instead of guessing', async () => {

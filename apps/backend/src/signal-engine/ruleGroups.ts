@@ -7,9 +7,10 @@ export const SETUP_OF: ReadonlyArray<readonly [RegExp, string]> = [
   [/^A(\d|_)/, 'ORB'],
   [/^B(\d|_)/, 'LEVEL_BREAKOUT'],
   [/^C(\d|_)/, 'VWAP_PULLBACK'],
+  [/^MP_/, 'MORNING_PLAN'],
   [/^P\d/, 'PRACTICE'],
   [/^F\d/, 'FILTERS'],
-  [/^(SCORE|DAY_RANK|ROOM|MIN_PROFIT|BIG_\w+)$/, 'FILTERS'],
+  [/^(SCORE|DAY_RANK|ROOM|MIN_PROFIT|COST_MULTIPLE|(BIG|ATR)_\w+)$/, 'FILTERS'],
 ];
 
 /** Preconditions that only say "not this setup's time": not a near miss. */
@@ -29,6 +30,7 @@ export const LAST_RULE: Readonly<Record<string, string>> = {
   ORB: 'A6',
   LEVEL_BREAKOUT: 'B7',
   VWAP_PULLBACK: 'C7',
+  MORNING_PLAN: 'MP_NEWS',
 };
 
 export const setupOf = (id: string): string | undefined =>

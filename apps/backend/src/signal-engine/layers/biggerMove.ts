@@ -4,7 +4,7 @@ import { rules, type RulesConfig } from '../../config/rules';
 import { ratesFor } from '../../shared/charges';
 import type { Direction } from '../../shared/direction';
 import { levelsAhead } from '../../shared/levelsAhead';
-import { costToRiskOf, minimumMove } from '../../shared/tradeCost';
+import { minimumMove } from '../../shared/tradeCost';
 import type { IndicatorSnapshot } from '../../types/indicators';
 import type { LevelsSnapshot } from '../../types/levels';
 import type { RuleResult } from '../../types/signal';
@@ -12,6 +12,7 @@ import type { SetupCandidate } from '../context';
 import { fmt, rule } from '../rule';
 import { roundToTick } from '../tick';
 import { roomAhead } from '../tradePlan';
+import { chargesRule } from './chargesRule';
 import type { StopOutcome } from './stop';
 import type { Targets } from './targets';
 
@@ -27,6 +28,27 @@ export interface SetupView {
   window: readonly IndicatorSnapshot[];
 }
 
+const closedBefore = (
+  snapshot: IndicatorSnapshot,
+  longer: readonly IndicatorSnapshot[] | undefined,
+) => (longer ?? []).filter((c) => c.ts.getTime() < snapshot.ts.getTime());
+
+/**
+ * The last 15-minute candle that closed before the 5-minute candle
+ * `snapshot`. Undefined when there is none, or it is dirty or too old.
+ */
+export function latestLonger(
+  snapshot: IndicatorSnapshot,
+  longer: readonly IndicatorSnapshot[] | undefined,
+): IndicatorSnapshot | undefined {
+  const candle = closedBefore(snapshot, longer).at(-1);
+  return candle &&
+    !candle.dirty &&
+    snapshot.ts.getTime() - candle.ts.getTime() <= SETUP_LIFE_MS
+    ? candle
+    : undefined;
+}
+
 /**
  * Off: the 5-minute candles. With `biggerMoves` on: today's 15-minute candles
  * that closed before the 5-minute candle `snapshot`, so that candle can time
@@ -39,13 +61,9 @@ export function setupView(
   config: RulesConfig = rules,
 ): SetupView | undefined {
   if (!config.biggerMoves.enabled) return { candle: snapshot, window };
-  const at = snapshot.ts.getTime();
-  const closed = (longer ?? []).filter((c) => c.ts.getTime() < at);
-  const candle = closed[closed.length - 1];
-  if (!candle || candle.dirty || at - candle.ts.getTime() > SETUP_LIFE_MS) {
-    return undefined;
-  }
-  return { candle, window: closed };
+  const candle = latestLonger(snapshot, longer);
+  if (!candle) return undefined;
+  return { candle, window: closedBefore(snapshot, longer) };
 }
 
 /**
@@ -203,29 +221,7 @@ export function computeLevelTarget(
   );
   const results: RuleResult[] = [roomResult];
   if (roomResult.passed) {
-    // The ratio does not depend on the size, so one full position is enough.
-    const quantity =
-      (riskConfig.capital * riskConfig.maxPositionValuePct) / entry;
-    const cost = costToRiskOf(
-      {
-        side: dir.side,
-        entry,
-        stopLoss: stop.stop,
-        t2: target,
-        quantity,
-        riskPerShare: risk,
-      },
-      ratesFor(istDate(at)),
-    );
-    results.push(
-      rule(
-        'BIG_COST',
-        cost !== undefined && cost.ratio <= riskConfig.maxCostToRiskR,
-        `charges ${fmt(cost?.ratio ?? Number.NaN)}R <= ${
-          riskConfig.maxCostToRiskR
-        }R`,
-      ),
-    );
+    results.push(chargesRule('BIG_COST', dir, entry, stop, target, at));
   }
   return { t1: target, t2: target, results };
 }

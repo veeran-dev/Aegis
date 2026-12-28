@@ -3,6 +3,7 @@ import type { AnyEnvelope } from '../bus/envelope';
 import type { BusEventType } from '../bus/events';
 import { formatIst } from '../clock/ist';
 import type { AppLogger, LogFields } from './appLogger';
+import { rankText } from '../shared/planText';
 
 export type TraceLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -30,6 +31,7 @@ const INFO_EVENTS: ReadonlySet<BusEventType> = new Set<BusEventType>([
   'killswitch.tripped',
   'regime.updated',
   'watchlist.selected',
+  'plan.ready',
   'levels.ready',
   'news.scored',
   'candle.repaired',
@@ -207,6 +209,23 @@ export function describeEvent(
     case 'watchlist.selected':
       return line(
         `${envelope.payload.stage}: ${envelope.payload.selected.join(', ')}`,
+      );
+    case 'plan.ready':
+      return line(
+        `${envelope.payload.stage}: ${envelope.payload.plans
+          .map((p) =>
+            p.reason
+              ? `${p.symbol} no plan (${p.reason})`
+              : `${p.symbol} ${p.sides
+                  .map(
+                    (s) =>
+                      `${s.side} ${round(s.level)} stop ${s.stop} target ${
+                        s.target
+                      }`,
+                  )
+                  .join(', ')}${p.rank ? ` [${rankText(p)}]` : ''}`,
+          )
+          .join('; ')}`,
       );
   }
 }

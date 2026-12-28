@@ -714,3 +714,8 @@ Build data first, decisions second, money last.
 | M9 Live (small) | KiteBroker, smallest size, confirmations | Only after M8 review and confirming current broker/SEBI requirements |
 
 Each milestone ends with a replay of recorded days and a review of the logged events before moving on.
+
+## Daily picks (`src/picks`)
+
+Makes, stores and checks the evening list of stocks ([picks.md](picks.md)). It reads NSE's daily prices through
+`src/swing`, writes only `daily_pick_runs` and `daily_picks`, and is not connected to the bus, the risk manager or execution.

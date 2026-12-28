@@ -771,3 +771,176 @@ describe('ranking during the day', () => {
     expect(first()).toBe(INFY);
   });
 });
+
+describe('morning plan', () => {
+  const stocks = ['NSE:A', 'NSE:B', 'NSE:C'];
+  const config: RulesConfig = {
+    ...rules,
+    morningPlan: { ...rules.morningPlan, enabled: true, maxTrades: 1 },
+  };
+  const time = (i: number) =>
+    new Date(istAt('09:20:00').getTime() + i * 5 * 60_000);
+
+  /** Feeds 5m candles from 09:15; each stock's closes, the Nifty rising. */
+  function day(
+    closes: Record<string, number[]>,
+    volumes: number[] = [],
+    used: RulesConfig = config,
+    moves: number[] = [],
+  ) {
+    const h = harness({ stocks, config: used });
+    h.hub
+      .forModule('market-data')
+      .emit('feed.health', { state: 'HEALTHY', staleSymbols: [] });
+    h.levelsBus.emit('levels.ready', [
+      levels({ symbol: INDEX, pdc: 24_000 }),
+      ...stocks.map((symbol, k) =>
+        levels({
+          symbol,
+          pdh: 505,
+          pdl: 490,
+          pdc: 500,
+          atrDaily: moves[k] ?? 20,
+        }),
+      ),
+    ]);
+    const length = closes[stocks[0]].length;
+    for (let i = 0; i < length; i += 1) {
+      h.clock.advanceTo(new Date(time(i).getTime() + 1000));
+      const nifty = { open: 24_100 + i, close: 24_110 + i, vwap: 24_050 };
+      const batch = [
+        snap(INDEX, '09:20', '5m', { ts: time(i), ...nifty }),
+        ...stocks.map((symbol, k) =>
+          snap(symbol, '09:20', '5m', {
+            ts: time(i),
+            open: closes[symbol][i - 1] ?? closes[symbol][i],
+            close: closes[symbol][i],
+            high: closes[symbol][i],
+            low: closes[symbol][i],
+            volRatioTod: volumes[k] ?? 2,
+            volTodSessions: 10,
+          }),
+        ),
+      ];
+      for (const s of batch) {
+        h.history.bySymbol.set(s.symbol, [
+          ...(h.history.bySymbol.get(s.symbol) ?? []),
+          s,
+        ]);
+      }
+      if ((i + 1) % 3 === 0) {
+        for (const symbol of [INDEX, ...stocks]) {
+          h.emit(
+            snap(symbol, '09:20', '15m', {
+              ts: time(i),
+              ...(symbol === INDEX
+                ? { ...nifty, ema9: 24_090, ema20: 24_050 }
+                : {}),
+            }),
+          );
+        }
+      }
+      batch.forEach((s) => h.emit(s));
+    }
+    return h;
+  }
+  const quiet = [500, 501, 502, 503, 503, 503];
+  const taken = (h: Harness) =>
+    h.ofType('signal.created').map((e) => e.payload.symbol);
+
+  it('publishes the list before the open and again at 09:30', () => {
+    const h = day({
+      'NSE:A': [500, 507, 502],
+      'NSE:B': quiet.slice(0, 3),
+      'NSE:C': quiet.slice(0, 3),
+    });
+    const [first, second] = h.ofType('plan.ready').map((e) => e.payload);
+    expect(first.stage).toBe('BEFORE_OPEN');
+    expect(first.plans.map((p) => p.sides[0].level)).toEqual([505, 505, 505]);
+    expect(second.stage).toBe('OPENING_RANGE');
+    expect(second.plans.map((p) => p.sides[0].level)).toEqual([507, 505, 505]);
+    expect(h.ofType('plan.ready')).toHaveLength(2);
+  });
+
+  it('takes the first to break; a later one finds the limit used', () => {
+    const h = day({
+      'NSE:A': [500, 501, 502, 503, 503, 506],
+      'NSE:B': quiet,
+      'NSE:C': [500, 501, 502, 503, 506, 507],
+    });
+    expect(taken(h)).toEqual(['NSE:C']);
+    expect(
+      h
+        .ofType('rule.evaluated')
+        .map((e) => e.payload)
+        .filter((e) => e.reason?.includes('MP_LIMIT'))
+        .map((e) => e.symbol),
+    ).toEqual(['NSE:A']);
+  });
+
+  it('takes the strongest volume when several break in the same candle', () => {
+    const break505 = [500, 501, 502, 503, 503, 506];
+    const h = day(
+      { 'NSE:A': break505, 'NSE:B': break505, 'NSE:C': break505 },
+      [2, 4, 3],
+    );
+    expect(taken(h)).toEqual(['NSE:B']);
+  });
+
+  describe('with the ranked table on', () => {
+    const ranked: RulesConfig = {
+      ...config,
+      planRank: { ...rules.planRank, enabled: true },
+    };
+    const break505 = [500, 501, 502, 503, 503, 506];
+
+    it('publishes the table and trades the pick, not a stronger reserve', () => {
+      const h = day(
+        { 'NSE:A': break505, 'NSE:B': break505, 'NSE:C': break505 },
+        [2, 9, 3],
+        ranked,
+        [20, 21, 24],
+      );
+      const [first] = h.ofType('plan.ready').map((e) => e.payload);
+      expect(first.plans.map((p) => [p.symbol, p.rank?.verdict])).toEqual([
+        ['NSE:C', 'PICK'],
+        ['NSE:B', 'RESERVE'],
+        ['NSE:A', 'RESERVE'],
+      ]);
+      expect(taken(h)).toEqual(['NSE:C']);
+      // One pick gets the whole budget, up to the cap of risk.ts.
+      expect(h.ofType('signal.created')[0].payload.sizeMultiplier).toBe(1);
+    });
+
+    it('hands the place on when the pick has no plan', () => {
+      const h = day(
+        { 'NSE:A': quiet, 'NSE:B': break505, 'NSE:C': break505 },
+        [],
+        ranked,
+        [20, 21, 40], // C moves too much: its stop would be too wide.
+      );
+      expect(taken(h)).toEqual(['NSE:B']);
+    });
+  });
+
+  it('gives the place back when an entry is rejected', () => {
+    const h = day({
+      'NSE:A': [500, 501, 502, 503, 503, 503],
+      'NSE:B': quiet,
+      'NSE:C': [500, 501, 502, 503, 506, 507],
+    });
+    expect(h.engine.stateOf('NSE:C')?.state).toBe('SIGNALED');
+    const [created] = h.ofType('signal.created');
+    h.risk.emit('risk.rejected', {
+      signal: created.payload,
+      decision: { approved: false },
+    } as never);
+    expect(h.engine.stateOf('NSE:C')?.state).not.toBe('SIGNALED');
+  });
+
+  it('publishes nothing while it is off', () => {
+    const h = harness();
+    openDay(h);
+    expect(h.ofType('plan.ready')).toEqual([]);
+  });
+});

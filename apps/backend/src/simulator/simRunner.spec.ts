@@ -267,6 +267,50 @@ describe('SimRunner', () => {
     ).toBeGreaterThan(10);
   });
 
+  it('leaves out stocks that do not move every day when dailyMovers is on', async () => {
+    const reasons = async (experiments: string[]) =>
+      (
+        await runner({
+          rulesConfig: applyRuleExperiments(experiments).config,
+        }).sim.run()
+      ).filtered;
+    expect(await reasons([])).toEqual([]);
+    // Moves 4% a day, but trades only about ₹2 crore.
+    expect(await reasons(['dailyMovers'])).toEqual([
+      {
+        symbol: STOCK,
+        reason: expect.stringMatching(/on only 0 of the last 10/) as string,
+      },
+    ]);
+  });
+
+  it('prepares only the best stocks of the day with the morning plan on', async () => {
+    const { config: plan } = applyRuleExperiments(['morningPlan']);
+    const { sim, events } = runner({ rulesConfig: plan });
+    await sim.run();
+    const plans = events.filter((e) => e.startsWith('plan.ready'));
+    expect(plans).toHaveLength(2);
+    expect(plans[0]).toContain('"stage":"BEFORE_OPEN"');
+    expect(plans[1]).toContain('"stage":"OPENING_RANGE"');
+  });
+
+  it('knows the sector of a stock outside the Nifty 100', async () => {
+    const outside = 'NSE:MTARTECH';
+    const data = dayData();
+    const { sim, events } = runner({
+      data: {
+        ...data,
+        instruments: [INDEX, outside],
+        daily: data.daily.map((d) =>
+          d.symbol === STOCK ? { ...d, symbol: outside } : d,
+        ),
+      },
+    });
+    await sim.run();
+    const picks = events.find((e) => e.startsWith('watchlist.selected'));
+    expect(picks).toMatch(/"symbol":"NSE:MTARTECH","sector":"[A-Z]/);
+  });
+
   it('applies the gap filter to pre-open prices recorded before 09:12', async () => {
     const data = dayData();
     const early = kiteTickEvent('09:10:00', {

@@ -8,7 +8,11 @@ export interface AnnouncementSource {
 export interface LlmRequest {
   system: string;
   user: string;
-  temperature: number;
+  /** Left out for models that no longer accept it. */
+  temperature?: number;
+  effort?: 'low' | 'medium' | 'high';
+  /** JSON schema the answer must follow. */
+  schema?: Record<string, unknown>;
   maxTokens: number;
   timeoutMs: number;
 }

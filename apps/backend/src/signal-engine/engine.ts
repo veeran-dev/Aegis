@@ -8,10 +8,22 @@ import type { AppLogger } from '../logger/appLogger';
 import type { FeedState } from '../types/core';
 import type { IndicatorSnapshot } from '../types/indicators';
 import type { LevelsSnapshot } from '../types/levels';
+import type { PlanRank, StockPlan } from '../types/plan';
 import type { Bias, Signal } from '../types/signal';
 import { ContextBuilder } from './contextBuilder';
-import { evaluateStock, type EvaluationInput } from './evaluate';
+import {
+  evaluateStock,
+  type EvaluationInput,
+  type EvaluationResult,
+} from './evaluate';
 import { rankStocks } from './dayRank';
+import {
+  evaluateMorningPlan,
+  limitPlanned,
+  openingRange,
+  planStock,
+} from './morningPlan';
+import { rankPlans } from './planRank';
 import { evaluatePractice } from './practice';
 import { checkTradePlan, type RankPlace } from './tradePlan';
 import { isNiftyShock } from './layers/gates';
@@ -62,6 +74,8 @@ interface SymbolRuntime {
   lastStopOutIndex?: number;
   /** Practice mode takes one trade per stock per day. */
   practiceTaken?: boolean;
+  /** The morning plan trades a stock once a day. */
+  tradedToday?: boolean;
 }
 
 interface Batch {
@@ -106,6 +120,8 @@ export class SignalEngine {
    * it is disabled): then every watchlist stock may trade.
    */
   private selected: ReadonlySet<string> | undefined;
+  /** Today's table of the morning plan; empty with `planRank` off. */
+  private planRanks: ReadonlyMap<string, PlanRank> = new Map();
   private latestIndex5m: IndicatorSnapshot | undefined;
   /** Latest day rank of each watched stock; empty until the first ranking. */
   private dayRanks: ReadonlyMap<string, RankPlace> = new Map();
@@ -139,6 +155,7 @@ export class SignalEngine {
     this.shockUntil = Number.NEGATIVE_INFINITY;
     this.indexLevels = undefined;
     this.selected = undefined;
+    this.planRanks = new Map();
     this.latestIndex5m = undefined;
     this.dayRanks = new Map();
     for (const symbol of this.stocks) {
@@ -205,6 +222,8 @@ export class SignalEngine {
       const { symbol } = e.payload;
       this.tradesToday += 1;
       this.openPositions.set(symbol, this.deps.sectors.sectorOf(symbol));
+      const traded = this.runtimes.get(symbol);
+      if (traded) traded.tradedToday = true;
       this.apply(symbol, { type: 'POSITION_OPENED' });
     });
     bus.on('position.closed', (e) => {
@@ -262,6 +281,7 @@ export class SignalEngine {
       ),
       index: this.indexLevels ? 'ok' : 'missing',
     });
+    this.publishPlan('BEFORE_OPEN');
   }
 
   private onLevelsUpdated(list: readonly LevelsSnapshot[]): void {
@@ -343,11 +363,24 @@ export class SignalEngine {
     this.updateRegime(batch);
     this.updateBiases(batch);
     this.updateDayRanks(batch);
+    const { enabled: planned, rangeMinutes } = this.config.morningPlan;
+    if (
+      planned &&
+      istMinutesOfDay(new Date(at)) === parseHhmm('09:15') + rangeMinutes
+    ) {
+      this.publishPlan('OPENING_RANGE', batch);
+    }
 
     const candidates: Array<{ signal: Signal; score: number }> = [];
     const reasons: Record<string, number> = {};
     const notSelected: string[] = [];
     const noSnapshot: string[] = [];
+    const checks: Array<{
+      symbol: string;
+      runtime: SymbolRuntime;
+      input: EvaluationInput;
+      result: EvaluationResult;
+    }> = [];
     for (const symbol of this.stocks) {
       // Not picked by today's scanner: no new trades (no evaluation either).
       if (!this.isSelected(symbol)) {
@@ -361,13 +394,34 @@ export class SignalEngine {
         continue;
       }
       const input = this.inputFor(symbol, runtime, snapshot);
-      const place = this.dayRanks.get(symbol);
       const result = checkTradePlan(
-        evaluateStock(input, this.config),
+        planned
+          ? evaluateMorningPlan(
+              {
+                ...input,
+                ...this.indexContext(),
+                taken: runtime.tradedToday === true,
+                rank: this.planRanks.get(symbol),
+              },
+              this.config,
+            )
+          : evaluateStock(input, this.config),
         input,
-        place,
+        this.dayRanks.get(symbol),
         this.config,
       );
+      checks.push({ symbol, runtime, input, result });
+    }
+    const outcomes = planned
+      ? limitPlanned(
+          checks.map((c) => c.result),
+          this.plannedTradesLeft(),
+          this.config,
+        )
+      : checks.map((c) => c.result);
+    for (const [i, { symbol, runtime, input }] of checks.entries()) {
+      const result = outcomes[i];
+      const place = this.dayRanks.get(symbol);
       const { evaluation } = result;
       this.deps.bus.emit('rule.evaluated', evaluation);
       const reason =
@@ -390,14 +444,11 @@ export class SignalEngine {
       });
       if (result.signal && result.score !== undefined) {
         candidates.push({ signal: result.signal, score: result.score });
-      } else if (this.config.practice.enabled) {
+      } else if (this.config.practice.enabled && !planned) {
         const found = evaluatePractice(
           {
             ...input,
-            indexWindow: this.latestIndex5m
-              ? this.contexts.windowFor(this.indexSymbol, this.latestIndex5m)
-              : [],
-            indexPreviousClose: this.indexLevels?.pdc,
+            ...this.indexContext(),
             taken: runtime.practiceTaken === true,
           },
           this.config,
@@ -431,6 +482,70 @@ export class SignalEngine {
     this.emitRanked(candidates);
   }
 
+  /** Today's index candles and its previous close. */
+  private indexContext() {
+    return {
+      indexWindow: this.latestIndex5m
+        ? this.contexts.windowFor(this.indexSymbol, this.latestIndex5m)
+        : [],
+      indexPreviousClose: this.indexLevels?.pdc,
+    };
+  }
+
+  /** Morning-plan trades still free today; waiting entries hold their place. */
+  private plannedTradesLeft(): number {
+    const waiting = [...this.runtimes.values()].filter(
+      (r) => r.machine.state === 'SIGNALED',
+    ).length;
+    return this.config.morningPlan.maxTrades - this.tradesToday - waiting;
+  }
+
+  /** Publishes the day's list: levels, stops and targets of every pick. */
+  private publishPlan(
+    stage: 'BEFORE_OPEN' | 'OPENING_RANGE',
+    batch?: Batch,
+  ): void {
+    if (!this.config.morningPlan.enabled) return;
+    const found = this.stocks.flatMap((symbol): StockPlan[] => {
+      const levels = this.runtimes.get(symbol)?.levels;
+      if (!levels || !this.isSelected(symbol)) return [];
+      const snapshot = batch?.snap5.get(symbol);
+      const range = snapshot
+        ? openingRange(this.contexts.windowFor(symbol, snapshot), this.config)
+        : undefined;
+      if (batch && !range) {
+        return [{ symbol, sides: [], reason: 'opening range not complete' }];
+      }
+      return [
+        planStock(levels, range, this.contexts.tickSize(symbol), this.config),
+      ];
+    });
+    const plans = this.config.planRank.enabled ? this.rankPlans(found) : found;
+    this.deps.bus.emit('plan.ready', {
+      at: this.deps.clock.now(),
+      stage,
+      plans,
+    });
+  }
+
+  /** The day's table; a pick that lost its plan hands its place on. */
+  private rankPlans(plans: readonly StockPlan[]): StockPlan[] {
+    const order = [...(this.selected ?? this.stocks)];
+    const ranked = rankPlans(
+      plans.flatMap((plan) => {
+        const levels = this.runtimes.get(plan.symbol)?.levels;
+        return levels
+          ? [{ plan, levels, scannerPlace: order.indexOf(plan.symbol) }]
+          : [];
+      }),
+      this.config,
+    );
+    this.planRanks = new Map(
+      ranked.flatMap((p) => (p.rank ? [[p.symbol, p.rank]] : [])),
+    );
+    return ranked;
+  }
+
   private inputFor(
     symbol: string,
     runtime: SymbolRuntime,
@@ -462,7 +577,7 @@ export class SignalEngine {
       machineState: runtime.machine.state,
       snapshot,
       window: this.contexts.windowFor(symbol, snapshot),
-      ...(this.config.biggerMoves.enabled
+      ...(this.config.biggerMoves.enabled || this.config.atrPlan.enabled
         ? { longerWindow: this.contexts.longerWindowFor(symbol, snapshot.ts) }
         : {}),
       levels: runtime.levels,

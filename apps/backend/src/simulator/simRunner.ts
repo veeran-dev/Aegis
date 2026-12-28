@@ -280,7 +280,7 @@ export class SimRunner {
   /**
    * A replay trades the recorded stocks, minus those the scanner's filters
    * refuse. Every other pick limit is lifted, because the recorded stocks were
-   * already ranked on the day.
+   * already ranked on the day. The morning plan ranks them again itself.
    */
   private selection(): Pick<
     TradingSystemDeps,
@@ -289,19 +289,29 @@ export class SimRunner {
     const stocks = this.deps.data.instruments.filter(
       (s) => s !== 'NSE:NIFTY 50',
     );
-    const nifty100 = Nifty100CsvUniverse.inDirectory(
-      REFERENCE_DATA_DIR,
+    // The Nifty 500 file covers stocks outside the Nifty 100. Without it their
+    // sector is unknown, and one open position would block every other stock.
+    const files = [
+      scannerConfig.widerPool.nifty500File,
       scannerConfig.nifty100File,
-      () => this.clock.now(),
-      scannerConfig.universeFileMaxAgeDays,
+    ].map((file) =>
+      Nifty100CsvUniverse.inDirectory(
+        REFERENCE_DATA_DIR,
+        file,
+        () => this.clock.now(),
+        scannerConfig.universeFileMaxAgeDays,
+      ),
     );
     const sectors = async () => {
-      try {
-        return (await nifty100.load()).sectors;
-      } catch {
-        // Without the file sectors are unknown, as before a scan.
-        return {};
+      let known: Readonly<Record<string, string>> = {};
+      for (const file of files) {
+        try {
+          known = { ...known, ...(await file.load()).sectors };
+        } catch {
+          // Without the file these sectors stay unknown, as before a scan.
+        }
       }
+      return known;
     };
     return {
       scannerConfig: {
@@ -310,8 +320,10 @@ export class SimRunner {
         widerPool: { ...scannerConfig.widerPool, enabled: false },
         widerWatch: { ...scannerConfig.widerWatch, enabled: false },
         topN: stocks.length,
-        maxPerSector: stocks.length,
-        maxPerGroup: stocks.length,
+        // The morning plan picks its own few, with the live caps.
+        ...(this.deps.rulesConfig?.morningPlan.enabled
+          ? {}
+          : { maxPerSector: stocks.length, maxPerGroup: stocks.length }),
       },
       universe: {
         load: async () => ({

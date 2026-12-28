@@ -1,9 +1,11 @@
 import { scannerConfig, watchCount } from '../config/scanner';
 import type { DailyCandle } from '../types/candle';
+import { rules } from '../config/rules';
 import type { ScanCandidate } from '../types/scanner';
 import {
   buildCandidate,
   mostTraded,
+  notADailyMover,
   selectWatchlist,
   type CandidateInput,
 } from './rank';
@@ -330,5 +332,53 @@ describe('watchCount', () => {
         widerWatch: { ...widerWatch, topN: 2 },
       }).selected,
     ).toHaveLength(2);
+  });
+});
+
+describe('daily movers', () => {
+  const rule = rules.dailyMovers;
+  /** `good` days of 2% with ₹100 crore, then `poor` ones. */
+  const mixed = (good: number, poor: Parameters<typeof daily>[1]) => [
+    ...daily('X', { days: good }),
+    ...daily('X', { days: rule.days - good, ...poor }),
+  ];
+
+  it('needs 8 good days of the last 10', () => {
+    expect(notADailyMover(mixed(8, { rangePct: 1 }), rule)).toBeUndefined();
+    expect(notADailyMover(mixed(7, { rangePct: 1 }), rule)).toBe(
+      'moved 1.5% with ₹100 crore traded on only 7 of the last 10 days, needs 8',
+    );
+  });
+
+  it('counts range and turnover on the same day, at the limit included', () => {
+    expect(
+      notADailyMover(daily('X', { rangePct: 1.5 }), {
+        ...rule,
+        minRangePct: 1.499,
+      }),
+    ).toBeUndefined();
+    expect(notADailyMover(daily('X', { volume: 1_000_000 }), rule)).toBe(
+      undefined,
+    );
+    expect(notADailyMover(daily('X', { volume: 999_999 }), rule)).toContain(
+      'only 0',
+    );
+    expect(notADailyMover([], rule)).toContain('only 0 of the last 0 days');
+  });
+
+  it('refuses a stock whose average comes from a few wild days', () => {
+    const wild = [
+      ...daily('X', { days: 7, rangePct: 1 }),
+      ...daily('X', { days: 3, rangePct: 8 }),
+    ];
+    const run = (movers: boolean) =>
+      buildCandidate(
+        input('X', {
+          daily: wild,
+          ...(movers ? { dailyMovers: { ...rule, enabled: true } } : {}),
+        }),
+      ).excludedReason;
+    expect(run(false)).toBeUndefined();
+    expect(run(true)).toContain('on only 3 of the last 10 days');
   });
 });

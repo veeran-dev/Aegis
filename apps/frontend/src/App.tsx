@@ -67,6 +67,7 @@ export function App() {
         <a href="/" aria-current="page">Market Desk</a>
         <a href="http://127.0.0.1:3000/chart/index.html">Live Chart</a>
         <a href="http://127.0.0.1:3000/chart/dashboard.html">Trading Analytics</a>
+        <a href="http://127.0.0.1:3000/chart/picks.html">Daily Picks</a>
       </nav>
       <div className="page-heading"><div><div className="eyebrow"><span className="live-dot" /> OPERATOR WORKSPACE <span className="muted">/ OVERVIEW</span></div><h1>Market overview<span className="heading-period">.</span></h1><p>A read-only view of your market data and trading runtime.</p></div>
         <div className="session-label">LOCAL SESSION <span>●</span> READ ONLY</div></div>

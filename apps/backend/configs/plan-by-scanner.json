@@ -1,0 +1,7 @@
+{
+  "name": "plan-by-scanner",
+  "description": "The same table in the scanner's order, to see what the ranking itself adds.",
+  "experiments": [
+    "planByScanner"
+  ]
+}

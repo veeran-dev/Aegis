@@ -1,5 +1,6 @@
 import { SimClock } from '../clock/simClock';
 import { InProcessBus } from '../bus/inProcessBus';
+import { rules } from '../config/rules';
 import { scannerConfig } from '../config/scanner';
 import { RecordingLogger } from '../../test/mocks/memoryEventStore';
 import { istTime } from '../../test/factories/risk';
@@ -79,6 +80,18 @@ describe('Scanner', () => {
     ).toBeCloseTo(3, 6);
     expect(selections.map((s) => s.stage)).toEqual(['PRE_MARKET', 'PRE_OPEN']);
     expect(scanner.selection?.stage).toBe('PRE_OPEN');
+  });
+
+  it('applies the daily-movers rule only while it is switched on', async () => {
+    const dailyMovers = { ...rules.dailyMovers, minRangePct: 3.5 };
+    const run = (enabled: boolean) =>
+      setup('08:40:00', {
+        dailyMovers: { ...dailyMovers, enabled },
+      }).scanner.run('PRE_MARKET', universe);
+    expect((await run(false))?.selected).toHaveLength(2);
+    const strict = await run(true);
+    expect(strict?.selected).toEqual([]);
+    expect(strict?.candidates[0].excludedReason).toContain('moved 3.5%');
   });
 
   it('uses universe sectors for the cap, with data-ref sectors taking priority', async () => {

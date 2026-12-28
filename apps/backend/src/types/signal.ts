@@ -4,6 +4,8 @@ export type SetupName =
   | 'ORB'
   | 'LEVEL_BREAKOUT'
   | 'VWAP_PULLBACK'
+  /** Prepared before the open (rules.ts `morningPlan`). */
+  | 'MORNING_PLAN'
   /** Practice mode only (paper). */
   | 'PRACTICE_GAP'
   | 'PRACTICE_ORB';

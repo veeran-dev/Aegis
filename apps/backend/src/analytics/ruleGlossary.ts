@@ -64,6 +64,20 @@ export const RULE_LABELS: Readonly<Record<string, string>> = {
   BIG_STOP: 'Stop beyond the last swing would be too wide',
   BIG_TARGET: 'No target far enough within the usual daily move',
   BIG_COST: 'Charges too large for this stop',
+  // Cost filter and ATR plan (off unless switched on)
+  COST_MULTIPLE: 'Target too small for the cost of the trade',
+  ATR_STOP: 'Stop from the average candle size would be too wide',
+  ATR_TARGET: 'Stock too quiet: the ATR target is too near for the stop',
+  ATR_COST: 'Charges too large for this stop',
+  // Morning plan (off unless switched on)
+  MP_LEVEL: 'Planned level broken',
+  MP_CANDLE: 'Breaking candle closed the wrong way',
+  MP_VOLUME: 'Not enough volume behind the break',
+  MP_NIFTY: 'Nifty is not moving the same way',
+  MP_CHASE: 'Price already too far past the level',
+  MP_NEWS: 'News against the trade',
+  MP_RESERVE: 'A reserve: the top picks go first',
+  MP_LIMIT: "The day's trades are already taken",
   // Penalty scoring
   REGIME_FIT: 'Nifty not trending in the trade direction',
   C6_VOL: 'Trigger candle volume too low',
@@ -124,6 +138,7 @@ export const SETUP_LABELS: Readonly<Record<string, string>> = {
   PRACTICE: 'Practice',
   PRACTICE_GAP: 'Practice: gap that keeps going',
   PRACTICE_ORB: 'Practice: first 30-minute breakout',
+  MORNING_PLAN: 'Morning plan',
 };
 
 export const ruleLabel = (id: string): string => RULE_LABELS[id] ?? id;

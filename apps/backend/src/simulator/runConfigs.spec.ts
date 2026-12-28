@@ -73,12 +73,22 @@ describe('run configs (configs/*.json)', () => {
   it('every shipped config is valid', () => {
     const shipped = loadAllRunConfigs();
     expect(shipped.map((c) => c.name).sort()).toEqual([
+      'atr-plan',
       'bigger-moves',
       'combined',
+      'cost-atr-movers',
+      'cost-filter-3',
+      'cost-filter-4',
+      'daily-movers',
       'day-rank',
       'min-profit',
+      'morning-plan',
+      'morning-plan-movers',
       'next-level',
       'orb-lite',
+      'plan-by-expected',
+      'plan-by-profit',
+      'plan-by-scanner',
       'practice',
       'room-check',
       'scoring',

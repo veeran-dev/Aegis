@@ -1,0 +1,5 @@
+{
+  "name": "morning-plan",
+  "description": "Prepare 10 stocks before the open, each with a level, stop and target; trade only the first 3 that break their level with volume and Nifty behind them.",
+  "experiments": ["morningPlan"]
+}

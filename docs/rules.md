@@ -373,18 +373,20 @@ if (failed.length) { log("FILTER_REJECT", failed); return null; }
 
 ### 7.1 Trade plan checks (all off)
 
-Three checks on a finished signal, each with its own switch in `config/rules.ts`. They can only skip a signal; they never change its entry, stop, targets or size, and the risk manager still checks everything after them. They apply to practice entries too. A skipped signal reads `trade plan failed: <IDs>`.
+Four checks on a finished signal, each with its own switch in `config/rules.ts`. They can only skip a signal; they never change its entry, stop, targets or size, and the risk manager still checks everything after them. They apply to practice entries too. A skipped signal reads `trade plan failed: <IDs>`.
 
 | ID | Switch | Rule |
 |---|---|---|
 | `DAY_RANK` | `dayRank.enabled` | The stock is in the first 10 of the watched stocks. Ranked at 09:45 and every 30 minutes, half on volume so far against the usual volume by that time, half on the usual daily move (daily ATR %) |
 | `ROOM` | `room.enabled` | Room ahead ≥ 1.5 × the stop distance and ≥ the smallest target the risk limits allow (about 1.06% at current charges) |
+| `COST_MULTIPLE` | `costFilter.enabled` | Gain at the final target ≥ 3 × the full round-trip cost: brokerage, STT, exchange and SEBI fees, stamp duty, GST and 0.15% slippage (`costFilter.minMultiple`) |
 | `MIN_PROFIT` | `plannedProfit.enabled` | Planned profit after charges and 0.15% slippage ≥ ₹200 |
 
 - **Volume only raises a rank.** Normal, low and unknown volume all count the same, so a steady stock that usually moves well can rank high on a normal-volume day.
 - **Room ahead** is the nearer of the next real level (yesterday's high or low, daily swings; pivots are not counted) and what is left of the usual daily move, measured from today's opposite extreme. Example (SELL at 500, today's high 504, usual move 10): the usual move ends at 494, so at most 6 is left.
 - **Planned profit** is half at T1 and half at T2, at the size the risk limits give, including half size on sideways days. A target beyond the room counts only up to the room, so a far target cannot pass the check.
-- If levels or charge rates are missing, `ROOM` and `MIN_PROFIT` skip the trade.
+- **Cost multiple** uses the real quantity and that day's charge rates. The cost is about 0.256% of the trade value, so 3 × needs a target about 0.77% away and 4 × about 1.02%. Example (SELL at 161.33, target 160.93, 309 shares): the target gains ₹123.60 and the round trip costs ₹127.71, so the target is 0.97 × the cost and the signal is rejected.
+- If levels or charge rates are missing, `ROOM` and `MIN_PROFIT` skip the trade. Without charge rates `COST_MULTIPLE` does too.
 
 ---
 
@@ -456,7 +458,138 @@ Example: buy at 500. The latest 15-minute low is 497, only 0.6% away, so the sto
 
 **Exits.** Only the stop, the target, bad news, the kill switch and 15:15 close such a trade. There is no half exit at 1R, and the VWAP exit (M5), time stop (M6) and trailing (M8, M9) are not used, because they are sized for tight stops. T1 and T2 hold the same price, which is how the app recognises these trades after a restart.
 
-**It removes the clash, not the losses.** In a candle replay of 71 days (17 April to 2 November 2026, 30 stocks a day) with scoring on, approved signals went from 2 to 44. The 29 trades made a net loss of ₹475 (−0.16R on average).
+**It removes the clash, not the losses.** In a candle replay of 71 days (17 April to 2 November 2026, 30 stocks a day) with scoring on, approved signals went from 2 to 44. The 29 trades made a net loss of ₹475 (−0.16R on average). That replay did not know the sector of stocks outside the Nifty 100, so one open position blocked most others. With the sectors known: 51 approved, 34 trades, −₹2,934 (−0.32R).
+
+### 8.4 Stop and target from the ATR (`atrPlan`, off)
+
+ATR is the average size of the last 14 candles, so the plan adapts to how much the stock moves now. With `atrPlan.enabled` on, this replaces S2–S4 and section 9 for every setup of the rule set, with or without scoring.
+
+| ID | Rule |
+|---|---|
+| `ATR_STOP` | The widest of 2 × the 5-minute ATR, 1.5 × the 15-minute ATR, the setup's own level, and 1.05 × the smallest stop the charges limit accepts (about 0.75%). Skipped above 1.5%, or before today's first 15-minute candle has closed |
+| `ATR_TARGET` | One target for the whole position, 3 × the 15-minute ATR. Skipped when that is under 1.5 × the stop |
+| `ATR_COST` | The charges fit the limit for this exact stop and target |
+
+- **Why not the ATR alone.** A 5-minute ATR is about 0.23% of the price, so 2 × is about 0.45%. The charges limit in `risk.ts` needs about 0.71%, so every such trade would be rejected (the problem in 8.3). The stop is therefore moved out when the ATR gives less.
+- **A quiet stock is skipped, not stretched.** Its target stays at 3 × the 15-minute ATR. If that is too near for the wider stop, there is no trade.
+- **Exits** are the same as in 8.3: only the stop, the target, bad news, the kill switch and 15:15.
+- **With `biggerMoves` on too**, setups and the entry follow 8.3 and the stop and target follow this section.
+
+Example: buy at 500, 5-minute ATR 1.20, 15-minute ATR 3.00. The ATR distances are 2.40 and 4.50. The larger one counts and the charges need only about 3.75, so the stop is 495.50. The target is 509.00, which is 2 × the stop. With a 15-minute ATR of 1.80 the stop would be moved out to about 496.25 and the target would be 505.40, only 1.4 × the stop, so the trade is skipped.
+
+**Replay result** (17 April to 2 November 2026, 71 days, 30 stocks a day, scoring on, net after charges):
+
+| Run | Signals | Approved | Trades | Net | Average |
+|---|---|---|---|---|---|
+| scoring alone | 347 | 2 | 2 | −₹159 | −0.40R |
+| + `costFilter` 3 × | 82 | 2 | 2 | −₹159 | −0.40R |
+| + `costFilter` 4 × | 25 | 2 | 2 | −₹159 | −0.40R |
+| + `dailyMovers` | 265 | 2 | 2 | −₹159 | −0.40R |
+| + `atrPlan` | 774 | 315 | 202 | −₹10,331 | −0.21R |
+| + `atrPlan`, `dailyMovers` | 603 | 277 | 174 | −₹4,570 | −0.14R |
+| + all three | 588 | 277 | 174 | −₹4,570 | −0.14R |
+
+`atrPlan` lets trades through and `dailyMovers` improves them, but both halves of the period still lose. Keep all three off for paper trading until a run is positive over many days.
+
+### 8.5 Morning plan (`morningPlan`, off)
+
+A list of 10 stocks with every price ready before the open, and only the first few that break their level are traded. With `morningPlan.enabled` on, it takes the place of all other setups and of practice mode.
+
+**Before the open.** The scanner ranks its pool and picks the best 10 (`stocks`), with its usual sector and group limits. Each gets:
+
+| Price | How it is set |
+|---|---|
+| Buy level | Yesterday's high |
+| Sell level | Yesterday's low |
+| Stop distance | The larger of 0.25 × the usual daily move (daily ATR) and 1.05 × the closest stop the charges limit accepts (about 0.75%). At most 1.5% |
+| Target distance | 0.5 × the usual daily move, one target for the whole position. Under 1.5 × the stop the stock gets no plan |
+
+**At 09:30.** If the first 15 minutes went beyond a level, the level moves to their high (or low), so an old break cannot trigger. The distances stay the same.
+
+**Entry**, on 5-minute closes from 09:35 to 13:00:
+
+| ID | Rule |
+|---|---|
+| `MP_LEVEL` | This candle closed beyond the level and the one before did not |
+| `MP_CANDLE` | The candle closed in the trade's direction |
+| `MP_VOLUME` | Volume ≥ 1.5 × usual for that time of day |
+| `MP_NIFTY` | Nifty is on the same side of its previous close and of today's open |
+| `MP_CHASE` | The close is at most half the stop distance past the level |
+| `MP_NEWS` | No strong news against the trade |
+| `MP_LIMIT` | A trade is still free: the first 3 (`maxTrades`) are taken. An entry that is waiting holds its place and gives it back if it is not filled |
+
+- **First to trigger** follows the clock, one 5-minute candle after the other. When several stocks break in the same candle, the one with the strongest volume goes first.
+- **One trade a stock a day**, at full size. The stop and target keep their planned distances from the actual entry.
+- **Exits** as in 8.3: the stop, the target, bad news, the kill switch or 15:15.
+- **`risk.ts` still decides.** With `maxOpenPositions: 2` a third trade has to wait until one of the first two is closed; a break that comes earlier is rejected.
+- After a restart during the day the count of planned trades starts again; the risk manager's own daily limit does not.
+
+Example: yesterday's high 505, close 500, usual daily move 20. The list says buy above 505, stop 500, target 515. At 09:45 a candle closes at 506 on twice the usual volume while Nifty is up: the order is a limit at 506.25, stop 501.25, target 516.25.
+
+**Charges and order size.** Below about ₹66,667 an order, every charge is a percentage, so the size does not change the cost. Above it the brokerage stops at ₹20 an order:
+
+| Order | Charges, round trip | Share of the order |
+|---|---|---|
+| ₹20,000 | ₹21 | 0.107% |
+| ₹50,000 | ₹54 | 0.107% |
+| ₹66,667 | ₹71 | 0.107% |
+| ₹1,00,000 | ₹83 | 0.083% |
+| ₹2,00,000 | ₹119 | 0.060% |
+
+**Replay result** (17 April to 2 November 2026, 71 days, 10 picked from 30 stocks a day, net after charges):
+
+| Run | Trades | Wins | Net | Average |
+|---|---|---|---|---|
+| `morningPlan` | 103 | 33% | −₹8,490 | −0.18R |
+| `morningPlan` with 4 trades | 105 | 32% | −₹9,115 | −0.19R |
+| `morningPlan` + `dailyMovers` | 108 | 39% | −₹2,676 | −0.07R |
+| `morningPlan` + `costFilter` | 103 | 33% | −₹8,490 | −0.18R |
+
+Both halves lose in every run. The replayed days have no pre-open prices, so the picks were ranked without today's gap.
+
+### 8.6 Morning table: picks and reserves (`planRank`, off)
+
+Needs `morningPlan`. It compares the 10 prepared stocks in one table, with the same money for each, and decides who may trade.
+
+1. **Money.** `budget` (₹1,00,000) is split equally over `maxTrades` picks: ₹33,333 each, never more than `risk.ts` allows for one order. It only makes orders smaller.
+2. **Planned profit** = target distance × quantity − charges − 0.15% slippage. Under `minProfit` (₹240), or when one share costs more than the share of the money, the stock is `REJECTED`.
+3. **Order**, set by `by`:
+
+| `by` | Best first |
+|---|---|
+| `PROFIT` | Biggest planned profit |
+| `EXPECTED` | Best average result, after costs, of the same plan on the stock's own past breaks (up to 60 daily candles before today) |
+| `SCANNER` | The scanner's order |
+
+4. **The first 3 are `PICK`, the rest `RESERVE`.** A pick may trade on its first confirmed break. A reserve may trade only on its own fresh break from `reserveFrom` (11:00), and only when a trade is still free. An earlier break is passed over, not saved (`MP_RESERVE`).
+5. **A pick that loses its plan** by 09:30 hands its place to the next stock: the table is made again with the opening range.
+6. When several break in the same candle, the best place goes first.
+
+Example: price ₹500, usual daily move 4%. The target is 2% (₹10) away, ₹33,333 buys 66 shares, so the target brings ₹660, about ₹86 of costs go off, and the planned profit is ₹574.
+
+**Past breaks.** A day counts when it traded beyond the previous day's high or low. Daily candles don't show the order of prices, so a day that touched both the stop and the target counts as stopped, which makes the number cautious. With few breaks it is pulled towards the average of the whole list (`priorBreaks` 20). With under 25 daily candles a stock has no levels at all.
+
+**How often targets were reached** (4,812 breaks of the previous day's high or low, 199 stocks, 98 days, April to November 2026):
+
+| Target | Reached by 15:15 | Reached before the plan's stop |
+|---|---|---|
+| 0.5% | 67% | 60% |
+| 1% | 44% | 38% |
+| 1.5% | 29% | 25% |
+| 2% | 19% | 16% |
+| 3% | 8% | 7% |
+| 4% | 4% | 3% |
+
+**Replay result** (71 days, as in 8.5; orders are ₹33,333 here and ₹50,000 there, so compare the averages):
+
+| Run | Trades | Wins | Net | Average | Average with `dailyMovers` |
+|---|---|---|---|---|---|
+| `morningPlan` alone | 103 | 33% | −₹8,490 | −0.18R | −0.07R |
+| `SCANNER` | 76 | 25% | −₹8,984 | −0.41R | −0.21R |
+| `PROFIT` | 73 | 25% | −₹8,454 | −0.40R | −0.21R |
+| `EXPECTED` | 77 | 30% | −₹6,683 | −0.31R | −0.29R |
+
+No ranking beat the scanner's order in both halves with and without `dailyMovers`, and every table did worse than taking the first three to break.
 
 ---
 
@@ -542,7 +675,7 @@ Example: buy at 1,000 with the target just before R2 at 1,035. R1 at 1,018 break
 
 **`volumeExit`: leave when volume turns against the trade.** For a buy, close the trade (reason `VOLUME`) when a 5-minute candle falls with volume of at least 1.8 × usual, a body of at least half its range, and a close below the previous candle's low. It applies to every trade except practice trades.
 
-Replay result (17 April to 2 November 2026, 71 days, scoring and `biggerMoves` on):
+Replay result (17 April to 2 November 2026, 71 days, scoring and `biggerMoves` on; made before the replay knew the sectors of stocks outside the Nifty 100, so compare the rows only with each other):
 
 | Run | Trades | Net | Average |
 |---|---|---|---|
@@ -728,6 +861,12 @@ export const rules = {
   plannedProfit: { enabled: false, minRupees: 200, slippagePct: 0.15 },
   stop: { bufferAtr: 0.1, bufferTicks: 2, minRiskAtr: 0.5, maxRiskAtr: 1.5 },
   biggerMoves: { enabled: false, entryValidCandles: 3, minTargetR: 2, bufferPct: 0.05, minStopMargin: 1.05 },
+  costFilter: { enabled: false, minMultiple: 3, slippagePct: 0.15 },
+  atrPlan: { enabled: false, stopAtr5: 2, stopAtr15: 1.5, targetAtr15: 3, minTargetR: 1.5, minStopMargin: 1.05 },
+  dailyMovers: { enabled: false, days: 10, minDays: 8, minRangePct: 1.5, minTurnoverCrore: 100 },
+  morningPlan: { enabled: false, stocks: 10, maxTrades: 3, rangeMinutes: 15, until: "13:00", stopAtrDaily: 0.25,
+                 targetAtrDaily: 0.5, minStopMargin: 1.05, minVolRatio: 1.5, maxChaseR: 0.5, entryOffsetPct: 0.0005 },
+  planRank: { enabled: false, by: "PROFIT", budget: 100000, minProfit: 240, slippagePct: 0.15, reserveFrom: "11:00", priorBreaks: 20 },
   nextLevel: { enabled: false, minVolRatio: 1.2, stopBehindPct: 0.2, lockPct: 0.25, beforeLevelPct: 0.1, minNextPct: 0.4 },
   volumeExit: { enabled: false, minVolRatio: 1.8, minBodyPct: 0.5 },
   targets: { t1R: 1, t1ExitFrac: 0.5, t2R: 2, levelOffsetR: 0.1 },

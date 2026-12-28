@@ -1,0 +1,7 @@
+{
+  "name": "plan-by-profit",
+  "description": "The morning plan as a table ranked by planned profit: the best 3 are traded, the next ones are reserves from 11:00.",
+  "experiments": [
+    "planByProfit"
+  ]
+}

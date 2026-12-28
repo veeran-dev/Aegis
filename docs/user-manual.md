@@ -264,6 +264,9 @@ unreliable that day:
 
 - **Average range too small:** below 2x the smallest target the risk limits
   allow (about 2.1% a day at current charges).
+- **Not moving every day** (`dailyMovers` in `config/rules.ts`, off): on at least 8 of
+  the last 10 days the stock must have ranged 1.5% or more and traded Rs 100 crore
+  or more. The average-range rule above can be passed by a few wild days.
 - **Price step too big:** one price step is wider than the spread limit in
   `risk.ts`, for example a Rs 5 step on a Rs 2,735 stock.
 - **Split, bonus or similar today:** from NSE's corporate-actions feed. If the
@@ -500,6 +503,12 @@ npm run history:test -- --with scoring --config bigger-moves   # replay with a c
 ```
 
 - **Download.** Prints a link to log in to Kite. Each stock is saved when it is complete, so you can stop with Ctrl+C and run the same command again: it goes on with what is missing. Run it again later to add new days. `--months 3` and `--symbol NSE:TCS` change the range and the stocks. The 20 stocks and how they were picked are in `src/config/simulator.ts` (`history`).
+- **A fair pool for `dailyMovers`.** The 20 stocks were picked because they move and trade a lot, so this rule removes few of them. To test it, add stocks picked by turnover only: 20 more of the most-traded ones before 24 June 2026. The rule itself only looks at days before each trading day.
+
+  ```bash
+  npm run history:download -- $(printf -- '--symbol NSE:%s ' HDFCBANK RELIANCE ICICIBANK BHARTIARTL SBIN AXISBANK LT WOCKPHARMA GROWW TEJASNET SUZLON ADANIENT POWERINDIA NATIONALUM DIXON TATASTEEL WIPRO DATAPATTNS MEESHO FEDERALBNK)
+  ```
+
 - **Test.** Prints a line for each signal, each check that refused it, each fill, stop move and exit, and the result after charges. Then a table by month. The same lines are saved in `logs/sim/history-test_<time>.log`.
 - **Fewer days.** `--date 2026-11-12`, or `--from` and `--to`. `--refused` also shows setups that were dropped before they became a signal. Several `--config` give one run each.
 - **On the screen.** The same days are on the simulator screen under **History in the database**. **Watch a day** there shows the complete log of one day.
@@ -511,6 +520,8 @@ npm run history:test -- --with scoring --config bigger-moves   # replay with a c
   12:04  BOUGHT     BAJFINANCE   26 shares at 942.30
   15:15  SOLD       BAJFINANCE   at 939.05, Closed at 15:15. Gross -₹84.50 - charges ₹25.97 = net -₹110.47 (-0.61R)
 ```
+
+With `--config morning-plan`, each day starts with the list: a `PLAN` line per stock before the open and a `PLAN 09:30` line with the final levels. Add `--refused` to see breaks that were not confirmed. With `--config plan-by-profit` a `RANK` table comes first: price, targets, move, quantity, planned profit, and who is a pick, a reserve or rejected.
 
 These are candle days, so they are as exact as the second row of the table above.
 
@@ -534,14 +545,21 @@ The report shows the funnel (where trades stop), the rules that block most, and 
 | `sidewaysAllSetups` | On a SIDEWAYS Nifty, ORB and level breakouts may run too, not only pullbacks, still at the sideways half size (`regime.sidewaysSetups: 'ALL'`). ORB-lite needs this to run on sideways days.                                                                                                                                                                                     |
 | `scoring`           | Confirmations cost penalty points instead of blocking the trade; see [Penalty scoring](#penalty-scoring) (`scoring.mode: 'ON'`).                                                                                                                                                                                                                                                 |
 
-| Experiment    | What it changes                                                                                                                                                    |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `dayRank`     | Ranks the watched stocks at 09:45 and every 30 minutes; only the first 10 may open a trade (`dayRank.enabled`).                                                    |
-| `roomCheck`   | Skips a trade without enough real room to move (`room.enabled`).                                                                                                   |
-| `minProfit`   | Skips a trade whose planned profit after charges and slippage is under ₹200 (`plannedProfit.enabled`).                                                             |
-| `biggerMoves` | Setups on 15-minute candles, a 5-minute candle times the entry, stop beyond the 15-minute swing, one target at R1 to R3 or S1 to S3 (`docs/rules.md` section 8.3). |
-| `nextLevel`   | With `biggerMoves`: when a level breaks on strong volume, the stop moves up behind it and the target moves to the next level (`docs/rules.md` section 10.2).       |
-| `volumeExit`  | Closes a trade when a heavy 5-minute candle closes against it (`docs/rules.md` section 10.2).                                                                      |
+| Experiment    | What it changes                                                                                                                                                        |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dayRank`     | Ranks the watched stocks at 09:45 and every 30 minutes; only the first 10 may open a trade (`dayRank.enabled`).                                                        |
+| `roomCheck`   | Skips a trade without enough real room to move (`room.enabled`).                                                                                                       |
+| `minProfit`   | Skips a trade whose planned profit after charges and slippage is under ₹200 (`plannedProfit.enabled`).                                                                 |
+| `biggerMoves` | Setups on 15-minute candles, a 5-minute candle times the entry, stop beyond the 15-minute swing, one target at R1 to R3 or S1 to S3 (`docs/rules.md` section 8.3).     |
+| `costFilter`  | Skips a trade whose target gain is under 3 times its full cost: charges, GST and slippage (`docs/rules.md` section 7.1).                                               |
+| `atrPlan`     | Stop and target from the 5-minute and 15-minute ATR, never closer than the charges allow (`docs/rules.md` section 8.4).                                                |
+| `dailyMovers` | Watches only stocks that ranged 1.5% or more with ₹100 crore or more traded on at least 8 of the last 10 days. The replay leaves the others out, as the scanner would. |
+| `morningPlan` | 10 stocks with a level, stop and target ready before the open; only the first 3 that break with volume and Nifty behind them are traded (`docs/rules.md` section 8.5). |
+| `planByProfit` | The morning plan as a table ranked by planned profit: the best 3 trade, the rest are reserves from 11:00 (`docs/rules.md` section 8.6). |
+| `planByExpected` | The same table ranked by each stock's own past breaks. |
+| `planByScanner` | The same table in the scanner's order, for comparison. |
+| `nextLevel`   | With `biggerMoves`: when a level breaks on strong volume, the stop moves up behind it and the target moves to the next level (`docs/rules.md` section 10.2).           |
+| `volumeExit`  | Closes a trade when a heavy 5-minute candle closes against it (`docs/rules.md` section 10.2).                                                                          |
 
 The three are explained in `docs/rules.md` section 7.1. Experiments are off in `config/rules.ts`.
 
@@ -594,22 +612,32 @@ Do not use these entries with real money unless they show a net profit over at l
 
 ### Rule configurations (configs/\*.json)
 
-A configuration is a file in `apps/backend/configs/`: a name, a description, experiments and numeric overrides. It changes nothing live, and `risk.ts` can never be overridden. Twelve ship with the code:
+A configuration is a file in `apps/backend/configs/`: a name, a description, experiments and numeric overrides. It changes nothing live, and `risk.ts` can never be overridden. Twenty-two ship with the code:
 
-| Config               | Tests                                                                                                |
-| -------------------- | ---------------------------------------------------------------------------------------------------- |
-| `volume-time-of-day` | `volByTimeOfDay`                                                                                     |
-| `sideways-breakouts` | `sidewaysAllSetups`                                                                                  |
-| `orb-lite`           | `orbLite` + `sidewaysAllSetups` (compare with `sideways-breakouts` to see what ORB-lite itself adds) |
-| `combined`           | the three above                                                                                      |
-| `scoring`            | `scoring` alone                                                                                      |
-| `practice`           | `practice` alone: what `PRACTICE_MODE=on` trades                                                     |
-| `day-rank`           | `dayRank` alone (needs days with more than 10 stocks)                                                |
-| `room-check`         | `roomCheck` alone                                                                                    |
-| `min-profit`         | `minProfit` alone                                                                                    |
-| `bigger-moves`       | `biggerMoves` alone                                                                                  |
-| `next-level`         | `biggerMoves` and `nextLevel`                                                                        |
-| `volume-exit`        | `biggerMoves` and `volumeExit`                                                                       |
+| Config                | Tests                                                                                                |
+| --------------------- | ---------------------------------------------------------------------------------------------------- |
+| `volume-time-of-day`  | `volByTimeOfDay`                                                                                     |
+| `sideways-breakouts`  | `sidewaysAllSetups`                                                                                  |
+| `orb-lite`            | `orbLite` + `sidewaysAllSetups` (compare with `sideways-breakouts` to see what ORB-lite itself adds) |
+| `combined`            | the three above                                                                                      |
+| `scoring`             | `scoring` alone                                                                                      |
+| `practice`            | `practice` alone: what `PRACTICE_MODE=on` trades                                                     |
+| `day-rank`            | `dayRank` alone (needs days with more than 10 stocks)                                                |
+| `room-check`          | `roomCheck` alone                                                                                    |
+| `min-profit`          | `minProfit` alone                                                                                    |
+| `bigger-moves`        | `biggerMoves` alone                                                                                  |
+| `cost-filter-3`       | `costFilter` alone: target at least 3 times the full cost                                            |
+| `cost-filter-4`       | `costFilter` at 4 times                                                                              |
+| `atr-plan`            | `atrPlan` alone                                                                                      |
+| `daily-movers`        | `dailyMovers` alone                                                                                  |
+| `cost-atr-movers`     | `costFilter` (3 times), `atrPlan` and `dailyMovers` together                                         |
+| `morning-plan`        | `morningPlan` alone                                                                                  |
+| `morning-plan-movers` | `morningPlan` and `dailyMovers`                                                                      |
+| `plan-by-profit`      | `planByProfit` (switches `morningPlan` on too)                                                       |
+| `plan-by-expected`    | `planByExpected` (switches `morningPlan` on too)                                                     |
+| `plan-by-scanner`     | `planByScanner` (switches `morningPlan` on too)                                                      |
+| `next-level`          | `biggerMoves` and `nextLevel`                                                                        |
+| `volume-exit`         | `biggerMoves` and `volumeExit`                                                                       |
 
 ```bash
 npm run sim:compare -- --all-configs --date 2026-12-23
@@ -745,3 +773,8 @@ Key database tables: `market_ticks`, `candles`, `indicator_snapshots`, `levels_d
 | **Kill switch**     | A one-way daily switch that blocks all new trading                                               |
 | **ASM/GSM**         | Exchange surveillance lists of risky stocks the system will not trade                            |
 | **ETL**             | The job that turns raw trading records into per-trade analytics                                  |
+
+## Daily picks
+
+`npm run picks` makes a list of 10 stocks for the next session, with target, stop, quantity and reason, and saves it.
+See it at `/chart/picks.html`. It records only and never trades. Details: [picks.md](picks.md).

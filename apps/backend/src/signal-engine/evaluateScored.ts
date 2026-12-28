@@ -16,14 +16,8 @@ import type { EvaluationInput, EvaluationResult } from './evaluate';
 import { runFilters } from './layers/filters';
 import { evaluateGates } from './layers/gates';
 import { allowedDirections, regimeResult } from './layers/regime';
-import { computeStop } from './layers/stop';
-import {
-  computeBigStop,
-  computeLevelTarget,
-  setupView,
-  timeEntry,
-} from './layers/biggerMove';
-import { computeTargets } from './layers/targets';
+import { planStop, planTargets } from './layers/exits';
+import { setupView, timeEntry } from './layers/biggerMove';
 import { failedRequired, fmt, rule } from './rule';
 import { scorePenalties, soften } from './scoring';
 import { evaluateBreakout } from './setups/breakout';
@@ -242,51 +236,11 @@ export function evaluateScored(
     }
 
     const entry = roundToTick(candidate.entry, input.tickSize);
-    const stop = big
-      ? computeBigStop(
-          dir,
-          entry,
-          candidate.structureStop,
-          view.window,
-          input.window,
-          snapshot.ts,
-          input.tickSize,
-          config,
-        )
-      : computeStop(
-          dir,
-          entry,
-          candidate.structureStop,
-          snapshot.atr14,
-          input.tickSize,
-          candidate.stopBuffer === undefined
-            ? {}
-            : { buffer: candidate.stopBuffer },
-          config,
-        );
+    const stop = planStop(dir, entry, candidate, view, input, config);
     own.push(...stop.results);
     if (!stop.ok) return finish(5, `stop rejected: ${ids(stop.results)}`);
 
-    const targets = big
-      ? computeLevelTarget(
-          dir,
-          entry,
-          stop,
-          levels,
-          input.window,
-          snapshot.ts,
-          input.tickSize,
-          config,
-        )
-      : computeTargets(
-          dir,
-          entry,
-          stop.risk,
-          levels.zones,
-          snapshot.atr14,
-          input.tickSize,
-          config,
-        );
+    const targets = planTargets(dir, entry, stop, levels, input, config);
     own.push(...targets.results);
     if (failedRequired(targets.results).length > 0) {
       return finish(6, `target rejected: ${ids(targets.results)}`);

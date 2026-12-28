@@ -1,0 +1,5 @@
+{
+  "name": "morning-plan-movers",
+  "description": "The morning plan, choosing only from stocks that move and trade a lot every day.",
+  "experiments": ["morningPlan", "dailyMovers"]
+}

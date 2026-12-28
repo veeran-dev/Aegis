@@ -18,6 +18,7 @@ import {
   buildLevelsSnapshot,
 } from './calc';
 import type { LevelsStore } from './levelsStore';
+import { pastBreaksOf } from './pastBreaks';
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
@@ -34,6 +35,8 @@ export interface LevelsServiceDeps {
   config?: MarketConfig;
   /** Day-type thresholds; defaults to config/rules.ts. */
   cpr?: RulesConfig['cpr'];
+  /** With `planRank` on, past breaks are added to every snapshot. */
+  planRules?: RulesConfig;
 }
 
 /**
@@ -153,11 +156,15 @@ export class LevelsService {
         `${symbol}: ${intraday.length} 5m candles on ${previous.tradeDate}, need ${rules.atr.period}`,
       );
     }
-    return buildLevelsSnapshot(
+    const snapshot = buildLevelsSnapshot(
       { symbol, tradeDate, daily, atr5 },
       this.config,
       this.deps.cpr,
     );
+    const { planRules } = this.deps;
+    if (!planRules?.planRank.enabled) return snapshot;
+    const pastBreaks = pastBreaksOf(daily, snapshot, planRules);
+    return pastBreaks ? { ...snapshot, pastBreaks } : snapshot;
   }
 
   private openingWindow(): { start: Date; end: Date } {

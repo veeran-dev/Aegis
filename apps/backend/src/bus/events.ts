@@ -4,6 +4,7 @@ import type { AlertLevel, FeedState, Regime } from '../types/core';
 import type { IndicatorSnapshot } from '../types/indicators';
 import type { RegimeDiagnostics } from '../types/market-regime';
 import type { LevelsSnapshot } from '../types/levels';
+import type { MorningPlanReady } from '../types/plan';
 import type { NewsScore } from '../types/news';
 import type { Order, Position } from '../types/order';
 import type { KillSwitchTripped, PnlUpdate, RiskVerdict } from '../types/risk';
@@ -54,6 +55,7 @@ export interface BusEvents {
   'pnl.updated': PnlUpdate;
   'system.alert': SystemAlert;
   'watchlist.selected': WatchlistSelection;
+  'plan.ready': MorningPlanReady;
 }
 
 export type BusEventType = keyof BusEvents;

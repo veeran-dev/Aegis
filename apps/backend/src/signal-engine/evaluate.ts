@@ -20,14 +20,8 @@ import {
 } from './layers/regime';
 import { evaluateScored, shadowScore } from './evaluateScored';
 import { runFilters } from './layers/filters';
-import { computeStop } from './layers/stop';
-import {
-  computeBigStop,
-  computeLevelTarget,
-  setupView,
-  timeEntry,
-} from './layers/biggerMove';
-import { computeTargets } from './layers/targets';
+import { planStop, planTargets } from './layers/exits';
+import { setupView, timeEntry } from './layers/biggerMove';
 import { failedRequired, rule } from './rule';
 import { evaluateBreakout } from './setups/breakout';
 import { directionOf } from '../shared/direction';
@@ -46,7 +40,7 @@ export interface EvaluationInput {
   snapshot: IndicatorSnapshot;
   /** Today's closed 5m snapshots, oldest first, ending with `snapshot`. */
   window: readonly IndicatorSnapshot[];
-  /** Today's closed 15m snapshots, oldest first; only for `biggerMoves`. */
+  /** Today's closed 15m snapshots, oldest first; only for `biggerMoves` and `atrPlan`. */
   longerWindow?: readonly IndicatorSnapshot[];
   levels: LevelsSnapshot | undefined;
   tickSize: number;
@@ -254,28 +248,7 @@ function evaluateStrict(
   // Layer 5: stop loss.
   layer = 5;
   const entry = roundToTick(candidate.entry, input.tickSize);
-  const stop = big
-    ? computeBigStop(
-        dir,
-        entry,
-        candidate.structureStop,
-        view.window,
-        input.window,
-        snapshot.ts,
-        input.tickSize,
-        config,
-      )
-    : computeStop(
-        dir,
-        entry,
-        candidate.structureStop,
-        snapshot.atr14,
-        input.tickSize,
-        candidate.stopBuffer === undefined
-          ? {}
-          : { buffer: candidate.stopBuffer },
-        config,
-      );
+  const stop = planStop(dir, entry, candidate, view, input, config);
   results.push(...stop.results);
   if (!stop.ok)
     return skip(
@@ -286,26 +259,7 @@ function evaluateStrict(
 
   // Layer 6: targets.
   layer = 6;
-  const targets = big
-    ? computeLevelTarget(
-        dir,
-        entry,
-        stop,
-        levels,
-        input.window,
-        snapshot.ts,
-        input.tickSize,
-        config,
-      )
-    : computeTargets(
-        dir,
-        entry,
-        stop.risk,
-        levels.zones,
-        snapshot.atr14,
-        input.tickSize,
-        config,
-      );
+  const targets = planTargets(dir, entry, stop, levels, input, config);
   results.push(...targets.results);
   if (failedRequired(targets.results).length > 0) {
     return skip(

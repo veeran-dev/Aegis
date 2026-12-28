@@ -19,7 +19,12 @@ const ALLOWED_SECTIONS = [
   'dayRank',
   'room',
   'plannedProfit',
+  'costFilter',
   'biggerMoves',
+  'atrPlan',
+  'dailyMovers',
+  'morningPlan',
+  'planRank',
   'nextLevel',
   'volumeExit',
 ] as const;
@@ -148,6 +153,53 @@ export const RULE_EXPERIMENTS = {
     description:
       'Setups on 15-minute candles, a 5-minute candle times the entry; stop beyond the 15-minute swing and wide enough for the charges; target at the first of R1 to R3 (buy) or S1 to S3 (sell) at least twice the stop away',
     changes: [{ key: 'biggerMoves.enabled', value: true }],
+  },
+  costFilter: {
+    description:
+      'Skip a trade whose target gain is under 3 times its full cost (brokerage, STT, GST, other charges and slippage)',
+    changes: [{ key: 'costFilter.enabled', value: true }],
+  },
+  atrPlan: {
+    description:
+      'Stop and target from the 5-minute and 15-minute ATR, never closer than the charges allow; one target for the whole position',
+    changes: [{ key: 'atrPlan.enabled', value: true }],
+  },
+  dailyMovers: {
+    description:
+      'Watch only stocks that ranged 1.5% or more with ₹100 crore or more traded on at least 8 of their last 10 days',
+    changes: [{ key: 'dailyMovers.enabled', value: true }],
+  },
+  morningPlan: {
+    description:
+      'Prepare 10 stocks before the open, each with a level, stop and target; trade only the first 3 that break their level with volume and Nifty behind them',
+    changes: [{ key: 'morningPlan.enabled', value: true }],
+  },
+  planByProfit: {
+    description:
+      'The morning plan, ranked by planned profit for the same money: the best 3 are traded, the next ones are reserves from 11:00',
+    changes: [
+      { key: 'morningPlan.enabled', value: true },
+      { key: 'planRank.enabled', value: true },
+      { key: 'planRank.by', value: 'PROFIT' },
+    ],
+  },
+  planByExpected: {
+    description:
+      "The morning plan, ranked by the average result of each stock's own past breaks, after costs",
+    changes: [
+      { key: 'morningPlan.enabled', value: true },
+      { key: 'planRank.enabled', value: true },
+      { key: 'planRank.by', value: 'EXPECTED' },
+    ],
+  },
+  planByScanner: {
+    description:
+      "The morning plan with picks and reserves in the scanner's order, to see what the ranking itself adds",
+    changes: [
+      { key: 'morningPlan.enabled', value: true },
+      { key: 'planRank.enabled', value: true },
+      { key: 'planRank.by', value: 'SCANNER' },
+    ],
   },
   nextLevel: {
     description:

@@ -153,6 +153,44 @@ function profitRule(
   );
 }
 
+/**
+ * COST_MULTIPLE: the gain at the final target against everything the round
+ * trip costs, at the size the risk limits allow.
+ */
+function costRule(signal: Signal, config: RulesConfig): RuleResult {
+  const { minMultiple, slippagePct } = config.costFilter;
+  const id = 'COST_MULTIPLE';
+  const quantity = plannedQuantity(signal);
+  if (quantity === 0) return rule(id, false, 'no quantity to plan with');
+  const dir = directionOf(signal.side);
+  const entryValue = quantity * signal.entry;
+  const exitValue = quantity * signal.t2;
+  const [buy, sell] =
+    signal.side === 'BUY' ? [entryValue, exitValue] : [exitValue, entryValue];
+  try {
+    const c = computeCharges(buy, sell, ratesFor(istDate(signal.createdAt)));
+    const slippage = (slippagePct / 100) * entryValue;
+    const cost = c.total + slippage;
+    const gain = quantity * dir.distance(signal.t2, signal.entry);
+    const rupees = (x: number) => `₹${x.toFixed(2)}`;
+    return rule(
+      id,
+      gain >= minMultiple * cost - EPSILON,
+      `target gain ${rupees(gain)} = ${(gain / cost).toFixed(
+        2,
+      )}x the cost ${rupees(cost)} for ${quantity} shares (brokerage ${rupees(
+        c.brokerage,
+      )}, STT ${rupees(c.stt)}, GST ${rupees(c.gst)}, other charges ${rupees(
+        c.exchangeTxn + c.sebiFee + c.stampDuty,
+      )}, slippage ${rupees(slippage)}); needs ${minMultiple}x`,
+    );
+  } catch (error) {
+    // Without charge rates the cost is unknown: no trade.
+    if (!(error instanceof MissingCostRatesError)) throw error;
+    return rule(id, false, error.message);
+  }
+}
+
 /** Where a stock stands in today's latest ranking. */
 export interface RankPlace {
   rank: number;
@@ -160,8 +198,8 @@ export interface RankPlace {
 }
 
 /**
- * The optional checks on a finished signal: day rank, room and planned
- * profit. Each has its own switch in rules.ts and all are off by default, in
+ * The optional checks on a finished signal: day rank, cost multiple,
+ * room and planned profit. Each has its own switch in rules.ts and all are off by default, in
  * which case `result` is returned unchanged. They can only turn a signal into
  * a skip, never the other way round, and the risk manager still decides.
  */
@@ -185,6 +223,7 @@ export function checkTradePlan(
       ),
     );
   }
+  if (config.costFilter.enabled) checks.push(costRule(signal, config));
   if (config.room.enabled || config.plannedProfit.enabled) {
     checks.push(...moneyChecks(signal, input, config));
   }

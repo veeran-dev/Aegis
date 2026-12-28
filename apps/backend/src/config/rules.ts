@@ -137,6 +137,18 @@ export const rules = deepFreeze({
     /** Expected slippage of the round trip, in percent of the trade value. */
     slippagePct: 0.15,
   },
+  /**
+   * Cost filter (COST_MULTIPLE). Off: not checked. On (experiment costFilter):
+   * the full round-trip cost (brokerage, STT, exchange and SEBI fees, stamp
+   * duty, GST and slippage) is worked out before the trade, and the gain at
+   * the final target must be at least `minMultiple` times that cost.
+   */
+  costFilter: {
+    enabled: false as boolean,
+    minMultiple: 3,
+    /** Expected slippage of the round trip, in percent of the trade value. */
+    slippagePct: 0.15,
+  },
   stop: { bufferAtr: 0.1, bufferTicks: 2, minRiskAtr: 0.5, maxRiskAtr: 1.5 },
   /**
    * Trades built for bigger moves (BIG_ENTRY, BIG_STOP, BIG_TARGET, BIG_COST).
@@ -158,6 +170,92 @@ export const rules = deepFreeze({
     bufferPct: 0.05,
     /** Room above the closest stop: a target far away adds a little to the charges. */
     minStopMargin: 1.05,
+  },
+  /**
+   * Stop and target from the average candle size (ATR_STOP, ATR_TARGET,
+   * ATR_COST). Off: `stop` and `targets`, or `biggerMoves` when that is on. On
+   * (experiment atrPlan): the stop is the widest of the two ATR distances, the
+   * setup's own level and the closest stop the charges limit allows; one
+   * target, a multiple of the 15m ATR. With `biggerMoves` on too, setups are
+   * still found on 15m candles and this sets their stop and target.
+   */
+  atrPlan: {
+    enabled: false as boolean,
+    /** Stop distance in 5m ATRs and in 15m ATRs; the larger one counts. */
+    stopAtr5: 2,
+    stopAtr15: 1.5,
+    /** Target distance in 15m ATRs. */
+    targetAtr15: 3,
+    /** Smallest target, in multiples of the stop; nearer means skip. */
+    minTargetR: 1.5,
+    /** Room above the closest stop: a target far away adds a little to the charges. */
+    minStopMargin: 1.05,
+  },
+  /**
+   * Daily movers (scanner). Off: not checked. On (experiment dailyMovers): a
+   * stock is only watched when, on at least `minDays` of its last `days`
+   * trading days, it ranged `minRangePct` or more and traded
+   * `minTurnoverCrore` or more. An average can hide one wild day; this cannot.
+   */
+  dailyMovers: {
+    enabled: false as boolean,
+    days: 10,
+    minDays: 8,
+    /** High minus low, in percent of the close. */
+    minRangePct: 1.5,
+    /** Close x volume, in crore rupees. */
+    minTurnoverCrore: 100,
+  },
+  /**
+   * Morning plan (MP_*). Off: not used. On (experiment morningPlan): it takes
+   * the place of every other setup. The scanner picks `stocks` stocks, each
+   * gets a buy and a sell level, a stop and a target before the open, and only
+   * the first `maxTrades` that break their level with confirmation are traded.
+   * Nothing is entered before the first `rangeMinutes` are over.
+   */
+  morningPlan: {
+    enabled: false as boolean,
+    /** Stocks prepared each morning. */
+    stocks: 10,
+    /** Trades taken from the list per day; risk.ts may allow fewer at once. */
+    maxTrades: 3,
+    /** First minutes of the session: no entry; the level must clear their range. */
+    rangeMinutes: 15,
+    /** Last 5m close that may trigger. */
+    until: '13:00',
+    /** Stop and target distance, as a share of the usual daily move (ATR). */
+    stopAtrDaily: 0.25,
+    targetAtrDaily: 0.5,
+    /** Room above the closest stop the charges allow. */
+    minStopMargin: 1.05,
+    /** Volume of the breaking candle against usual for that time of day. */
+    minVolRatio: 1.5,
+    /** Furthest the price may be past the level, in stop distances. */
+    maxChaseR: 0.5,
+    /** How far past the close the limit order may pay (a fraction). */
+    entryOffsetPct: 0.0005,
+  },
+  /**
+   * Needs morningPlan. Compares the day's prepared stocks in one table, trades
+   * the best `morningPlan.maxTrades` and keeps the rest as reserves.
+   */
+  planRank: {
+    enabled: false as boolean,
+    /**
+     * PROFIT: planned profit at the target. EXPECTED: average result of the
+     * stock's own past breaks. SCANNER: the scanner's order.
+     */
+    by: 'PROFIT' as string,
+    /** Rupees shared equally by the picks; risk.ts still caps every order. */
+    budget: 100_000,
+    /** Least planned profit after charges and slippage, in rupees. */
+    minProfit: 240,
+    /** Expected slippage of the round trip, in percent of the trade value. */
+    slippagePct: 0.15,
+    /** From this time a reserve may take a place no pick has used. */
+    reserveFrom: '11:00',
+    /** Past breaks the average of the whole list counts as (EXPECTED). */
+    priorBreaks: 20,
   },
   /**
    * Move on to the next level (experiment nextLevel). Works on trades with one

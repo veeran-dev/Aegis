@@ -1,0 +1,8 @@
+{
+  "name": "cost-filter-4",
+  "description": "The same cost filter at 4 times the cost.",
+  "experiments": ["costFilter"],
+  "overrides": {
+    "costFilter.minMultiple": 4
+  }
+}

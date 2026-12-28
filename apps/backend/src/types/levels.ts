@@ -1,6 +1,16 @@
 export type DailyTrend = 'UP' | 'DOWN' | 'FLAT';
 export type DayType = 'TREND_LIKELY' | 'NORMAL' | 'RANGE_LIKELY';
 
+/** How the morning plan would have done on a stock's own earlier days. */
+export interface PastBreaks {
+  /** Days and sides that broke the previous day's high or low. */
+  breaks: number;
+  /** Breaks that reached the target without touching the stop. */
+  targets: number;
+  /** Average result before costs, in percent of the price. */
+  meanPct: number;
+}
+
 export interface LevelsSnapshot {
   symbol: string;
   /** IST trading date, YYYY-MM-DD. */
@@ -33,6 +43,8 @@ export interface LevelsSnapshot {
   orl?: number;
   orSize?: number;
   gapPct?: number;
+  /** Filled only with `planRank` on. */
+  pastBreaks?: PastBreaks;
   /** Merged, sorted level list. */
   zones: number[];
 }
