@@ -73,11 +73,17 @@ describe('run configs (configs/*.json)', () => {
   it('every shipped config is valid', () => {
     const shipped = loadAllRunConfigs();
     expect(shipped.map((c) => c.name).sort()).toEqual([
+      'bigger-moves',
       'combined',
+      'day-rank',
+      'min-profit',
+      'next-level',
       'orb-lite',
       'practice',
+      'room-check',
       'scoring',
       'sideways-breakouts',
+      'volume-exit',
       'volume-time-of-day',
     ]);
     for (const c of shipped) expect(c.applied.length).toBeGreaterThan(0);

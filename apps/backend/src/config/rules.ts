@@ -97,7 +97,98 @@ export const rules = deepFreeze({
     cooldownCandles: 2,
     spikeAtr: 2.5,
   },
+  /**
+   * Re-ranking of the watched stocks during the day (DAY_RANK). Off: every
+   * watched stock may trade. On (experiment dayRank): only the `top` stocks
+   * may open new trades. High volume raises a rank but is never required.
+   */
+  dayRank: {
+    enabled: false as boolean,
+    /** How many watched stocks may open new trades. */
+    top: 10,
+    /** First ranking, and minutes between rankings. */
+    from: '09:45',
+    everyMinutes: 30,
+    /** Weights of the two rank positions. */
+    volumeWeight: 0.5,
+    dailyMoveWeight: 0.5,
+  },
+  /**
+   * Room check (ROOM). Off: not checked. On (experiment roomCheck): the
+   * distance to the next real price level, or what is left of the usual daily
+   * move if that is less, must fit the smallest target the risk limits allow
+   * and `minStopMultiple` times the stop.
+   */
+  room: {
+    enabled: false as boolean,
+    minStopMultiple: 1.5,
+    /** A level closer than this (percent) counts as already reached. */
+    levelReachedPct: 0.1,
+  },
+  /**
+   * Planned-profit check (MIN_PROFIT). Off: not checked. On (experiment
+   * minProfit): skip a trade planned to make less than `minRupees` after
+   * charges and slippage, at the size the risk limits allow, counting the half
+   * sold at T1 and no profit beyond the room.
+   */
+  plannedProfit: {
+    enabled: false as boolean,
+    minRupees: 200,
+    /** Expected slippage of the round trip, in percent of the trade value. */
+    slippagePct: 0.15,
+  },
   stop: { bufferAtr: 0.1, bufferTicks: 2, minRiskAtr: 0.5, maxRiskAtr: 1.5 },
+  /**
+   * Trades built for bigger moves (BIG_ENTRY, BIG_STOP, BIG_TARGET, BIG_COST).
+   * Off: setups run on 5m candles with `stop` and `targets`, whose 1.5 x ATR5
+   * cap is usually about 0.34% while the charges limit in risk.ts needs about
+   * 0.71%, so almost no signal can be approved. On (experiment biggerMoves):
+   * setups run on 15m candles and a 5m candle only times the entry; the stop
+   * goes beyond the latest 15m swing and never closer than the charges need;
+   * the whole position has one target at the first level ahead that is
+   * worth the stop (R1 to R3 for a buy, S1 to S3 for a sell). VWAP exit, time stop and trailing are not used.
+   */
+  biggerMoves: {
+    enabled: false as boolean,
+    /** 5m candles the entry order stays valid. */
+    entryValidCandles: 3,
+    /** Smallest target, in multiples of the stop. */
+    minTargetR: 2,
+    /** Gap beyond the swing, in percent of price. */
+    bufferPct: 0.05,
+    /** Room above the closest stop: a target far away adds a little to the charges. */
+    minStopMargin: 1.05,
+  },
+  /**
+   * Move on to the next level (experiment nextLevel). Works on trades with one
+   * target, so it needs `biggerMoves`. Off: the target closes the trade. On: a
+   * 5m close beyond a level (R1, R2, ... for a buy) with strong volume moves
+   * the stop up behind that level, and at the target the trade goes on to the
+   * next level. Without that close the profit is taken. All in % of price.
+   */
+  nextLevel: {
+    enabled: false as boolean,
+    /** Volume of the breaking 5m candle, against usual. */
+    minVolRatio: 1.2,
+    /** The stop goes this far behind a broken level. */
+    stopBehindPct: 0.2,
+    /** Once the target is touched, the stop moves to this far behind it. */
+    lockPct: 0.25,
+    /** The new target stays this far before the next level. */
+    beforeLevelPct: 0.1,
+    /** The next target must be at least this far from the price. */
+    minNextPct: 0.4,
+  },
+  /**
+   * Volume exit (experiment volumeExit). Off: volume is only used to enter.
+   * On: close the trade when a heavy, solid 5m candle closes against it and
+   * beyond the candle before. Practice trades are left alone.
+   */
+  volumeExit: {
+    enabled: false as boolean,
+    minVolRatio: 1.8,
+    minBodyPct: 0.5,
+  },
   targets: { t1R: 1, t1ExitFrac: 0.5, t2R: 2, levelOffsetR: 0.1 },
   manage: {
     vwapExitAtr: 0.2,

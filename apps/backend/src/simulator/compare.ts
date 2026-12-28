@@ -1,6 +1,6 @@
 import { formatIst } from '../clock/ist';
 import { computeCharges, ratesFor } from '../shared/charges';
-import type { SimReport } from './observer';
+import type { FilteredStock, SimReport } from './observer';
 
 /** One closed simulated trade, after charges. */
 export interface TradeResult {
@@ -49,6 +49,10 @@ export interface DayResult {
   unfilled: number;
   trades: TradeResult[];
   rejected: RejectedSignal[];
+  /** Stocks the scanner's filters left out for the day. */
+  filtered: FilteredStock[];
+  /** Why the checks at each 5-minute candle gave no signal, with counts. */
+  skipReasons: Record<string, number>;
   /** Where the funnel stopped, e.g. "signals" when no signal was created. */
   breaksAt?: string;
 }
@@ -75,7 +79,10 @@ const round2 = (value: number): number => Math.round(value * 100) / 100;
  * the realized P&L, so partial exits (T1) are covered; brokerage is counted
  * for one exit order, so a split exit may be up to one order's brokerage low.
  */
-export function tradeResults(date: string, report: SimReport): TradeResult[] {
+export function tradeResults(
+  date: string,
+  report: Pick<SimReport, 'signals' | 'positions'>,
+): TradeResult[] {
   const rate = ratesFor(date);
   const signals = new Map(report.signals.map((s) => [s.id, s]));
   return report.positions
@@ -157,6 +164,53 @@ function unfilledEntries(report: SimReport): number {
   ).length;
 }
 
+/** What the layer in a skip reason ("L2 ...") means, in the order checked. */
+const LAYER_TEXT = [
+  'outside entry hours or a safety gate',
+  'Nifty direction unclear',
+  'stock has no direction that Nifty allows',
+  'no setup formed',
+];
+const LATE_SKIP = 'setup found but refused';
+
+/** Skip counts in plain words, e.g. "no setup formed 475". Empty without checks. */
+export function explainSkips(
+  skipReasons: Readonly<Record<string, number>>,
+): string {
+  const groups = new Map<string, number>();
+  const late = new Map<string, number>();
+  for (const [key, count] of Object.entries(skipReasons)) {
+    const [, layer, reason] = /^L(\d+) (.*)$/.exec(key) ?? ['', '9', key];
+    const text = LAYER_TEXT[Number(layer)] ?? LATE_SKIP;
+    groups.set(text, (groups.get(text) ?? 0) + count);
+    if (text === LATE_SKIP) late.set(reason, (late.get(reason) ?? 0) + count);
+  }
+  return [...LAYER_TEXT, LATE_SKIP]
+    .filter((text) => groups.has(text))
+    .map((text) => {
+      const details = [...late]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 5)
+        .map(([reason, count]) => `${reason} ${count}`);
+      return (
+        `${text} ${groups.get(text)}` +
+        (text === LATE_SKIP ? ` (${details.join('; ')})` : '')
+      );
+    })
+    .join(', ');
+}
+
+/** "3 of 12 stocks left out ...", one stock per line; empty when none were. */
+export function formatFiltered(
+  day: Pick<DayResult, 'symbols' | 'filtered'>,
+): string {
+  if (day.filtered.length === 0) return '';
+  return [
+    `  ${day.filtered.length} of ${day.symbols} stocks left out by the scanner's filters:`,
+    ...day.filtered.map((f) => `      ${f.symbol}: ${f.reason}`),
+  ].join('\n');
+}
+
 export function dayResult(
   date: string,
   symbols: number,
@@ -171,6 +225,8 @@ export function dayResult(
     unfilled: unfilledEntries(report),
     trades: tradeResults(date, report),
     rejected: rejectedSignals(report),
+    filtered: report.filtered,
+    skipReasons: report.skipReasons,
     ...(breaksAt ? { breaksAt } : {}),
   };
 }

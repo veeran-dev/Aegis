@@ -13,6 +13,7 @@ export const EXIT_REASON_CODES: Record<ExitReason, string> = {
   TIME_STOP: 'M',
   NEWS: 'N',
   TRAIL: 'R',
+  VOLUME: 'H',
   UNPROTECTED: 'U',
 };
 

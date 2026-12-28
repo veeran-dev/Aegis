@@ -1,0 +1,5 @@
+{
+  "name": "room-check",
+  "description": "Only trades with enough room to the next real level and in the usual daily move.",
+  "experiments": ["roomCheck"]
+}

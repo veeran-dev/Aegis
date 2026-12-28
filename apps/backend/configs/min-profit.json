@@ -1,0 +1,5 @@
+{
+  "name": "min-profit",
+  "description": "Skip trades planned to make under 200 rupees after charges and slippage.",
+  "experiments": ["minProfit"]
+}

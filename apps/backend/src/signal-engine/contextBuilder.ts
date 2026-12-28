@@ -38,6 +38,14 @@ export class ContextBuilder {
     return [...window, snapshot];
   }
 
+  /** Today's closed 15m snapshots of `symbol` up to `at`, oldest first. */
+  longerWindowFor(symbol: string, at: Date): IndicatorSnapshot[] {
+    const today = istDate(at);
+    return this.history
+      .getHistory(symbol, '15m', this.historySize)
+      .filter((s) => istDate(s.ts) === today && s.ts.getTime() <= at.getTime());
+  }
+
   newsScore(symbol: string, at: Date): number {
     return this.news.effectiveScore(symbol, at);
   }

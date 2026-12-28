@@ -21,7 +21,7 @@ import type {
   PreOpenQuote,
   PreOpenSource,
 } from './ports';
-import { buildCandidate, selectWatchlist } from './rank';
+import { buildCandidate, mostTraded, selectWatchlist } from './rank';
 
 const MINUTE_MS = 60_000;
 
@@ -110,6 +110,26 @@ export class Scanner {
   reset(): void {
     this.stop();
     this.latest = undefined;
+  }
+
+  /** With `widerPool` on, only the most-traded stocks; otherwise all of them. */
+  async pool(symbols: readonly string[]): Promise<string[]> {
+    const { enabled, stocks, turnoverDays } = this.config.widerPool;
+    if (!enabled) return [...symbols];
+    const today = istDate(this.deps.clock.now());
+    const measured = [];
+    for (const symbol of symbols) {
+      measured.push({
+        symbol,
+        daily: await this.daily(symbol, today, turnoverDays),
+      });
+    }
+    const kept = mostTraded(measured, stocks, turnoverDays);
+    this.deps.logger.info('Most-traded stocks kept for the scan', {
+      searched: symbols.length,
+      kept: kept.length,
+    });
+    return kept;
   }
 
   /** Runs one stage and emits the selection. */

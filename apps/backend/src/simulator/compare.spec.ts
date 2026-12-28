@@ -3,6 +3,8 @@ import { riskSignal } from '../../test/factories/risk';
 import type { Position } from '../types/order';
 import {
   dayResult,
+  explainSkips,
+  formatFiltered,
   formatRejected,
   formatTotals,
   totals,
@@ -49,6 +51,8 @@ function report(positions: Position[]): SimReport {
     riskDecisions: [{ approved: true }, { approved: false }],
     positions,
     orders: [],
+    filtered: [],
+    skipReasons: {},
   } as unknown as SimReport;
 }
 
@@ -182,5 +186,36 @@ describe('unfilled entries', () => {
     expect(
       dayResult(DATE, 1, { ...report([]), orders }, undefined).unfilled,
     ).toBe(1);
+  });
+});
+
+describe('explaining a day without signals', () => {
+  it('groups the skip reasons in plain words, late refusals in detail', () => {
+    expect(
+      explainSkips({
+        'L5 stop rejected: S4': 1,
+        'L0 gates failed: G3': 38,
+        'L0 gates failed: G4': 171,
+        'L2 bias NONE not tradable in TREND_DOWN': 552,
+        'L3 no setup fired': 475,
+        'L4 filters failed: F1,F3': 2,
+      }),
+    ).toBe(
+      'outside entry hours or a safety gate 209, ' +
+        'stock has no direction that Nifty allows 552, no setup formed 475, ' +
+        'setup found but refused 3 (filters failed: F1,F3 2; stop rejected: S4 1)',
+    );
+    expect(explainSkips({})).toBe('');
+  });
+
+  it('lists the stocks the scanner left out, and nothing when there are none', () => {
+    const filtered = [
+      { symbol: 'NSE:TATASTEEL', reason: 'average range 1.61% below 2x' },
+    ];
+    expect(formatFiltered({ symbols: 12, filtered })).toBe(
+      "  1 of 12 stocks left out by the scanner's filters:\n" +
+        '      NSE:TATASTEEL: average range 1.61% below 2x',
+    );
+    expect(formatFiltered({ symbols: 12, filtered: [] })).toBe('');
   });
 });

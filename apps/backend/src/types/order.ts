@@ -47,6 +47,8 @@ export type ExitReason =
   | 'TIME_STOP'
   | 'NEWS'
   | 'TRAIL'
+  /** `volumeExit`: a heavy 5m candle closed against the trade. */
+  | 'VOLUME'
   /** The protective stop could not be placed, so the position was closed at market. */
   | 'UNPROTECTED';
 

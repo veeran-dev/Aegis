@@ -253,3 +253,21 @@ describe('Scanner', () => {
     );
   });
 });
+
+describe('Scanner.pool', () => {
+  it('keeps every stock while widerPool is off (the default)', async () => {
+    const { scanner } = setup('08:40:00');
+    expect(scannerConfig.widerPool.enabled).toBe(false);
+    expect(await scanner.pool(universe.symbols)).toEqual(universe.symbols);
+  });
+
+  it('keeps the most-traded stocks when widerPool is on', async () => {
+    const { scanner } = setup('08:40:00', {
+      config: {
+        ...scannerConfig,
+        widerPool: { ...scannerConfig.widerPool, enabled: true, stocks: 2 },
+      },
+    });
+    expect(await scanner.pool(universe.symbols)).toEqual(['NSE:A', 'NSE:B']);
+  });
+});

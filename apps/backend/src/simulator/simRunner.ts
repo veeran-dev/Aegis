@@ -10,10 +10,15 @@ import {
   type SimSpeed,
   type SimulatorConfig,
 } from '../config/simulator';
+import type { KiteTickEvent } from '../market-data/kiteTickerAdapter';
 import type { AppLogger } from '../logger/appLogger';
+import type { PreOpenQuote } from '../scanner/ports';
 import { Nifty100CsvUniverse } from '../scanner/universe';
 import { attachFlowTracer } from '../logger/flowTracer';
-import { createTradingSystem } from '../orchestrator/tradingSystem';
+import {
+  createTradingSystem,
+  type TradingSystemDeps,
+} from '../orchestrator/tradingSystem';
 import type { CircuitLimits, CircuitSource } from '../orchestrator/circuits';
 import { MemoryCandleRepository } from '../market-data/candleRepository';
 import { PreloadedHistorySource, type SimDayData } from './dayData';
@@ -191,14 +196,7 @@ export class SimRunner {
         levelsStore: new SimLevelsStore(),
         dailyStateStore: new SimDailyStateStore(),
         circuits: this.circuits(logger),
-        scannerConfig: { ...scannerConfig, enabled: false },
-        // Only for sectors: a replay trades the recorded stocks.
-        universe: Nifty100CsvUniverse.inDirectory(
-          REFERENCE_DATA_DIR,
-          scannerConfig.nifty100File,
-          () => this.clock.now(),
-          scannerConfig.universeFileMaxAgeDays,
-        ),
+        ...this.selection(),
         newId: () => `sim-${(id += 1)}`,
         sleep: async () => undefined,
         onDayEnded: async () => dayEnded(),
@@ -227,19 +225,26 @@ export class SimRunner {
 
       const ticks = data.ticks;
       let next = 0;
+      let pending: KiteTickEvent | undefined;
       for (
         let boundary = this.start.getTime() + MINUTE_MS;
         boundary <= this.end.getTime() && !this.stopRequested;
         boundary += MINUTE_MS
       ) {
-        while (next < ticks.length) {
-          const stamp = ticks[next].exchangeTimestamp;
+        for (
+          let tick = pending ?? ticks.at(next);
+          tick !== undefined;
+          tick = ticks.at(next)
+        ) {
+          pending = tick;
+          const stamp = tick.exchangeTimestamp;
           const at = stamp === null ? Number.NaN : Date.parse(stamp);
           if (at >= boundary) break;
           if (at > this.clock.now().getTime()) {
             await this.advance(new Date(at), () => system.settle());
           }
-          if (Number.isFinite(at)) system.ingest(ticks[next]);
+          if (Number.isFinite(at)) system.ingest(tick);
+          pending = undefined;
           next += 1;
           this.ticksFed = next;
         }
@@ -270,6 +275,72 @@ export class SimRunner {
       this.setStatus('error');
       return this.observer.report();
     }
+  }
+
+  /**
+   * A replay trades the recorded stocks, minus those the scanner's filters
+   * refuse. Every other pick limit is lifted, because the recorded stocks were
+   * already ranked on the day.
+   */
+  private selection(): Pick<
+    TradingSystemDeps,
+    'scannerConfig' | 'universe' | 'preOpen'
+  > {
+    const stocks = this.deps.data.instruments.filter(
+      (s) => s !== 'NSE:NIFTY 50',
+    );
+    const nifty100 = Nifty100CsvUniverse.inDirectory(
+      REFERENCE_DATA_DIR,
+      scannerConfig.nifty100File,
+      () => this.clock.now(),
+      scannerConfig.universeFileMaxAgeDays,
+    );
+    const sectors = async () => {
+      try {
+        return (await nifty100.load()).sectors;
+      } catch {
+        // Without the file sectors are unknown, as before a scan.
+        return {};
+      }
+    };
+    return {
+      scannerConfig: {
+        ...scannerConfig,
+        enabled: this.config.applyScannerFilters,
+        widerPool: { ...scannerConfig.widerPool, enabled: false },
+        widerWatch: { ...scannerConfig.widerWatch, enabled: false },
+        topN: stocks.length,
+        maxPerSector: stocks.length,
+        maxPerGroup: stocks.length,
+      },
+      universe: {
+        load: async () => ({
+          source: 'WATCHLIST',
+          symbols: stocks,
+          sectors: await sectors(),
+        }),
+      },
+      preOpen: { preOpenQuotes: async (symbols) => this.preOpen(symbols) },
+    };
+  }
+
+  /** Pre-open prices recorded up to now; none when recording began later. */
+  private preOpen(symbols: readonly string[]): Record<string, PreOpenQuote> {
+    const wanted = new Set(symbols);
+    const now = this.clock.now().getTime();
+    const quotes: Record<string, PreOpenQuote> = {};
+    for (const tick of this.deps.data.ticks) {
+      if (
+        tick.exchangeTimestamp === null ||
+        !(Date.parse(tick.exchangeTimestamp) <= now)
+      ) {
+        break;
+      }
+      if (wanted.has(tick.instrument)) {
+        quotes[tick.instrument] = { lastPrice: tick.lastPrice };
+      }
+    }
+    return quotes;
   }
 
   /** Moves the clock to `target` in small steps, settling async work in between. */

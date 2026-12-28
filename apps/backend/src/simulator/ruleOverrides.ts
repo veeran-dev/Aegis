@@ -16,6 +16,12 @@ const ALLOWED_SECTIONS = [
   'scoring',
   'manage',
   'practice',
+  'dayRank',
+  'room',
+  'plannedProfit',
+  'biggerMoves',
+  'nextLevel',
+  'volumeExit',
 ] as const;
 const ALLOWED_KEYS = new Set(['regime.minNiftyMovePct']);
 
@@ -122,6 +128,35 @@ export const RULE_EXPERIMENTS = {
     description:
       'Practice mode: a gap that keeps going and the first 30-minute breakout, with Nifty, when the rule set gives no signal',
     changes: [{ key: 'practice.enabled', value: true }],
+  },
+  dayRank: {
+    description:
+      'Every 30 minutes only the best-ranked watched stocks may open trades (volume so far and usual daily move)',
+    changes: [{ key: 'dayRank.enabled', value: true }],
+  },
+  roomCheck: {
+    description:
+      'Skip a trade without enough room to the next real level, or with too little of the usual daily move left',
+    changes: [{ key: 'room.enabled', value: true }],
+  },
+  minProfit: {
+    description:
+      'Skip a trade planned to make under ₹200 after charges and slippage',
+    changes: [{ key: 'plannedProfit.enabled', value: true }],
+  },
+  biggerMoves: {
+    description:
+      'Setups on 15-minute candles, a 5-minute candle times the entry; stop beyond the 15-minute swing and wide enough for the charges; target at the first of R1 to R3 (buy) or S1 to S3 (sell) at least twice the stop away',
+    changes: [{ key: 'biggerMoves.enabled', value: true }],
+  },
+  nextLevel: {
+    description:
+      'With biggerMoves: when a level breaks on strong volume, move the stop up behind it and aim for the next level',
+    changes: [{ key: 'nextLevel.enabled', value: true }],
+  },
+  volumeExit: {
+    description: 'Close a trade when a heavy 5-minute candle closes against it',
+    changes: [{ key: 'volumeExit.enabled', value: true }],
   },
 } as const satisfies Record<
   string,

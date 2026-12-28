@@ -620,6 +620,24 @@ describe('startDay stock selection', () => {
     ).toEqual([]);
   });
 
+  it('scans only the most-traded stocks when widerPool is on', async () => {
+    const { system } = dayHarness(
+      '08:50:00',
+      {
+        universe: universe(),
+        scannerConfig: {
+          ...scannerConfig,
+          widerPool: { ...scannerConfig.widerPool, enabled: true, stocks: 2 },
+        },
+      },
+      { 'NSE:SBIN': 3_000_000, 'NSE:LT': 2_000_000 },
+    );
+    await system.startDay();
+    expect(
+      system.scanner.selection?.candidates.map((c) => c.symbol).sort(),
+    ).toEqual(['NSE:LT', 'NSE:SBIN']);
+  });
+
   it('re-picks at 09:12 with the pre-open gap and switches the feed', async () => {
     const held: { candles?: MemoryCandleRepository } = {};
     const { clock, system, subscriptions, candles } = dayHarness(

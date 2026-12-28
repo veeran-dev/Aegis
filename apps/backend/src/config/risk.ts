@@ -7,7 +7,7 @@ import { deepFreeze } from './deepFreeze';
  */
 export const riskConfig = deepFreeze({
   /** Starting capital for the day, in rupees. */
-  capital: 200_000,
+  capital: 1_000_000,
   riskPerTradePct: 0.01,
   maxPositionValuePct: 0.25,
   /** Reject a trade whose estimated round-trip charges exceed this fraction of its risk (R). 0.15 = 15% of R. */

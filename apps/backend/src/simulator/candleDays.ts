@@ -4,7 +4,7 @@ import { gunzipSync } from 'node:zlib';
 import { z } from 'zod';
 import { instrumentConfig } from '../config/instruments';
 import { marketConfig } from '../config/market';
-import { simulatorConfig } from '../config/simulator';
+import { simulatorConfig, type SimulatorConfig } from '../config/simulator';
 import type { KiteTickEvent } from '../market-data/kiteTickerAdapter';
 import { nseTickSizeForPrice } from '../shared/tickSize';
 import type { Candle, DailyCandle } from '../types/candle';
@@ -30,6 +30,10 @@ const BOOK_QUANTITY = 1_000_000;
 const PRICE_SECONDS = [5, 20, 35, 50];
 /** Those ticks are 15 seconds apart, so the clock can take bigger steps. */
 const STEP_MS = 5_000;
+export const candleDayConfig: SimulatorConfig = {
+  ...simulatorConfig,
+  maxStepMs: STEP_MS,
+};
 
 const number = z.number().finite();
 /** [HH:MM or YYYY-MM-DD, open, high, low, close, volume] */
@@ -207,7 +211,7 @@ function ticksOf(
  * the order book are assumed.
  */
 export class CandleDays implements DaySource {
-  readonly config = { ...simulatorConfig, maxStepMs: STEP_MS };
+  readonly config = candleDayConfig;
   private readonly index: CandleFile[string] | undefined;
   /** Full sessions, oldest first. */
   private readonly sessions: string[];

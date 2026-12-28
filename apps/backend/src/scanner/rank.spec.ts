@@ -1,7 +1,12 @@
-import { scannerConfig } from '../config/scanner';
+import { scannerConfig, watchCount } from '../config/scanner';
 import type { DailyCandle } from '../types/candle';
 import type { ScanCandidate } from '../types/scanner';
-import { buildCandidate, selectWatchlist, type CandidateInput } from './rank';
+import {
+  buildCandidate,
+  mostTraded,
+  selectWatchlist,
+  type CandidateInput,
+} from './rank';
 
 /** `days` daily candles ending yesterday; the last one has `lastVolume`. */
 function daily(
@@ -269,5 +274,61 @@ describe('selectWatchlist', () => {
       selected: false,
       excludedReason: 'in ASM/GSM list',
     });
+  });
+});
+
+describe('mostTraded', () => {
+  const stocks = [
+    { symbol: 'NSE:SMALL', daily: daily('NSE:SMALL', { volume: 10 }) },
+    { symbol: 'NSE:BIG', daily: daily('NSE:BIG', { volume: 1000 }) },
+    { symbol: 'NSE:EMPTY', daily: [] },
+    { symbol: 'NSE:MID', daily: daily('NSE:MID', { volume: 100 }) },
+  ];
+
+  it('keeps the highest average turnover, in the order given', () => {
+    expect(mostTraded(stocks, 2, 20)).toEqual(['NSE:BIG', 'NSE:MID']);
+    expect(mostTraded([...stocks].reverse(), 2, 20)).toEqual([
+      'NSE:MID',
+      'NSE:BIG',
+    ]);
+  });
+
+  it('counts turnover (price x volume), not shares', () => {
+    const cheap = {
+      symbol: 'NSE:CHEAP',
+      daily: daily('NSE:CHEAP', { close: 10, volume: 5000 }),
+    };
+    expect(mostTraded([cheap, stocks[1]], 1, 20)).toEqual(['NSE:BIG']);
+  });
+
+  it('puts stocks without candles last and keeps all when asked for more', () => {
+    expect(mostTraded(stocks, 3, 20)).not.toContain('NSE:EMPTY');
+    expect(mostTraded(stocks, 9, 20)).toHaveLength(4);
+  });
+
+  it('uses only the last `days` candles', () => {
+    const faded = {
+      symbol: 'NSE:FADED',
+      daily: daily('NSE:FADED', { volume: 9000, lastVolume: 1 }),
+    };
+    expect(mostTraded([faded, stocks[1]], 1, 1)).toEqual(['NSE:BIG']);
+  });
+});
+
+describe('watchCount', () => {
+  const watched = (symbol: string) =>
+    buildCandidate(input(symbol, { daily: daily(symbol, { rangePct: 4 }) }));
+
+  it('is 20 until widerWatch is switched on, then 40', () => {
+    expect(watchCount()).toBe(20);
+    const widerWatch = { ...scannerConfig.widerWatch, enabled: true };
+    expect(watchCount({ ...scannerConfig, widerWatch })).toBe(40);
+    expect(
+      selectWatchlist([watched('NSE:A'), watched('NSE:B')], {
+        ...scannerConfig,
+        topN: 1,
+        widerWatch: { ...widerWatch, topN: 2 },
+      }).selected,
+    ).toHaveLength(2);
   });
 });

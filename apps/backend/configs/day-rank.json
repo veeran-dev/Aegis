@@ -1,0 +1,5 @@
+{
+  "name": "day-rank",
+  "description": "Only the 10 best-ranked stocks of the moment may trade.",
+  "experiments": ["dayRank"]
+}

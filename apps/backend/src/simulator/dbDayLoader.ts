@@ -2,13 +2,13 @@ import type { Pool } from 'pg';
 import { istDayStart } from '../clock/ist';
 import { instrumentConfig } from '../config/instruments';
 import { PgCandleRepository } from '../market-data/candleRepository';
-import type { KiteTickEvent } from '../market-data/kiteTickerAdapter';
 import {
   tickEventFromRow,
   type StoredTickRow,
 } from '../market-data/storedTick';
 import type { Candle, DailyCandle } from '../types/candle';
 import type { SimDayData } from './dayData';
+import { PackedTicksBuilder } from './packedTicks';
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
@@ -47,6 +47,14 @@ export async function listSimDays(pool: Query): Promise<SimDayOption[]> {
   return [...byDate.values()];
 }
 
+/** Decodes rows one by one, skipping those that cannot be replayed. */
+function* replayable(rows: ReadonlyArray<StoredTickRow & { id: unknown }>) {
+  for (const row of rows) {
+    const event = tickEventFromRow(row);
+    if (event) yield { id: Number(row.id), event };
+  }
+}
+
 /**
  * Loads one day for the simulator: the recorded ticks of `date` (09:00 to
  * 15:30, as `npm run replay` does), daily candles before it and the 5m/15m
@@ -69,19 +77,23 @@ export async function loadSimDay(
   const to = new Date(dayStart.getTime() + (15 * 60 + 30) * MINUTE_MS);
   const dayEnd = new Date(dayStart.getTime() + DAY_MS);
 
-  const rows = await pool.query<StoredTickRow>(
-    `SELECT received_at, exchange_timestamp, instrument, instrument_token,
+  // One instrument at a time, packed at once: a day has over 500,000 ticks,
+  // which as objects need more memory than Node allows by default.
+  const packed = new PackedTicksBuilder();
+  for (const instrument of instruments) {
+    const { rows } = await pool.query<StoredTickRow & { id: string | number }>(
+      `SELECT id, received_at, exchange_timestamp, instrument, instrument_token,
             last_price, market_data
      FROM market_ticks
-     WHERE instrument = ANY($1)
+     WHERE instrument = $1
        AND received_at >= $2 AND received_at < $3
        AND exchange_timestamp >= $4 AND exchange_timestamp < $5
      ORDER BY exchange_timestamp, received_at, id`,
-    [instruments, dayStart, dayEnd, from, to],
-  );
-  const ticks = rows.rows
-    .map(tickEventFromRow)
-    .filter((event): event is KiteTickEvent => event !== null);
+      [instrument, dayStart, dayEnd, from, to],
+    );
+    packed.addInstrument(replayable(rows));
+  }
+  const ticks = packed.build();
 
   const candles = new PgCandleRepository(pool);
   const daily: DailyCandle[] = [];

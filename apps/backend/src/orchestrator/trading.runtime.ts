@@ -231,6 +231,15 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
       () => clock.now(),
       scannerConfig.universeFileMaxAgeDays,
     );
+    if (scannerConfig.widerPool.enabled) {
+      return Nifty100CsvUniverse.inDirectory(
+        REFERENCE_DATA_DIR,
+        scannerConfig.widerPool.nifty500File,
+        () => clock.now(),
+        scannerConfig.universeFileMaxAgeDays,
+        'NIFTY500',
+      );
+    }
     if (scannerConfig.universe === 'FNO') {
       // Industries from the Nifty 100 file (when present) cap sectors for F&O too.
       return new FnoUniverse(this.instruments, async () => {

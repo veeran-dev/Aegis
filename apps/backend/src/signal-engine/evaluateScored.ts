@@ -17,6 +17,12 @@ import { runFilters } from './layers/filters';
 import { evaluateGates } from './layers/gates';
 import { allowedDirections, regimeResult } from './layers/regime';
 import { computeStop } from './layers/stop';
+import {
+  computeBigStop,
+  computeLevelTarget,
+  setupView,
+  timeEntry,
+} from './layers/biggerMove';
 import { computeTargets } from './layers/targets';
 import { failedRequired, fmt, rule } from './rule';
 import { scorePenalties, soften } from './scoring';
@@ -143,11 +149,13 @@ export function evaluateScored(
     return skip(2, `bias ${input.bias} not tradable in ${regime}`);
   }
 
+  const view = setupView(snapshot, input.window, input.longerWindow, config);
+  if (!view) return skip(2, 'no usable 15m candle');
   const ctx: StockContext = {
     symbol: input.symbol,
-    now: snapshot.ts,
-    candle: snapshot,
-    window: input.window,
+    now: view.candle.ts,
+    candle: view.candle,
+    window: view.window,
     levels,
     tickSize: input.tickSize,
     newsScore: input.newsScore,
@@ -164,11 +172,12 @@ export function evaluateScored(
     ['VWAP_PULLBACK', (side) => evaluatePullback(ctx, side, config)],
   ];
 
+  const big = config.biggerMoves.enabled;
   const assess = (
-    candidate: SetupCandidate,
+    found: SetupCandidate,
     setupResults: readonly RuleResult[],
   ): Assessed => {
-    const { side } = candidate;
+    const { side } = found;
     const dir = directionOf(side);
     const own: RuleResult[] = soften(
       [
@@ -196,7 +205,7 @@ export function evaluateScored(
         ...rule(
           'SCORE',
           score.passed,
-          `${candidate.setup} ${side}: ${fmt(score.total)} points (skip at ${
+          `${found.setup} ${side}: ${fmt(score.total)} points (skip at ${
             config.scoring.skipAt
           }): ${score.breakdown}; ${verdict}`,
         ),
@@ -215,31 +224,73 @@ export function evaluateScored(
       };
     };
 
+    let candidate = found;
+    if (big) {
+      const timed = timeEntry(
+        dir,
+        found,
+        view.candle,
+        snapshot,
+        input.tickSize,
+        config,
+      );
+      own.push(timed.result);
+      if (!timed.result.passed) {
+        return finish(3, 'waiting for the 5m entry candle');
+      }
+      candidate = timed.candidate;
+    }
+
     const entry = roundToTick(candidate.entry, input.tickSize);
-    const stop = computeStop(
-      dir,
-      entry,
-      candidate.structureStop,
-      snapshot.atr14,
-      input.tickSize,
-      candidate.stopBuffer === undefined
-        ? {}
-        : { buffer: candidate.stopBuffer },
-      config,
-    );
+    const stop = big
+      ? computeBigStop(
+          dir,
+          entry,
+          candidate.structureStop,
+          view.window,
+          input.window,
+          snapshot.ts,
+          input.tickSize,
+          config,
+        )
+      : computeStop(
+          dir,
+          entry,
+          candidate.structureStop,
+          snapshot.atr14,
+          input.tickSize,
+          candidate.stopBuffer === undefined
+            ? {}
+            : { buffer: candidate.stopBuffer },
+          config,
+        );
     own.push(...stop.results);
     if (!stop.ok) return finish(5, `stop rejected: ${ids(stop.results)}`);
 
-    const targets = computeTargets(
-      dir,
-      entry,
-      stop.risk,
-      levels.zones,
-      snapshot.atr14,
-      input.tickSize,
-      config,
-    );
+    const targets = big
+      ? computeLevelTarget(
+          dir,
+          entry,
+          stop,
+          levels,
+          input.window,
+          snapshot.ts,
+          input.tickSize,
+          config,
+        )
+      : computeTargets(
+          dir,
+          entry,
+          stop.risk,
+          levels.zones,
+          snapshot.atr14,
+          input.tickSize,
+          config,
+        );
     own.push(...targets.results);
+    if (failedRequired(targets.results).length > 0) {
+      return finish(6, `target rejected: ${ids(targets.results)}`);
+    }
 
     const filters = soften(
       runFilters(
@@ -285,7 +336,7 @@ export function evaluateScored(
       ),
       // Cleaner candidates rank first among otherwise equal ones.
       rank:
-        volumeRatio(snapshot, config).value *
+        volumeRatio(view.candle, config).value *
         roomR *
         (1 + Math.abs(input.newsScore)) *
         (1 - Math.min(outcome.penalty, 100) / 100),

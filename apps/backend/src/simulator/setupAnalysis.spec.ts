@@ -24,6 +24,8 @@ const day = (over: Partial<DayResult> = {}): DayResult => ({
   unfilled: 0,
   trades: [],
   rejected: [],
+  filtered: [],
+  skipReasons: {},
   ...over,
 });
 const funnel = (reached: Partial<Funnel>): Funnel =>

@@ -1,7 +1,11 @@
 import type { DailyCandle } from '../types/candle';
 import type { FundamentalTier, ScanCandidate } from '../types/scanner';
 import { riskConfig } from '../config/risk';
-import { scannerConfig, type ScannerConfig } from '../config/scanner';
+import {
+  scannerConfig,
+  watchCount,
+  type ScannerConfig,
+} from '../config/scanner';
 import type { MinimumMove } from '../shared/tradeCost';
 import type { PreOpenQuote } from './ports';
 
@@ -115,6 +119,29 @@ export function buildCandidate(
   return reason ? { ...candidate, excludedReason: reason } : candidate;
 }
 
+/**
+ * The `count` most-traded stocks by average daily turnover (close x volume)
+ * over the last `days` candles, in the order given. Stocks without usable
+ * candles come last; ties break by symbol. Pure.
+ */
+export function mostTraded(
+  stocks: ReadonlyArray<{ symbol: string; daily: readonly DailyCandle[] }>,
+  count: number,
+  days: number,
+): string[] {
+  const turnover = stocks.map(({ symbol, daily }) => {
+    const average = mean(daily.slice(-days).map((d) => d.close * d.volume));
+    return { symbol, average: Number.isFinite(average) ? average : 0 };
+  });
+  const kept = new Set(
+    turnover
+      .sort((a, b) => b.average - a.average || a.symbol.localeCompare(b.symbol))
+      .slice(0, count)
+      .map((t) => t.symbol),
+  );
+  return stocks.map((s) => s.symbol).filter((symbol) => kept.has(symbol));
+}
+
 /** Min-max scaling to 0..1 across the eligible stocks (0.5 when all equal). */
 function scaler(values: readonly number[]): (x: number | undefined) => number {
   const finiteValues = values.filter(Number.isFinite);
@@ -155,13 +182,14 @@ export function selectWatchlist(
   });
   scored.sort((a, b) => b.score - a.score || a.symbol.localeCompare(b.symbol));
 
+  const topN = watchCount(config);
   const perSector = new Map<string, number>();
   const perGroup = new Map<string, number>();
   const selected: string[] = [];
   const ranked = scored.map((c, index) => {
     const rank = index + 1;
-    if (selected.length >= config.topN) {
-      return { ...c, rank, skippedReason: `outside top ${config.topN}` };
+    if (selected.length >= topN) {
+      return { ...c, rank, skippedReason: `outside top ${topN}` };
     }
     const sectorKey = c.sector ?? `__${c.symbol}`;
     const used = perSector.get(sectorKey) ?? 0;

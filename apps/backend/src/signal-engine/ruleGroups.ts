@@ -9,7 +9,7 @@ export const SETUP_OF: ReadonlyArray<readonly [RegExp, string]> = [
   [/^C(\d|_)/, 'VWAP_PULLBACK'],
   [/^P\d/, 'PRACTICE'],
   [/^F\d/, 'FILTERS'],
-  [/^SCORE$/, 'FILTERS'],
+  [/^(SCORE|DAY_RANK|ROOM|MIN_PROFIT|BIG_\w+)$/, 'FILTERS'],
 ];
 
 /** Preconditions that only say "not this setup's time": not a near miss. */

@@ -360,7 +360,7 @@ export function createTradingSystem(deps: TradingSystemDeps) {
         try {
           const universe = await deps.universe.load();
           daySectors.setUniverse(universe.sectors);
-          newsMapper.add(universe.symbols, universe.names);
+          newsMapper.add(await scanner.pool(universe.symbols), universe.names);
         } catch (error) {
           logger.warn('Universe sectors unavailable after resume', {
             reason: error instanceof Error ? error.message : String(error),
@@ -384,7 +384,6 @@ export function createTradingSystem(deps: TradingSystemDeps) {
       );
     }
     daySectors.setUniverse(universe.sectors);
-    newsMapper.add(universe.symbols, universe.names);
     if (universe.warning) {
       logger.warn(universe.warning);
       alert.emit('system.alert', { level: 'warn', message: universe.warning });
@@ -395,7 +394,13 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     // Without an instrument master (e.g. it failed to load) keep everything.
     const listed = known.length > 0 ? known : universe.symbols;
     const ready = await loader.ensureDaily(listed, previousTradingDay);
-    dayUniverse = { symbols: ready, sectors: { ...universe.sectors } };
+    const pool = await scanner.pool(ready);
+    // The news module reads filings of these stocks only, not of a whole index.
+    newsMapper.add(
+      ready.length === pool.length ? universe.symbols : pool,
+      universe.names,
+    );
+    dayUniverse = { symbols: pool, sectors: { ...universe.sectors } };
     const stage = scanner.isBeforePreOpen() ? 'PRE_MARKET' : 'PRE_OPEN';
     const selection = await scanner.run(stage, dayUniverse);
     if (!selection) return fallback('scan failed');

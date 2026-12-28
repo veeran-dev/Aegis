@@ -43,8 +43,16 @@ export interface DecisionRow {
   failed: string[];
 }
 
+/** A recorded stock the scanner's filters refused, so it could not trade. */
+export interface FilteredStock {
+  symbol: string;
+  reason: string;
+}
+
 export interface SimReport {
   funnel: Funnel;
+  /** Stocks left out for the whole day by the scanner's filters. */
+  filtered: FilteredStock[];
   /** Skip reason -> count, e.g. "L3 no setup fired". */
   skipReasons: Record<string, number>;
   /** Required rule ID -> times it failed, by setup (and FILTERS). */
@@ -77,6 +85,7 @@ export class SimObserver {
   private readonly riskDecisions: Array<RiskDecision & { symbol: string }> = [];
   private readonly orders = new Map<string, Order>();
   private readonly positions = new Map<string, Position>();
+  private filtered: FilteredStock[] = [];
   private readonly entrySeen = new Set<string>();
 
   constructor(
@@ -86,6 +95,14 @@ export class SimObserver {
 
   observe(envelope: AnyEnvelope): void {
     switch (envelope.type) {
+      case 'watchlist.selected':
+        // The last scan of the day (after the pre-open) is the one that counts.
+        this.filtered = envelope.payload.candidates.flatMap((c) =>
+          c.excludedReason
+            ? [{ symbol: c.symbol, reason: c.excludedReason }]
+            : [],
+        );
+        return;
       case 'candle.closed':
         if (
           envelope.payload.timeframe === '5m' &&
@@ -200,6 +217,7 @@ export class SimObserver {
     const positions = [...this.positions.values()];
     return {
       funnel: { ...this.funnel },
+      filtered: [...this.filtered],
       skipReasons: { ...this.skipReasons },
       blockers: JSON.parse(JSON.stringify(this.blockers)) as Record<
         string,

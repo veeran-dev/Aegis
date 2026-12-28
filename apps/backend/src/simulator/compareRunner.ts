@@ -1,8 +1,14 @@
 import type { Pool } from 'pg';
+import type { AnyEnvelope } from '../bus/envelope';
 import { instrumentConfig } from '../config/instruments';
 import type { RulesConfig } from '../config/rules';
 import { createAppLogger } from '../logger/appLogger';
-import { dayResult, type DayResult } from './compare';
+import {
+  dayResult,
+  explainSkips,
+  formatFiltered,
+  type DayResult,
+} from './compare';
 import { recordedDays, type DaySource } from './daySource';
 import { funnelBreak, type SimReport } from './observer';
 import type { RuleOverride } from './ruleOverrides';
@@ -26,6 +32,10 @@ export interface CompareOptions {
   onReport?: (label: string, date: string, report: SimReport) => void;
   /** Called before each day with how many are done and how many there are. */
   onDay?: (date: string, done: number, total: number) => void;
+  /** Called when a rule set starts on a day. */
+  onStart?: (label: string, date: string) => void;
+  /** Every event of the running simulation, as it happens. */
+  onEvent?: (event: AnyEnvelope) => void;
   /** Hands over the running simulation, so it can be stopped. */
   onRunner?: (runner: SimRunner) => void;
   /** Checked between runs; true ends the comparison early. */
@@ -108,9 +118,12 @@ export async function compareDays(
       `${day.date}: ${stocks.length} stocks, ${data.ticks.length} ticks`,
     );
     const finished: Array<() => void> = [];
+    let baselineSkips: string | undefined;
     for (const set of sets) {
+      options.onStart?.(set.label, day.date);
       const runner = new SimRunner({
         data,
+        ...(options.onEvent ? { onEvent: options.onEvent } : {}),
         speed: 'max',
         ...(source.config ? { config: source.config } : {}),
         ...(set.config ? { rulesConfig: set.config, whatIf: set.applied } : {}),
@@ -131,6 +144,9 @@ export async function compareDays(
         report,
         funnelBreak(report.funnel),
       );
+      // The same for every rule set: the filters are not part of the rules.
+      const filtered = finished.length === 0 ? formatFiltered(result) : '';
+      if (filtered) progress(filtered);
       finished.push(() => {
         results.get(set.label)?.push(result);
         options.onReport?.(set.label, day.date, report);
@@ -143,6 +159,11 @@ export async function compareDays(
             .reduce((sum, t) => sum + t.netPnl, 0)
             .toFixed(2)}`,
       );
+      const skips = explainSkips(result.skipReasons);
+      if (skips && skips !== baselineSkips) {
+        progress(`      checks without a signal: ${skips}`);
+      }
+      baselineSkips ??= skips;
     }
     if (finished.length < sets.length) break;
     ran.push(day.date);

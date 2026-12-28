@@ -55,6 +55,15 @@ export const RULE_LABELS: Readonly<Record<string, string>> = {
   F6: 'Already holding a stock in this sector',
   F7: 'Cooling down after a stop-out',
   F8: 'Signal candle is a spike',
+  // Trade plan checks (off unless switched on in rules.ts)
+  DAY_RANK: 'Not among the best watched stocks right now',
+  ROOM: 'Not enough room left to move today',
+  MIN_PROFIT: 'Planned profit after costs is too small',
+  // Trades built for bigger moves (off unless switched on)
+  BIG_ENTRY: 'Waiting for a 5-minute candle in the trade direction',
+  BIG_STOP: 'Stop beyond the last swing would be too wide',
+  BIG_TARGET: 'No target far enough within the usual daily move',
+  BIG_COST: 'Charges too large for this stop',
   // Penalty scoring
   REGIME_FIT: 'Nifty not trending in the trade direction',
   C6_VOL: 'Trigger candle volume too low',

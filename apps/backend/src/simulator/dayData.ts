@@ -4,8 +4,8 @@ import type {
   HistoryInterval,
   MinuteBar,
 } from '../market-data/backfill';
-import type { KiteTickEvent } from '../market-data/kiteTickerAdapter';
 import type { Candle, DailyCandle } from '../types/candle';
+import type { TickSeries } from './packedTicks';
 
 /** Everything one simulated day needs, loaded read-only from the database. */
 export interface SimDayData {
@@ -14,7 +14,7 @@ export interface SimDayData {
   /** Instruments streamed: the selected stocks and the regime index. */
   instruments: string[];
   /** Recorded ticks of `date`, ordered by exchange time. */
-  ticks: KiteTickEvent[];
+  ticks: TickSeries;
   /** Daily candles before `date`. */
   daily: DailyCandle[];
   /** 5m/15m candles of the days before `date` (indicator and levels seed). */

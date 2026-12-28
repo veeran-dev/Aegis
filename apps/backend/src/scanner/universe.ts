@@ -3,7 +3,7 @@ import { join } from 'node:path';
 
 /** Candidates for the day, with an industry per stock when known. */
 export interface Universe {
-  source: 'NIFTY100' | 'FNO' | 'WATCHLIST';
+  source: 'NIFTY100' | 'NIFTY500' | 'FNO' | 'WATCHLIST';
   symbols: string[];
   /** "NSE:SYMBOL" -> industry/sector, for the per-sector cap. */
   sectors: Record<string, string>;
@@ -91,12 +91,13 @@ export function parseConstituentsCsv(text: string): {
   return { symbols, sectors, names };
 }
 
-/** Nifty 100 from NSE's constituents CSV in data-ref/. */
+/** An index's stocks from NSE's constituents CSV in data-ref/ (Nifty 100 by default). */
 export class Nifty100CsvUniverse implements UniverseProvider {
   constructor(
     private readonly path: string,
     private readonly now: () => Date,
     private readonly maxAgeDays: number,
+    private readonly index: 'NIFTY100' | 'NIFTY500' = 'NIFTY100',
   ) {}
 
   static inDirectory(
@@ -104,8 +105,14 @@ export class Nifty100CsvUniverse implements UniverseProvider {
     file: string,
     now: () => Date,
     maxAgeDays: number,
+    index: 'NIFTY100' | 'NIFTY500' = 'NIFTY100',
   ): Nifty100CsvUniverse {
-    return new Nifty100CsvUniverse(join(directory, file), now, maxAgeDays);
+    return new Nifty100CsvUniverse(
+      join(directory, file),
+      now,
+      maxAgeDays,
+      index,
+    );
   }
 
   async load(): Promise<Universe> {
@@ -121,13 +128,16 @@ export class Nifty100CsvUniverse implements UniverseProvider {
     }
     const ageDays = (this.now().getTime() - info.mtime.getTime()) / DAY_MS;
     return {
-      source: 'NIFTY100',
+      source: this.index,
       symbols,
       sectors,
       names,
       ...(ageDays > this.maxAgeDays
         ? {
-            warning: `Nifty 100 constituents file is ${Math.floor(
+            warning: `${this.index.replace(
+              'NIFTY',
+              'Nifty ',
+            )} constituents file is ${Math.floor(
               ageDays,
             )} days old; download the current one from niftyindices.com`,
           }

@@ -66,6 +66,11 @@ Trading-pipeline settings (all optional except `DATABASE_URL`):
 `LOG_LEVEL` and `EVENT_SPILL_DIR` (local fallback file for events while the
 database is unreachable). Design and milestones: [docs/modules.md](../../docs/modules.md). Setup, daily use and reading results: [docs/user-manual.md](../../docs/user-manual.md).
 
+### Monthly swing rule (paper only)
+
+Separate from intraday, with its own switch, tables and money: [docs/swing.md](../../docs/swing.md).
+`npm run swing:list` shows the ranking; `npm run swing:test` runs past months; `SWING_MODE=on` and `npm run swing` keep the paper account.
+
 ### Fundamental analysis
 
 Create a DalalOS API key in its dashboard and set `DALALOS_API_KEY` locally;

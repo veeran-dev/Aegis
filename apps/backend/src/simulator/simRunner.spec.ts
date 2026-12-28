@@ -27,7 +27,7 @@ function tradingDays(before: string, count: number): string[] {
   return days;
 }
 
-function dayData(): SimDayData {
+function dayData(rangePct = 4): SimDayData {
   const daily: DailyCandle[] = [];
   for (const [symbol, base] of [
     [STOCK, 100],
@@ -39,8 +39,8 @@ function dayData(): SimDayData {
         symbol,
         tradeDate,
         open: close * 0.998,
-        high: close * 1.01,
-        low: close * 0.99,
+        high: close * (1 + rangePct / 200),
+        low: close * (1 - rangePct / 200),
         close,
         volume: symbol === INDEX ? 0 : 200_000,
       });
@@ -246,6 +246,38 @@ describe('SimRunner', () => {
     expect(await windowDetails({ rulesConfig: runRules })).toEqual([
       `pullback window ${rules.time.entryStart}-14:00`,
     ]);
+  });
+
+  it('skips a recorded stock that the live scanner would refuse', async () => {
+    const evaluated = async (deps: Partial<SimRunnerDeps>) =>
+      (await runner(deps).sim.run()).funnel.evaluated;
+    // A 2% usual daily move is under the scanner's limit of about 2.1%.
+    expect(await evaluated({ data: dayData(2) })).toBe(0);
+    expect((await runner({ data: dayData(2) }).sim.run()).filtered).toEqual([
+      {
+        symbol: STOCK,
+        reason: expect.stringMatching(/^average range 2.00% below/) as string,
+      },
+    ]);
+    expect(
+      await evaluated({
+        data: dayData(2),
+        config: { ...config, applyScannerFilters: false },
+      }),
+    ).toBeGreaterThan(10);
+  });
+
+  it('applies the gap filter to pre-open prices recorded before 09:12', async () => {
+    const data = dayData();
+    const early = kiteTickEvent('09:10:00', {
+      instrument: STOCK,
+      lastPrice: 110,
+      volume: 0,
+    });
+    const { sim } = runner({
+      data: { ...data, ticks: [early, ...data.ticks] },
+    });
+    expect((await sim.run()).funnel.evaluated).toBe(0);
   });
 
   it('orbTrendGate leaves the live rules untouched', () => {

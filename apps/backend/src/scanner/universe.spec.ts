@@ -94,6 +94,28 @@ describe('Nifty100CsvUniverse', () => {
     expect(old.warning).toMatch(/250 days old/);
   });
 
+  it('reads the shipped Nifty 500 file and names it in the age warning', async () => {
+    const shipped = await Nifty100CsvUniverse.inDirectory(
+      REFERENCE_DATA_DIR,
+      'ind_nifty500list.csv',
+      () => new Date(),
+      100_000,
+      'NIFTY500',
+    ).load();
+    expect(shipped.source).toBe('NIFTY500');
+    // 500 less three REITs and one trade-to-trade stock (no intraday).
+    expect(shipped.symbols).toHaveLength(496);
+
+    const old = await Nifty100CsvUniverse.inDirectory(
+      await file(100, 250),
+      'ind_nifty100list.csv',
+      now,
+      200,
+      'NIFTY500',
+    ).load();
+    expect(old.warning).toMatch(/^Nifty 500 constituents file is 250 days old/);
+  });
+
   it('refuses a truncated file and a missing one', async () => {
     await expect(
       Nifty100CsvUniverse.inDirectory(

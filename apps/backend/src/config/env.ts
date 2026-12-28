@@ -95,3 +95,31 @@ export function isTradingEnabled(
 ): boolean {
   return source.TRADING_ENABLED === 'true';
 }
+
+const swingEnvSchema = z.object({
+  SWING_MODE: z.enum(['on', 'off']).default('off'),
+  DATABASE_URL: z.string().url(),
+});
+
+export interface SwingEnv {
+  /** The swing paper account only moves when this is on. */
+  readonly enabled: boolean;
+  readonly databaseUrl: string;
+}
+
+/** Settings of `npm run swing`. The intraday app does not read SWING_MODE. */
+export function loadSwingEnv(
+  source: Record<string, string | undefined> = process.env,
+): SwingEnv {
+  const parsed = swingEnvSchema.safeParse(source);
+  if (!parsed.success) {
+    const problems = parsed.error.issues
+      .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
+      .join('; ');
+    throw new EnvValidationError(`Invalid environment: ${problems}`);
+  }
+  return Object.freeze({
+    enabled: parsed.data.SWING_MODE === 'on',
+    databaseUrl: parsed.data.DATABASE_URL,
+  });
+}

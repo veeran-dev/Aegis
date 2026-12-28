@@ -12,6 +12,7 @@ import { riskConfig } from '../src/config/risk';
 import { simulatorConfig, type SimSpeed } from '../src/config/simulator';
 import { createAppLogger, type LogFields } from '../src/logger/appLogger';
 import { CandleDays, readCandleFolder } from '../src/simulator/candleDays';
+import { storedCandleDays } from '../src/simulator/candleStore';
 import { recordedDays, type DaySource } from '../src/simulator/daySource';
 import type { SimDayOption } from '../src/simulator/dbDayLoader';
 import { funnelBreak } from '../src/simulator/observer';
@@ -75,7 +76,7 @@ function safeName(value: string): string {
   return value.replace(/[^A-Za-z0-9_-]+/g, '_');
 }
 
-type SourceName = 'recorded' | 'candles';
+type SourceName = 'recorded' | 'history' | 'candles';
 type Sources = Record<SourceName, () => DaySource>;
 
 /** The candle folder, read again only when its files change. */
@@ -101,11 +102,17 @@ function candleDays(): () => CandleDays {
 
 function daySources(pool: Pool): Sources {
   const recorded = recordedDays(pool);
-  return { recorded: () => recorded, candles: candleDays() };
+  const history = storedCandleDays(pool);
+  return {
+    recorded: () => recorded,
+    history: () => history,
+    candles: candleDays(),
+  };
 }
 
 function pickSource(sources: Sources, name: unknown): DaySource {
   if (name === undefined || name === 'recorded') return sources.recorded();
+  if (name === 'history') return sources.history();
   if (name === 'candles') return sources.candles();
   throw new RuleOverrideError(`Unknown data source ${String(name)}`);
 }
@@ -348,6 +355,7 @@ async function serve(): Promise<void> {
         if (req.method === 'GET' && path === '/sim/options') {
           return json(res, 200, {
             recorded: await listDays(sources.recorded),
+            history: await listDays(sources.history),
             candles: await listDays(sources.candles),
             speeds: SPEEDS,
             rules: overridableRules(),

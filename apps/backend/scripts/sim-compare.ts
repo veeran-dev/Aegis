@@ -25,11 +25,12 @@ import {
 //   npm run sim:compare -- --all-configs                         every configs/*.json
 //   npm run sim:compare -- --config orb-lite --config sideways-breakouts
 //   npm run sim:compare -- --experiment orbTrendGate [--set orb.minVolRatio=1.2]
+//   npm run sim:compare -- --with scoring --config room-check      scoring on in every run
 //   ... [--date YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD] [--symbol NSE:X] [--out file.json]
 
 const USAGE =
   'usage: npm run sim:compare -- (--all-configs | --config NAME ... | --experiment NAME ...) ' +
-  '[--set key=number] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--date YYYY-MM-DD] ' +
+  '[--with NAME ...] [--set key=number] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--date YYYY-MM-DD] ' +
   '[--symbol NSE:X] [--out file.json]';
 
 function parseArgs(argv: string[]): Map<string, string[]> {
@@ -55,12 +56,21 @@ function parseArgs(argv: string[]): Map<string, string[]> {
 const isDate = (value: string): boolean => /^\d{4}-\d{2}-\d{2}$/.test(value);
 
 function ruleSets(args: Map<string, string[]>): RuleSet[] {
-  const sets: RuleSet[] = [{ label: 'baseline (live rules)', applied: [] }];
+  // Experiments switched on in every run, the baseline included.
+  const shared = args.get('with') ?? [];
+  const rulesWith = (
+    names: readonly string[],
+    overrides: Readonly<Record<string, number>>,
+  ) => buildRunRules([...new Set([...shared, ...names])], overrides);
+  const sets: RuleSet[] =
+    shared.length > 0
+      ? [{ label: `baseline + ${shared.join('+')}`, ...rulesWith([], {}) }]
+      : [{ label: 'baseline (live rules)', applied: [] }];
   const configs = args.has('all-configs')
     ? loadAllRunConfigs()
     : (args.get('config') ?? []).map((name) => loadRunConfig(name));
   for (const c of configs)
-    sets.push({ label: c.name, config: c.config, applied: c.applied });
+    sets.push({ label: c.name, ...rulesWith(c.experiments, c.overrides) });
 
   const experiments = args.get('experiment') ?? [];
   const overrides: Record<string, number> = {};
@@ -69,7 +79,7 @@ function ruleSets(args: Map<string, string[]>): RuleSet[] {
     overrides[key] = Number(value);
   }
   const add = (label: string, names: string[]) => {
-    const { config, applied } = buildRunRules(names, overrides);
+    const { config, applied } = rulesWith(names, overrides);
     const changes = applied.map((a) => `${a.key}=${a.to}`).join(',');
     sets.push({ label: label || changes, config, applied });
   };
@@ -110,7 +120,7 @@ async function main(): Promise<void> {
   let results = new Map<string, DayResult[]>();
   let problems: string[] = [];
   try {
-    for (const set of sets.slice(1)) {
+    for (const set of args.has('with') ? sets : sets.slice(1)) {
       process.stdout.write(
         `${set.label}: ${
           set.applied.map((a) => `${a.key} ${a.from} -> ${a.to}`).join(', ') ||
@@ -137,6 +147,17 @@ async function main(): Promise<void> {
     totals: totals(results.get(s.label) ?? []),
   }));
   process.stdout.write(`\n=== Totals ===\n${formatTotals(rows)}\n`);
+  if (rows[0].totals.signals === 0) {
+    process.stdout.write(
+      `\nThe ${rows[0].label} run gave no signals on these days, so rules that only ` +
+        'refuse signals (day-rank, room-check, min-profit) have nothing to act on here.' +
+        `${
+          args.has('with')
+            ? ''
+            : ' To test them on more signals, add: --with scoring'
+        }\n`,
+    );
+  }
   for (const set of sets) {
     const trades = (results.get(set.label) ?? []).flatMap((d) => d.trades);
     if (trades.length === 0) continue;

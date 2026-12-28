@@ -1,0 +1,5 @@
+{
+  "name": "next-level",
+  "description": "biggerMoves plus: when a level breaks on strong volume, move the stop up behind it and aim for the next level.",
+  "experiments": ["biggerMoves", "nextLevel"]
+}

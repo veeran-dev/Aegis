@@ -21,6 +21,12 @@ import {
 import { evaluateScored, shadowScore } from './evaluateScored';
 import { runFilters } from './layers/filters';
 import { computeStop } from './layers/stop';
+import {
+  computeBigStop,
+  computeLevelTarget,
+  setupView,
+  timeEntry,
+} from './layers/biggerMove';
 import { computeTargets } from './layers/targets';
 import { failedRequired, rule } from './rule';
 import { evaluateBreakout } from './setups/breakout';
@@ -40,6 +46,8 @@ export interface EvaluationInput {
   snapshot: IndicatorSnapshot;
   /** Today's closed 5m snapshots, oldest first, ending with `snapshot`. */
   window: readonly IndicatorSnapshot[];
+  /** Today's closed 15m snapshots, oldest first; only for `biggerMoves`. */
+  longerWindow?: readonly IndicatorSnapshot[];
   levels: LevelsSnapshot | undefined;
   tickSize: number;
   newsScore: number;
@@ -177,11 +185,13 @@ function evaluateStrict(
 
   const side = orbLiteSide ?? (bias === 'LONG' ? 'BUY' : 'SELL');
   const dir = directionOf(side);
+  const view = setupView(snapshot, input.window, input.longerWindow, config);
+  if (!view) return skip('no usable 15m candle');
   const ctx: StockContext = {
     symbol: input.symbol,
-    now: snapshot.ts,
-    candle: snapshot,
-    window: input.window,
+    now: view.candle.ts,
+    candle: view.candle,
+    window: view.window,
     levels,
     tickSize: input.tickSize,
     newsScore: input.newsScore,
@@ -226,19 +236,46 @@ function evaluateStrict(
     evaluation.results.forEach((result) => discarded.add(result));
   }
   if (!candidate) return skip('no setup fired');
+  const big = config.biggerMoves.enabled;
+  if (big) {
+    const timed = timeEntry(
+      dir,
+      candidate,
+      view.candle,
+      snapshot,
+      input.tickSize,
+      config,
+    );
+    results.push(timed.result);
+    if (!timed.result.passed) return skip('waiting for the 5m entry candle');
+    candidate = timed.candidate;
+  }
 
   // Layer 5: stop loss.
   layer = 5;
   const entry = roundToTick(candidate.entry, input.tickSize);
-  const stop = computeStop(
-    dir,
-    entry,
-    candidate.structureStop,
-    snapshot.atr14,
-    input.tickSize,
-    candidate.stopBuffer === undefined ? {} : { buffer: candidate.stopBuffer },
-    config,
-  );
+  const stop = big
+    ? computeBigStop(
+        dir,
+        entry,
+        candidate.structureStop,
+        view.window,
+        input.window,
+        snapshot.ts,
+        input.tickSize,
+        config,
+      )
+    : computeStop(
+        dir,
+        entry,
+        candidate.structureStop,
+        snapshot.atr14,
+        input.tickSize,
+        candidate.stopBuffer === undefined
+          ? {}
+          : { buffer: candidate.stopBuffer },
+        config,
+      );
   results.push(...stop.results);
   if (!stop.ok)
     return skip(
@@ -249,16 +286,34 @@ function evaluateStrict(
 
   // Layer 6: targets.
   layer = 6;
-  const targets = computeTargets(
-    dir,
-    entry,
-    stop.risk,
-    levels.zones,
-    snapshot.atr14,
-    input.tickSize,
-    config,
-  );
+  const targets = big
+    ? computeLevelTarget(
+        dir,
+        entry,
+        stop,
+        levels,
+        input.window,
+        snapshot.ts,
+        input.tickSize,
+        config,
+      )
+    : computeTargets(
+        dir,
+        entry,
+        stop.risk,
+        levels.zones,
+        snapshot.atr14,
+        input.tickSize,
+        config,
+      );
   results.push(...targets.results);
+  if (failedRequired(targets.results).length > 0) {
+    return skip(
+      `target rejected: ${failedRequired(targets.results)
+        .map((r) => r.id)
+        .join(',')}`,
+    );
+  }
 
   // Layer 4: confirmation filters.
   layer = 4;
@@ -319,7 +374,7 @@ function evaluateStrict(
     },
     signal,
     score:
-      volumeRatio(snapshot, config).value *
+      volumeRatio(view.candle, config).value *
       roomR *
       (1 + Math.abs(input.newsScore)),
   };

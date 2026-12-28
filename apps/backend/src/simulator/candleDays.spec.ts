@@ -42,7 +42,7 @@ describe('CandleDays', () => {
     ).toBe(true);
     // A tick must not reveal the day's final high or low.
     expect(
-      data.ticks.every(
+      [...data.ticks].every(
         (t) => t.quote?.ohlc.high === 0 && t.quote.ohlc.low === 0,
       ),
     ).toBe(true);
@@ -52,7 +52,8 @@ describe('CandleDays', () => {
     const file = candleFile(DATE, [STOCK], 12);
     file[STOCK].min[DATE][0] = ['09:15', 100, 104, 98, 103, 400];
     file[STOCK].min[DATE][1] = ['09:16', 103, 105, 99, 101, 800];
-    const { ticks } = await new CandleDays(file).load(DATE, [STOCK]);
+    const { ticks: series } = await new CandleDays(file).load(DATE, [STOCK]);
+    const ticks = [...series];
     const stock = ticks.filter((t) => t.instrument === STOCK);
     expect(stock.slice(1, 9).map((t) => t.lastPrice)).toEqual([
       100, 98, 104, 103, 103, 105, 99, 101,
@@ -67,7 +68,8 @@ describe('CandleDays', () => {
     const file = candleFile(DATE, [STOCK], 12);
     file[STOCK].min[DATE] = file[STOCK].min[DATE].slice(0, 360);
     const close = file[STOCK].min[DATE][359][4];
-    const { ticks } = await new CandleDays(file).load(DATE, [STOCK]);
+    const { ticks: series } = await new CandleDays(file).load(DATE, [STOCK]);
+    const ticks = [...series];
     const last = ticks.filter((t) => t.instrument === STOCK).pop();
     expect(formatIst(new Date(last?.receivedAt ?? 0)).slice(11, 16)).toBe(
       '15:29',

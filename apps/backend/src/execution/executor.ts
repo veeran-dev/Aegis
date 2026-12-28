@@ -44,7 +44,10 @@ import {
   type PositionCtx,
   type PositionEvent,
 } from './positionMachine';
-import { isPracticeSetup } from '../shared/practice';
+import { levelsAhead } from '../shared/levelsAhead';
+import { volumeRatio } from '../signal-engine/volumeRatio';
+import type { LevelsSnapshot } from '../types/levels';
+import { hasFixedExits } from '../shared/exitPlan';
 import { planReconcile } from './reconcile';
 
 export interface TickSizeSource {
@@ -124,6 +127,7 @@ export class Executor {
   private readonly manualAlerted = new Set<string>();
   private readonly recent = new Map<string, IndicatorSnapshot[]>();
   private readonly zones = new Map<string, number[]>();
+  private readonly levels = new Map<string, LevelsSnapshot>();
   private chain: Promise<void> = Promise.resolve();
   private killSwitch = false;
   private closedRealized = 0;
@@ -397,6 +401,9 @@ export class Executor {
           recentLows: recent.map((s) => s.low),
           recentHighs: recent.map((s) => s.high),
           zones: this.zones.get(snapshot.symbol) ?? [],
+          open: snapshot.open,
+          volRatio: volumeRatio(snapshot, this.rules).value,
+          levels: this.levelsFor(managed.ctx),
         },
       });
     }
@@ -416,10 +423,21 @@ export class Executor {
     return this.zones.has(symbol);
   }
 
-  private onLevels(
-    list: ReadonlyArray<{ symbol: string; zones: number[] }>,
-  ): void {
-    for (const levels of list) this.zones.set(levels.symbol, levels.zones);
+  private onLevels(list: readonly LevelsSnapshot[]): void {
+    for (const levels of list) {
+      this.zones.set(levels.symbol, levels.zones);
+      this.levels.set(levels.symbol, levels);
+    }
+  }
+
+  /** Prices of the levels ahead of the entry, nearest first (`nextLevel`). */
+  private levelsFor(ctx: PositionCtx): number[] {
+    const levels = this.levels.get(ctx.symbol);
+    if (!levels || !this.rules.nextLevel.enabled) return [];
+    const dir = directionOf(ctx.side);
+    return levelsAhead(dir, ctx.entryPrice, levels, this.rules).map(
+      (level) => level.price,
+    );
   }
 
   private onKillSwitch(): void {
@@ -496,6 +514,7 @@ export class Executor {
     if (
       isOpen(after) &&
       (before.stop !== after.stop ||
+        before.t2 !== after.t2 ||
         before.openQty !== after.openQty ||
         before.state !== after.state)
     ) {
@@ -1187,7 +1206,7 @@ function newPositionFromSaved(
   const risk = Math.abs(position.entryPrice - position.stopLoss);
   return {
     signalId: position.signalId,
-    fixedExits: isPracticeSetup(position.setup),
+    fixedExits: hasFixedExits(position),
     symbol: position.symbol,
     side: position.side,
     state: position.state === 'OPEN_HALF_BE' ? 'OPEN_HALF_BE' : 'OPEN_FULL',

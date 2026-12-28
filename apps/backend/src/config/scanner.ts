@@ -20,8 +20,23 @@ export const scannerConfig = deepFreeze({
   nifty100File: 'ind_nifty100list.csv',
   /** NSE reviews the index every March and September; warn when older. */
   universeFileMaxAgeDays: 200,
+  /**
+   * Switch 1 (off): search the most-traded stocks of the Nifty 500 instead of
+   * `universe`. NSE's constituents CSV must be in apps/backend/data-ref/. The
+   * first scan each morning downloads daily candles for the whole file, about
+   * 3 minutes at Kite's 3 requests per second: start the app by 09:00.
+   */
+  widerPool: {
+    enabled: false as boolean,
+    nifty500File: 'ind_nifty500list.csv',
+    /** Stocks kept, by average daily turnover (close x volume). */
+    stocks: 200,
+    turnoverDays: 20,
+  },
   /** Stocks selected per day (streamed and evaluated every candle). */
   topN: 20,
+  /** Switch 2 (off): select this many stocks per day instead of `topN`. */
+  widerWatch: { enabled: false as boolean, topN: 40 },
   /**
    * At most this many selected stocks per sector. Sectors are the Nifty 100
    * file's industries; data-ref/sectors.json overrides them per stock and must
@@ -84,3 +99,8 @@ export const scannerConfig = deepFreeze({
 });
 
 export type ScannerConfig = typeof scannerConfig;
+
+/** Stocks to select per day, with the `widerWatch` switch applied. */
+export const watchCount = (
+  config: Pick<ScannerConfig, 'topN' | 'widerWatch'> = scannerConfig,
+): number => (config.widerWatch.enabled ? config.widerWatch.topN : config.topN);

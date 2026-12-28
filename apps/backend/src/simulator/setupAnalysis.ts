@@ -63,7 +63,7 @@ export interface SetupAnalysis {
   findings: string[];
 }
 
-const EXIT_LABELS: Readonly<Record<string, string>> = {
+export const EXIT_LABELS: Readonly<Record<string, string>> = {
   STOP: 'Stop hit',
   T1: 'First target',
   TARGET: 'Final target',
@@ -73,6 +73,7 @@ const EXIT_LABELS: Readonly<Record<string, string>> = {
   TIME_STOP: 'No progress (time stop)',
   NEWS: 'News',
   TRAIL: 'Trailing stop',
+  VOLUME: 'Heavy volume against the trade',
   UNPROTECTED: 'Stop could not be placed',
 };
 

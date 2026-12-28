@@ -11,7 +11,9 @@ import type { LevelsSnapshot } from '../types/levels';
 import type { Bias, Signal } from '../types/signal';
 import { ContextBuilder } from './contextBuilder';
 import { evaluateStock, type EvaluationInput } from './evaluate';
+import { rankStocks } from './dayRank';
 import { evaluatePractice } from './practice';
+import { checkTradePlan, type RankPlace } from './tradePlan';
 import { isNiftyShock } from './layers/gates';
 import { stockBias } from './layers/bias';
 import { niftyRegime, type NiftyState } from './layers/regime';
@@ -105,6 +107,8 @@ export class SignalEngine {
    */
   private selected: ReadonlySet<string> | undefined;
   private latestIndex5m: IndicatorSnapshot | undefined;
+  /** Latest day rank of each watched stock; empty until the first ranking. */
+  private dayRanks: ReadonlyMap<string, RankPlace> = new Map();
 
   constructor(private readonly deps: SignalEngineDeps) {
     this.config = deps.config ?? rules;
@@ -136,6 +140,7 @@ export class SignalEngine {
     this.indexLevels = undefined;
     this.selected = undefined;
     this.latestIndex5m = undefined;
+    this.dayRanks = new Map();
     for (const symbol of this.stocks) {
       this.runtimes.set(symbol, {
         machine: transition(initialMachine(), {
@@ -337,6 +342,7 @@ export class SignalEngine {
 
     this.updateRegime(batch);
     this.updateBiases(batch);
+    this.updateDayRanks(batch);
 
     const candidates: Array<{ signal: Signal; score: number }> = [];
     const reasons: Record<string, number> = {};
@@ -355,7 +361,13 @@ export class SignalEngine {
         continue;
       }
       const input = this.inputFor(symbol, runtime, snapshot);
-      const result = evaluateStock(input, this.config);
+      const place = this.dayRanks.get(symbol);
+      const result = checkTradePlan(
+        evaluateStock(input, this.config),
+        input,
+        place,
+        this.config,
+      );
       const { evaluation } = result;
       this.deps.bus.emit('rule.evaluated', evaluation);
       const reason =
@@ -379,7 +391,7 @@ export class SignalEngine {
       if (result.signal && result.score !== undefined) {
         candidates.push({ signal: result.signal, score: result.score });
       } else if (this.config.practice.enabled) {
-        const practice = evaluatePractice(
+        const found = evaluatePractice(
           {
             ...input,
             indexWindow: this.latestIndex5m
@@ -390,7 +402,8 @@ export class SignalEngine {
           },
           this.config,
         );
-        if (!practice) continue;
+        if (!found) continue;
+        const practice = checkTradePlan(found, input, place, this.config);
         this.deps.bus.emit('rule.evaluated', practice.evaluation);
         logger.info('Practice entry checked', {
           candle,
@@ -449,6 +462,9 @@ export class SignalEngine {
       machineState: runtime.machine.state,
       snapshot,
       window: this.contexts.windowFor(symbol, snapshot),
+      ...(this.config.biggerMoves.enabled
+        ? { longerWindow: this.contexts.longerWindowFor(symbol, snapshot.ts) }
+        : {}),
       levels: runtime.levels,
       tickSize: this.contexts.tickSize(symbol),
       newsScore: this.contexts.newsScore(symbol, snapshot.ts),
@@ -472,6 +488,55 @@ export class SignalEngine {
       newId: this.deps.newId,
       createdAt: this.deps.clock.now(),
     };
+  }
+
+  /**
+   * Ranks the watched stocks from `dayRank.from`, every `everyMinutes`. After
+   * a restart the first candle ranks at once. Stocks without a candle in this
+   * batch or without levels keep no rank and count as last.
+   */
+  private updateDayRanks(batch: Batch): void {
+    const { enabled, from, everyMinutes } = this.config.dayRank;
+    if (!enabled) return;
+    const since = istMinutesOfDay(new Date(batch.at)) - parseHhmm(from);
+    if (since < 0) return;
+    if (this.dayRanks.size > 0 && since % everyMinutes !== 0) return;
+    const stocks = this.stocks.filter((s) => this.isSelected(s));
+    const ranked = rankStocks(
+      stocks.flatMap((symbol) => {
+        const snapshot = batch.snap5.get(symbol);
+        const levels = this.runtimes.get(symbol)?.levels;
+        if (!snapshot || !levels) return [];
+        return [
+          {
+            symbol,
+            window: this.contexts.windowFor(symbol, snapshot),
+            atrDaily: levels.atrDaily,
+            previousClose: levels.pdc,
+          },
+        ];
+      }),
+      this.config,
+    );
+    if (ranked.length === 0) return;
+    const order = ranked.map((r) => r.symbol);
+    const unranked = stocks.filter((symbol) => !order.includes(symbol));
+    this.dayRanks = new Map([
+      ...order.map((symbol, i): [string, RankPlace] => [
+        symbol,
+        { rank: i + 1, of: stocks.length },
+      ]),
+      ...unranked.map((symbol): [string, RankPlace] => [
+        symbol,
+        { rank: stocks.length, of: stocks.length },
+      ]),
+    ]);
+    this.deps.logger.info('Watched stocks ranked', {
+      candle: formatIst(new Date(batch.at)).slice(11, 16),
+      mayTrade: order.slice(0, this.config.dayRank.top),
+      ranks: ranked,
+      unranked,
+    });
   }
 
   /** Layer 1: recomputed once per 15m candle from the Nifty. */

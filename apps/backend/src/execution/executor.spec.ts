@@ -2,6 +2,7 @@ import { InProcessBus } from '../bus/inProcessBus';
 import type { AnyEnvelope, TypedEnvelope } from '../bus/envelope';
 import type { BusEventType } from '../bus/events';
 import { SimClock } from '../clock/simClock';
+import { levels, snapshot5m } from '../../test/factories/signals';
 import { executionConfig, type MarketProtection } from '../config/execution';
 import { rules, type RulesConfig } from '../config/rules';
 import type { Position } from '../types/order';
@@ -835,6 +836,42 @@ describe('Executor: hard exits', () => {
     await h.executor.settle();
 
     expect(h.ofType('position.closed')[0].payload.exitReason).toBe('VWAP_LOST');
+  });
+});
+
+describe('Executor: next level', () => {
+  it('moves the broker stop and the saved target when the target level breaks', async () => {
+    const h = setup({
+      rulesConfig: {
+        ...rules,
+        nextLevel: { ...rules.nextLevel, enabled: true },
+      },
+    });
+    h.hub
+      .forModule('levels')
+      .emit('levels.ready', [
+        levels({ symbol: SYMBOL, r1: 510, r2: 520, pdh: 510, pdl: 490 }),
+      ]);
+    await openPosition(h, longSignal({ t1: 509.5, t2: 509.5 }));
+    await h.price(509.6);
+    expect(h.ofType('position.closed')).toHaveLength(0);
+
+    h.hub.forModule('indicators').emit('indicators.updated', {
+      ...snapshot5m('10:35', { symbol: SYMBOL }),
+      open: 509,
+      high: 511.5,
+      low: 508.8,
+      close: 511,
+      volRatio: 2,
+    });
+    await h.executor.settle();
+
+    const updates = h.ofType('position.updated');
+    const { stopLoss, t1, t2 } = updates[updates.length - 1].payload;
+    expect(stopLoss).toBe(509);
+    expect(t2).toBeGreaterThan(511);
+    expect(t1).toBe(t2);
+    expect((await h.live('S'))?.triggerPrice).toBe(509);
   });
 });
 

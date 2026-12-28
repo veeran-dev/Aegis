@@ -380,6 +380,149 @@ export const SETTING_GROUPS: readonly SettingGroup[] = [
       'scoring.weakCandlePts': points('Weak breakout candle'),
     },
   },
+  {
+    id: 'dayRank',
+    title: 'Best stocks of the moment',
+    needs: 'dayRank',
+    settings: {
+      'dayRank.top': candles(
+        'Stocks that may trade',
+        'The best-ranked watched stocks. Re-ranked during the day.',
+        200,
+      ),
+      'dayRank.everyMinutes': {
+        label: 'Rank again every (minutes)',
+        help: 'In steps of 5, one candle.',
+        min: 5,
+        max: 360,
+        whole: true,
+      },
+      'dayRank.volumeWeight': {
+        label: 'Weight of volume above normal',
+        help: 'Normal or low volume is never a penalty by itself.',
+        max: 1,
+      },
+      'dayRank.dailyMoveWeight': {
+        label: 'Weight of the usual daily move',
+        help: 'Lets steady stocks with a good daily move rank high.',
+        max: 1,
+      },
+    },
+  },
+  {
+    id: 'room',
+    title: 'Room to move',
+    needs: 'roomCheck',
+    settings: {
+      'room.minStopMultiple': {
+        label: 'Least room (times the stop)',
+        help: 'The room must also fit the smallest target risk.ts allows.',
+        max: 10,
+      },
+      'room.levelReachedPct': {
+        label: 'Ignore levels closer than (%)',
+        help: 'Such a level counts as already reached.',
+        max: 2,
+      },
+    },
+  },
+  {
+    id: 'biggerMoves',
+    title: 'Bigger moves: 15-minute setups, target at R1 to R3',
+    needs: 'biggerMoves',
+    settings: {
+      'biggerMoves.minTargetR': {
+        label: 'Smallest target (times the stop)',
+        help: 'Bigger = fewer trades with further targets. Under 1.5 the risk checks refuse the trade.',
+        min: 1.5,
+        max: 6,
+      },
+      'biggerMoves.entryValidCandles': {
+        label: 'Entry order valid for (5-minute candles)',
+        help: 'An order that has not filled by then is cancelled.',
+        min: 1,
+        max: 12,
+        whole: true,
+      },
+      'biggerMoves.bufferPct': {
+        label: 'Gap beyond the swing (%)',
+        help: 'Bigger = wider stop.',
+        max: 1,
+      },
+      'biggerMoves.minStopMargin': {
+        label: 'Closest stop (times what the charges need)',
+        help: 'A closer stop is moved out to this.',
+        min: 1,
+        max: 2,
+      },
+    },
+  },
+  {
+    id: 'nextLevel',
+    title: 'Next level: follow the price from R1 to R2',
+    needs: 'nextLevel',
+    settings: {
+      'nextLevel.minVolRatio': {
+        label: 'Volume needed to count as a break (times usual)',
+        help: 'Bigger = fewer breaks count.',
+        max: 10,
+      },
+      'nextLevel.stopBehindPct': {
+        label: 'Stop behind a broken level (%)',
+        help: 'Bigger = more room for the price to come back.',
+        max: 5,
+      },
+      'nextLevel.lockPct': {
+        label: 'Stop behind a reached target (%)',
+        help: 'Protects the profit until the candle closes.',
+        max: 5,
+      },
+      'nextLevel.beforeLevelPct': {
+        label: 'New target before the next level (%)',
+        help: 'Bigger = takes the profit earlier.',
+        max: 1,
+      },
+      'nextLevel.minNextPct': {
+        label: 'Closest next target (%)',
+        help: 'Closer levels are passed over.',
+        max: 5,
+      },
+    },
+  },
+  {
+    id: 'volumeExit',
+    title: 'Volume exit',
+    needs: 'volumeExit',
+    settings: {
+      'volumeExit.minVolRatio': {
+        label: 'Volume against the trade (times usual)',
+        help: 'Bigger = exits less often.',
+        max: 10,
+      },
+      'volumeExit.minBodyPct': {
+        label: 'Smallest candle body (share of its range)',
+        help: '0.5 = at least half of the candle.',
+        max: 1,
+      },
+    },
+  },
+  {
+    id: 'plannedProfit',
+    title: 'Smallest planned profit',
+    needs: 'minProfit',
+    settings: {
+      'plannedProfit.minRupees': {
+        label: 'Least planned profit (₹)',
+        help: 'After charges and slippage, at the real order size.',
+        max: 10_000,
+      },
+      'plannedProfit.slippagePct': {
+        label: 'Expected slippage, both ways (%)',
+        help: '0.15 = ₹75 on a ₹50,000 trade.',
+        max: 2,
+      },
+    },
+  },
 ];
 
 /** The groups with today's rule values, for the screen. */

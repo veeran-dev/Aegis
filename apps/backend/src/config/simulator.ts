@@ -29,6 +29,44 @@ export const simulatorConfig = deepFreeze({
    * `npm run sim:download` writes them.
    */
   candleDir: 'data/sim-candles',
+  /**
+   * `npm run history:download`: how many months, and which stocks. They are
+   * the 20 most-traded NSE stocks of the 20 sessions before 24 June 2026 whose
+   * usual daily move passed the scanner's filter then, so nothing that came
+   * later decided the choice.
+   */
+  history: {
+    months: 6,
+    stocks: [
+      'NSE:INFY',
+      'NSE:BSE',
+      'NSE:MTARTECH',
+      'NSE:NETWEB',
+      'NSE:TCS',
+      'NSE:COALINDIA',
+      'NSE:IFCI',
+      'NSE:MCX',
+      'NSE:M&M',
+      'NSE:ATGL',
+      'NSE:BAJFINANCE',
+      'NSE:HSCL',
+      'NSE:IDEA',
+      'NSE:ADANIPOWER',
+      'NSE:OLAELEC',
+      'NSE:VEDL',
+      'NSE:HFCL',
+      'NSE:ZEEL',
+      'NSE:HINDALCO',
+      'NSE:ETERNAL',
+    ],
+  },
+  /**
+   * Skip recorded stocks the live scanner would refuse that day (too little
+   * daily movement, price, gap, ASM/GSM...). false replays every recorded
+   * stock, as before 2026-12-27. The scanner's ranking is not repeated: the
+   * recorded stocks were already its picks.
+   */
+  applyScannerFilters: true,
   /** Near-miss list length kept for the report. */
   maxNearMisses: 200,
   /**

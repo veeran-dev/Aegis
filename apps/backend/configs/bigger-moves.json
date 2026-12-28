@@ -1,0 +1,5 @@
+{
+  "name": "bigger-moves",
+  "description": "Setups on 15-minute candles, a 5-minute candle times the entry; stop beyond the 15-minute swing and wide enough for the charges; target at the first of R1 to R3 (buy) or S1 to S3 (sell) at least twice the stop away.",
+  "experiments": ["biggerMoves"]
+}

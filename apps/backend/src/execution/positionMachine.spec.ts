@@ -1,5 +1,7 @@
 import * as fc from 'fast-check';
 import { riskSignal } from '../../test/factories/risk';
+import { rules, type RulesConfig } from '../config/rules';
+import type { Signal } from '../types/signal';
 import { computeCharges, ratesFor } from '../shared/charges';
 import {
   newPosition,
@@ -779,5 +781,170 @@ describe('practice trades', () => {
         { type: 'EXIT', qty: 50, reason },
       ]);
     }
+  });
+});
+
+describe('a trade with one target for the whole position (biggerMoves)', () => {
+  const single = { ...signal, t1: 505.5, t2: 505.5 };
+  const open = () =>
+    run(newPosition(single, 50, 0.05, RATES), [
+      { type: 'ENTRY_FILL', qty: 50, price: 500.65 },
+      { type: 'ENTRY_CLOSED' },
+    ]);
+
+  it('sells everything at the target, with no half exit on the way', () => {
+    expect(run(open().ctx, [{ type: 'TICK', price: 504 }]).actions).toEqual([]);
+    expect(run(open().ctx, [{ type: 'TICK', price: 505.5 }]).actions).toEqual([
+      { type: 'EXIT', qty: 50, reason: 'TARGET' },
+    ]);
+  });
+
+  it('is not closed by a small move below VWAP, which closes a normal trade', () => {
+    const candle = {
+      close: 499,
+      high: 500,
+      low: 498.8,
+      vwap: 501,
+      ema9: 500,
+      atr5: 2,
+      recentLows: [498.8],
+      recentHighs: [500],
+      zones: [],
+    };
+    const event: PositionEvent = { type: 'CANDLE', candle };
+    expect(run(open().ctx, [event]).actions).toEqual([]);
+    expect(run(filled().ctx, [event]).actions).toEqual([
+      { type: 'EXIT', qty: 50, reason: 'VWAP_LOST' },
+    ]);
+  });
+});
+
+describe('nextLevel and volumeExit', () => {
+  const both = (next: boolean, volume: boolean): RulesConfig => ({
+    ...rules,
+    nextLevel: { ...rules.nextLevel, enabled: next },
+    volumeExit: { ...rules.volumeExit, enabled: volume },
+  });
+  const play = (
+    initial: PositionCtx,
+    events: PositionEvent[],
+    config: RulesConfig,
+  ) =>
+    events.reduce(
+      (all, event) => {
+        const { ctx, actions } = step(all.ctx, event, config);
+        return { ctx, actions: [...all.actions, ...actions] };
+      },
+      { ctx: initial, actions: [] as PositionAction[] },
+    );
+  // Buy 50 at 500, stop 496, one target 509.5 just before 510.
+  const open = (over: Partial<Signal> = {}) =>
+    play(
+      newPosition(
+        {
+          ...signal,
+          stopLoss: 496,
+          riskPerShare: 4,
+          t1: 509.5,
+          t2: 509.5,
+          ...over,
+        },
+        50,
+        0.05,
+        RATES,
+      ),
+      [{ type: 'ENTRY_FILL', qty: 50, price: 500 }, { type: 'ENTRY_CLOSED' }],
+      rules,
+    ).ctx;
+  const close = (o: Partial<CandleInfo>): PositionEvent => ({
+    type: 'CANDLE',
+    candle: candle({ volRatio: 1.2, levels: [504, 510, 520], ...o }),
+  });
+  const NEXT = both(true, false);
+
+  it('moves the stop up behind a level broken on volume', () => {
+    const { ctx, actions } = play(open(), [close({ close: 505 })], NEXT);
+    // 504 - 0.2%
+    expect(actions).toEqual([{ type: 'MODIFY_STOP', qty: 50, trigger: 503 }]);
+    expect(ctx.t2).toBe(509.5);
+  });
+
+  it('ignores a break without volume, and does nothing when off', () => {
+    const weak = close({ close: 505, volRatio: 1.19 });
+    expect(play(open(), [weak], NEXT).actions).toEqual([]);
+    expect(play(open(), [close({ close: 505 })], rules).actions).toEqual([]);
+  });
+
+  it('locks the profit at the target, then goes on to the next level', () => {
+    const { ctx, actions } = play(
+      open(),
+      [{ type: 'TICK', price: 509.6 }, close({ close: 511 })],
+      NEXT,
+    );
+    expect(actions).toEqual([
+      { type: 'MODIFY_STOP', qty: 50, trigger: 508.25 },
+      { type: 'MODIFY_STOP', qty: 50, trigger: 509 },
+    ]);
+    // 520 - 0.1%, still one target
+    expect(ctx).toMatchObject({ t1: 519.5, t2: 519.5, targetTouched: false });
+  });
+
+  it.each([
+    ['the close is not beyond the level', { close: 509.8 }],
+    ['the volume is weak', { close: 511, volRatio: 1 }],
+    ['there is no further level', { close: 511, levels: [504, 510] }],
+  ])('takes the profit at the target when %s', (_why, over) => {
+    const { actions } = play(
+      open(),
+      [{ type: 'TICK', price: 509.6 }, close(over)],
+      NEXT,
+    );
+    expect(actions[actions.length - 1]).toEqual({
+      type: 'EXIT',
+      qty: 50,
+      reason: 'TARGET',
+    });
+  });
+
+  it('mirrors for a sell', () => {
+    const { actions } = play(
+      open({ side: 'SELL', stopLoss: 504, t1: 490.5, t2: 490.5 }),
+      [close({ close: 495, levels: [496, 490, 480] })],
+      NEXT,
+    );
+    expect(actions).toEqual([{ type: 'MODIFY_STOP', qty: 50, trigger: 497 }]);
+  });
+
+  const against: Partial<CandleInfo> = {
+    open: 502,
+    high: 502.5,
+    close: 500.1,
+    low: 500,
+    volRatio: 1.8,
+    recentLows: [501, 500],
+  };
+  const VOLUME = both(false, true);
+
+  it('closes on a heavy candle against the trade, for one or two targets', () => {
+    const exits = [{ type: 'EXIT', qty: 50, reason: 'VOLUME' }];
+    expect(play(open(), [close(against)], VOLUME).actions).toEqual(exits);
+    expect(play(filled().ctx, [close(against)], VOLUME).actions).toEqual(exits);
+  });
+
+  it.each([
+    ['volume is lower', { volRatio: 1.79 }],
+    ['the candle rose', { open: 499.9 }],
+    ['the body is small', { high: 505 }],
+    ['the close is not below the candle before', { recentLows: [500.1, 500] }],
+  ])('stays in when %s', (_why, over) => {
+    const event = close({ ...against, ...over });
+    expect(play(open(), [event], VOLUME).actions).toEqual([]);
+  });
+
+  it('is off by default and leaves practice trades alone', () => {
+    expect(rules.volumeExit.enabled || rules.nextLevel.enabled).toBe(false);
+    expect(play(open(), [close(against)], rules).actions).toEqual([]);
+    const practice = open({ setup: 'PRACTICE_ORB', t1: 505 });
+    expect(play(practice, [close(against)], VOLUME).actions).toEqual([]);
   });
 });

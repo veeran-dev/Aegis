@@ -1,0 +1,5 @@
+{
+  "name": "volume-exit",
+  "description": "biggerMoves plus: close a trade when a heavy 5-minute candle closes against it.",
+  "experiments": ["biggerMoves", "volumeExit"]
+}

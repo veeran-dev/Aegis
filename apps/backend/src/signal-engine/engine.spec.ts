@@ -113,13 +113,22 @@ function pullbackWindow(symbol: string, volRatio = 1.4): IndicatorSnapshot[] {
 }
 
 /** Levels, healthy feed and a TREND_UP Nifty, as at 10:45 IST. */
-function openDay(h: Harness, symbols: string[] = [TCS, INFY]) {
+function openDay(
+  h: Harness,
+  symbols: string[] = [TCS, INFY],
+  atrDaily: Record<string, number> = {},
+) {
   h.hub
     .forModule('market-data')
     .emit('feed.health', { state: 'HEALTHY', staleSymbols: [] });
   h.levelsBus.emit('levels.ready', [
     levels({ symbol: INDEX, pdc: 24_000 }),
-    ...symbols.map((symbol) => levels({ symbol })),
+    ...symbols.map((symbol) =>
+      levels({
+        symbol,
+        ...(atrDaily[symbol] ? { atrDaily: atrDaily[symbol] } : {}),
+      }),
+    ),
   ]);
   h.clock.advanceTo(istAt('10:45:02'));
   // Nifty above VWAP, EMA9 > EMA20, +0.42% -> TREND_UP; stocks: bias LONG
@@ -705,5 +714,60 @@ describe('practice mode', () => {
     h.exec.emit('signal.expired', { signalId: id, reason: 'expired' });
     closeCandle(h, '11:15', { [TCS]: window(TCS, 503) }, { quarter: true });
     expect(h.ofType('signal.created')).toHaveLength(1);
+  });
+});
+
+describe('ranking during the day', () => {
+  const ranking = (top = 1): RulesConfig => ({
+    ...rules,
+    dayRank: { ...rules.dayRank, enabled: true, top },
+  });
+  const DAY_RANK = (h: Harness, symbol: string) =>
+    h
+      .ofType('rule.evaluated')
+      .filter((e) => e.payload.symbol === symbol)
+      .at(-1)
+      ?.payload.results.find((r) => r.id === 'DAY_RANK');
+  const both = { [TCS]: pullbackWindow(TCS), [INFY]: pullbackWindow(INFY) };
+
+  it('is off by default: every signal stays and nothing is ranked', () => {
+    const h = harness();
+    openDay(h);
+    closeCandle(h, '11:00', both, { quarter: true });
+    expect(h.ofType('signal.created')).toHaveLength(2);
+    expect(DAY_RANK(h, TCS)).toBeUndefined();
+  });
+
+  it('lets only the best-ranked stock trade', () => {
+    const h = harness({ config: ranking() });
+    openDay(h, [TCS, INFY], { [TCS]: 15, [INFY]: 5 });
+    closeCandle(h, '11:00', both, { quarter: true });
+    expect(h.ofType('signal.created').map((e) => e.payload.symbol)).toEqual([
+      TCS,
+    ]);
+    expect(DAY_RANK(h, INFY)?.passed).toBe(false);
+  });
+
+  it('ranks again only every 30 minutes', () => {
+    const h = harness({ config: ranking() });
+    openDay(h, [TCS, INFY], { [TCS]: 15, [INFY]: 5 }); // ranked at 10:45
+    h.levelsBus.emit('levels.ready', [
+      levels({ symbol: TCS, atrDaily: 5 }),
+      levels({ symbol: INFY, atrDaily: 15 }),
+    ]);
+    const internals = h.engine as unknown as {
+      dayRanks: ReadonlyMap<string, { rank: number }>;
+    };
+    const at = (end: string) => ({
+      [TCS]: [snap(TCS, end)],
+      [INFY]: [snap(INFY, end)],
+    });
+    const first = () =>
+      [...internals.dayRanks].find(([, p]) => p.rank === 1)?.[0];
+    expect(first()).toBe(TCS);
+    closeCandle(h, '10:50', at('10:50'));
+    expect(first()).toBe(TCS);
+    closeCandle(h, '11:15', at('11:15'), { quarter: true });
+    expect(first()).toBe(INFY);
   });
 });

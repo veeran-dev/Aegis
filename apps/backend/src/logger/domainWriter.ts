@@ -168,6 +168,7 @@ export class DomainWriter {
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
        ON CONFLICT (id) DO UPDATE SET
          state = EXCLUDED.state, stop_loss = EXCLUDED.stop_loss,
+         t1 = EXCLUDED.t1, t2 = EXCLUDED.t2,
          exit_price = EXCLUDED.exit_price, exit_reason = EXCLUDED.exit_reason,
          realized_pnl = EXCLUDED.realized_pnl, closed_at = EXCLUDED.closed_at`,
       [
