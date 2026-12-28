@@ -17,7 +17,11 @@ export const newsConfig = deepFreeze({
     temperature: 0,
     timeoutMs: 20_000,
     retries: 1,
-    maxTokens: 500,
+    /** A ceiling, not a target: about four times a normal answer. */
+    maxTokens: 1_000,
+    /** Asked for in the prompt; a longer answer is trimmed, not rejected. */
+    maxKeyFacts: 5,
+    maxSummaryChars: 300,
   },
   /** Polling happens only between these IST times. */
   window: { start: '08:30', end: '15:30' },

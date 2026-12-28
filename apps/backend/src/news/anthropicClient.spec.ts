@@ -10,7 +10,7 @@ describe('AnthropicClient', () => {
   const client = new AnthropicClient('key', 'model');
   afterEach(() => jest.restoreAllMocks());
 
-  it('keeps the request of the news scorer as it was', async () => {
+  it('sends no output settings when none are asked for', async () => {
     const spy = reply({ content: [{ type: 'text', text: 'ok' }] });
     await expect(client.complete({ ...request, temperature: 0 })).resolves.toBe(
       'ok',

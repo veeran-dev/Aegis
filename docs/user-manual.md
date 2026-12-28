@@ -441,6 +441,7 @@ With `ANTHROPIC_API_KEY` set, the system polls NSE corporate announcements every
 - **Cost:** matching the whole universe means more announcements reach Claude than with the watchlist alone, typically a few dozen a day after routine filings are skipped.
 - **If the feed fails 3 polls in a row** (about 7.5 minutes; `outageAfterFailures`), an error alert says the news feed is down and that the news checks cannot block anything until it recovers; a second alert says when it is back. Trading continues on technicals alone in the meantime.
 - If Claude is unavailable, you get a neutral score and trading continues.
+- An answer that is only too long is trimmed and kept. An invalid one is retried once; the log line `LLM returned an invalid news score` gives the `reason`. If the retry fails too, the announcement counts as neutral, so the news checks cannot block a trade on it.
 - Scores and raw model output are saved (`news_scores`) for audit.
 - Without a key, news is neutral and a warning is logged at startup.
 - **Check quality:** `npm run news:eval` scores a small built-in test set with the real model and prints accuracy. The shipped 24 cases are starters; replace them with about 50 real, hand-labelled announcements in `src/news/evalSet.ts` before trusting the numbers. Each run costs one API call per case.

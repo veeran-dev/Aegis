@@ -18,8 +18,10 @@ function scorerWith(responses: Array<string | Error>) {
       return next;
     },
   };
+  const logger = new RecordingLogger();
   return {
-    scorer: new NewsScorer(client, clock, new RecordingLogger()),
+    scorer: new NewsScorer(client, clock, logger),
+    logger,
     requests,
   };
 }
@@ -51,6 +53,52 @@ describe('NewsScorer', () => {
     expect(requests).toHaveLength(2);
     expect(score.confidence).toBe(0.85);
   });
+
+  it('keeps a valid score whose summary or facts run long, trimmed to size', async () => {
+    const { scorer, requests, logger } = scorerWith([
+      llmJson({ summary: 'x'.repeat(301), key_facts: Array(6).fill('fact') }),
+    ]);
+
+    const { score } = await scorer.score(announcement(), 'NSE:TCS');
+
+    expect(requests).toHaveLength(1);
+    expect(logger.lines).toEqual([]);
+    expect(score).toMatchObject({ impact: 'HIGH', confidence: 0.85 });
+    expect(score.summary).toHaveLength(300);
+    expect(score.keyFacts).toHaveLength(5);
+  });
+
+  it('asks the API to hold the answer to the schema and states the limits', async () => {
+    const { scorer, requests } = scorerWith([llmJson()]);
+
+    await scorer.score(announcement(), 'NSE:TCS');
+
+    expect(requests[0].schema).toMatchObject({
+      additionalProperties: false,
+      required: Object.keys(JSON.parse(llmJson())),
+    });
+    expect(requests[0].user).toContain('at most 5 short key_facts');
+    expect(requests[0].user).toContain('under 300 characters');
+  });
+
+  it.each([
+    ['cut-off text', '{"category": "ORDER_WIN", "senti', 'no complete JSON'],
+    ['broken JSON', '{"category": }', 'not valid JSON'],
+    ['a value out of range', llmJson({ sentiment: 3 }), 'sentiment: '],
+  ])(
+    'logs why it rejected %s and tells the model on the retry',
+    async (_n, bad, reason) => {
+      const { scorer, requests, logger } = scorerWith([bad, llmJson()]);
+
+      const { score } = await scorer.score(announcement(), 'NSE:TCS');
+
+      expect(logger.lines).toHaveLength(1);
+      expect(logger.lines[0].fields?.reason).toContain(reason);
+      expect(requests[0].user).not.toContain('rejected');
+      expect(requests[1].user).toContain(reason);
+      expect(score.confidence).toBe(0.85);
+    },
+  );
 
   it.each([
     ['invalid output twice', ['nope', '{"sentiment": 5}']],

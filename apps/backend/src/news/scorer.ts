@@ -4,7 +4,7 @@ import type { AppLogger } from '../logger/appLogger';
 import type { Announcement, NewsScore } from '../types/news';
 import type { CompanyContext, LlmClient } from './ports';
 import { buildUserPrompt, SYSTEM_PROMPT } from './promptBuilder';
-import { parseLlmNews } from './schema';
+import { LLM_NEWS_JSON_SCHEMA, parseLlmNews } from './schema';
 
 export interface ScoredAnnouncement {
   score: NewsScore;
@@ -31,28 +31,31 @@ export class NewsScorer {
   ): Promise<ScoredAnnouncement> {
     const user = buildUserPrompt(announcement, context, this.config);
     let lastRaw = '';
+    let correction = '';
     for (let attempt = 0; attempt <= this.config.llm.retries; attempt += 1) {
       try {
         lastRaw = await this.client.complete({
           system: SYSTEM_PROMPT,
-          user,
+          user: user + correction,
+          schema: LLM_NEWS_JSON_SCHEMA,
           temperature: this.config.llm.temperature,
           maxTokens: this.config.llm.maxTokens,
           timeoutMs: this.config.llm.timeoutMs,
         });
-        const parsed = parseLlmNews(lastRaw);
-        if (parsed) {
+        const parsed = parseLlmNews(lastRaw, this.config.llm);
+        if (parsed.ok) {
+          const { news } = parsed;
           return {
             rawResponse: lastRaw,
             score: {
               announcementId: announcement.id,
               symbol,
-              category: parsed.category,
-              sentiment: parsed.sentiment,
-              impact: parsed.impact,
-              confidence: parsed.confidence,
-              keyFacts: parsed.key_facts,
-              summary: parsed.summary,
+              category: news.category,
+              sentiment: news.sentiment,
+              impact: news.impact,
+              confidence: news.confidence,
+              keyFacts: news.key_facts,
+              summary: news.summary,
               publishedAt: announcement.publishedAt,
               scoredAt: this.clock.now(),
             },
@@ -61,7 +64,10 @@ export class NewsScorer {
         this.logger.warn('LLM returned an invalid news score', {
           announcementId: announcement.id,
           attempt,
+          reason: parsed.reason,
         });
+        // At temperature 0 the same request would get the same answer again.
+        correction = `\n\nYour previous answer was rejected (${parsed.reason}). Return a corrected JSON object.`;
       } catch (error) {
         this.logger.warn('LLM call failed', {
           announcementId: announcement.id,

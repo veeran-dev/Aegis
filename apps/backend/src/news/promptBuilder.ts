@@ -70,6 +70,7 @@ export function buildUserPrompt(
   "key_facts": string[],
   "summary": string
 }`,
+    `Give at most ${config.llm.maxKeyFacts} short key_facts and a summary of one or two sentences, under ${config.llm.maxSummaryChars} characters.`,
   ];
   return lines.filter((line): line is string => line !== undefined).join('\n');
 }
