@@ -44,7 +44,8 @@ export interface KillSwitchDeps {
 
 /**
  * The kill switch. Once tripped it stays on for the rest of the trading day;
- * there is intentionally no way to switch it off.
+ * there is intentionally no way to switch it off. Only a new trading date
+ * clears it.
  */
 export class KillSwitch {
   private current: { reason: string; at: Date } | undefined;
@@ -66,6 +67,11 @@ export class KillSwitch {
     this.deps.announce({ reason, at });
     this.deps.persist(this.current).catch(this.deps.onPersistError);
     return true;
+  }
+
+  /** Clears yesterday's trip. Only for the start of a new trading date. */
+  startNewDay(): void {
+    this.current = undefined;
   }
 
   /** Re-applies a trip loaded from storage after a restart and announces it. */

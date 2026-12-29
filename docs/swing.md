@@ -2,7 +2,8 @@
 
 Swing is separate from the intraday system. It has its own switch, tables (`swing_*`), paper money, holdings and
 limits. It reads NSE's daily files, so it needs no Kite login, and it has no way to place a real order. Both can run
-at the same time. The intraday app never reads a swing file, table or setting (`src/swing/isolation.spec.ts` checks this).
+at the same time. The intraday app never reads a swing trade or setting (`src/swing/isolation.spec.ts`
+checks this); only the paper trades of the daily picks look up splits and bonuses there.
 
 ## The rule
 

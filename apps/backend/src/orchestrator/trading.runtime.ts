@@ -40,8 +40,11 @@ import { PgExecutionStore } from '../execution/executionStore';
 import { AnalyticsService } from '../analytics/analytics.service';
 import { istDate } from '../clock/ist';
 import { PgDailyStateStore } from '../risk-manager/dailyStateStore';
+import { ConfigRestrictedList } from '../risk-manager/quotes';
 import { createTradingSystem, type TradingSystem } from './tradingSystem';
 import { DayRoller } from './dayRoller';
+import { dayWindow } from '../config/dayWindow';
+import { marketConfig } from '../config/market';
 import { scannerConfig } from '../config/scanner';
 import { REFERENCE_DATA_DIR } from '../config/referenceData';
 import {
@@ -53,6 +56,13 @@ import { PgSelectionStore } from '../scanner/selectionStore';
 import { simulatorConfig } from '../config/simulator';
 import { runNightlyComparison } from '../simulator/nightly';
 import { loadAllRunConfigs } from '../simulator/runConfigs';
+import { NewsScorer } from '../news/scorer';
+import { fetchFilings } from '../picks/filings';
+import { readMissedNews } from './missedNews';
+import { PickDesk } from '../pick-trades/desk';
+import { PickTicks } from '../pick-trades/ticks';
+import { PgPickTradesStore } from '../pick-trades/pgStore';
+import type { PickTradesView } from '../pick-trades/types';
 
 export interface TradingHealth {
   enabled: boolean;
@@ -80,10 +90,14 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
   private eventLogger?: EventLogger;
   private system?: TradingSystem;
   private roller?: DayRoller;
+  private pickDesk?: PickDesk;
   private unsubscribe?: () => void;
   private logger?: AppLogger;
   private domainWriter?: DomainWriter;
   private shuttingDown = false;
+  private comparing = false;
+  /** The trading day whose wind-down has finished. */
+  private endedFor?: string;
 
   constructor(
     private readonly collector: MarketDataCollector,
@@ -136,7 +150,56 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
     const executionStore = new PgExecutionStore(pool, env.mode, () =>
       domainWriter.settle(),
     );
+    const news = env.anthropicApiKey
+      ? {
+          source:
+            newsConfig.source === 'NSE_API'
+              ? new NseAnnouncementSource()
+              : new NseRssAnnouncementSource(),
+          llm: new AnthropicClient(
+            env.anthropicApiKey,
+            env.anthropicModel ?? newsConfig.llm.model,
+          ),
+          store: new PgScoreStore(pool, env.mode, () => clock.now()),
+        }
+      : undefined;
+    const pickDesk = env.picksTrading
+      ? new PickDesk({
+          clock,
+          store: new PgPickTradesStore(pool),
+          circuits: (instruments) => this.marketData.circuitLimits(instruments),
+          restricted: new ConfigRestrictedList(),
+          killSwitchOn: () => this.system?.risk.isKillSwitchOn ?? true,
+          news: { read: news !== undefined, exit: env.picksNewsExit },
+          logger,
+        })
+      : undefined;
+    this.pickDesk = pickDesk;
+    if (pickDesk) this.nest.log('Daily picks are traded on paper.');
+    let missedNewsFor: string | undefined;
     const system = createTradingSystem({
+      ...(pickDesk
+        ? {
+            alsoStream: async () => {
+              const stocks = await pickDesk.start();
+              const today = istDate(clock.now());
+              // The day's start may ask twice (again at 09:12).
+              if (news && missedNewsFor !== today) {
+                missedNewsFor = today;
+                // In the background: the day does not wait for it.
+                void readMissedNews(pickDesk.newsGaps(), {
+                  clock,
+                  store: news.store,
+                  scorer: new NewsScorer(news.llm, clock, logger),
+                  filings: fetchFilings,
+                  deliver: (score) => pickDesk.onNews(score),
+                  logger,
+                }).then((problem) => pickDesk.onNewsProblem(problem));
+              }
+              return stocks;
+            },
+          }
+        : {}),
       recentlyRecorded: async () =>
         (
           await pool.query<{ instrument: string }>(
@@ -147,11 +210,17 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
       clock,
       afterClose: async (tradeDate) => {
         if (!simulatorConfig.nightly.enabled || this.shuttingDown) return;
-        await this.nightlyComparison(pool, tradeDate, logger);
+        this.comparing = true;
+        try {
+          await this.nightlyComparison(pool, tradeDate, logger);
+        } finally {
+          this.comparing = false;
+        }
       },
       onDayEnded: async () => {
         await domainWriter.settle();
         await this.analytics.runDay(istDate(clock.now()), env.mode);
+        this.endedFor = this.roller?.tradeDate;
       },
       logger,
       mode: env.mode,
@@ -173,25 +242,18 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
         subscribe: (instruments) => this.collector.resubscribe(instruments),
       },
       newId: uuidv7,
-      news: env.anthropicApiKey
-        ? {
-            source:
-              newsConfig.source === 'NSE_API'
-                ? new NseAnnouncementSource()
-                : new NseRssAnnouncementSource(),
-            llm: new AnthropicClient(
-              env.anthropicApiKey,
-              env.anthropicModel ?? newsConfig.llm.model,
-            ),
-            store: new PgScoreStore(pool, env.mode, () => clock.now()),
-          }
-        : undefined,
+      news,
     });
     if (!env.anthropicApiKey) {
       this.nest.warn('ANTHROPIC_API_KEY is not set; news stays neutral.');
     }
     this.system = system;
 
+    if (pickDesk) {
+      system.hub
+        .forModule('orchestrator')
+        .on('news.scored', (event) => pickDesk.onNews(event.payload));
+    }
     domainWriter.attach(system.hub);
     attachFlowTracer(system.hub, logger);
     this.eventLogger = new EventLogger(
@@ -206,6 +268,10 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
     const roller = new DayRoller({
       clock,
       system,
+      startFrom: dayWindow.startFrom,
+      close: marketConfig.session.close,
+      isConnected: () => this.collector.getStatus().status === 'connected',
+      onSkipped: (reason) => this.nest.log(reason),
       onStarted: (tradeDate) =>
         this.nest.log(`Trading day ${tradeDate} started (paper).`),
       onFailed: (tradeDate, error) =>
@@ -215,11 +281,13 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
         }),
     });
     this.roller = roller;
+    const pickTicks = pickDesk && new PickTicks(pickDesk);
     this.unsubscribe = this.collector.subscribe((event) => {
       if (event.type === 'status' && event.status === 'connected') {
         void roller.onConnected();
       }
       system.ingest(event);
+      pickTicks?.handle(event);
     });
   }
 
@@ -262,6 +330,16 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
     };
   }
 
+  /** The day runs, is being saved, or is being replayed for the configs. */
+  get busy(): boolean {
+    return (this.system?.busy ?? false) || this.comparing;
+  }
+
+  /** Today's paper trades of the daily picks and those still held. */
+  pickTrades(): PickTradesView {
+    return this.pickDesk?.view() ?? { enabled: false, trades: [] };
+  }
+
   /** Replays the day for every configs/*.json; results in config_scorecards. */
   private async nightlyComparison(
     pool: Pool,
@@ -296,7 +374,11 @@ export class TradingRuntime implements OnModuleInit, OnApplicationShutdown {
   async onApplicationShutdown(): Promise<void> {
     this.shuttingDown = true;
     this.unsubscribe?.();
-    await this.system?.endDay();
+    await this.pickDesk?.stop();
+    // A day that already ended is saved; ending it again would only repeat it.
+    if (!this.endedFor || this.endedFor !== this.roller?.tradeDate) {
+      await this.system?.endDay();
+    }
     await this.domainWriter?.settle();
     await this.eventLogger?.stop();
     await this.pool?.end();

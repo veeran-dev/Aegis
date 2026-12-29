@@ -105,11 +105,12 @@ sectors and the event calendar are static config (`config/instruments.ts`).
   state all reject. **Circuit limits are not in the tick stream**, so until the orchestrator loads them
   (Kite quote API via `TickQuoteCache.setCircuits`, or the PaperBroker in M5) every signal is rejected by
   `CIRCUIT_CHECK`. This is deliberate; say so if you would rather skip that check in paper mode.
-- **Kill switch:** trips on daily loss (realized + unrealized >= 2% of capital), loss streak (3),
+- **Kill switch:** trips on daily loss (realized after the charges of closed trades + unrealized
+  >= 2% of capital), loss streak (3 closed trades that lose after charges),
   repeated broker rejections (3 distinct orders), feed DOWN for 60 s with an open position
   (`feedDownKillSwitchSeconds` was changed from my placeholder 120 to the spec's 60), or `tripManually`.
   It is persisted in `daily_state` (the SQL upsert can only turn it on), restored and re-announced after
-  a restart, and has no off switch. The README's "manual flag file" is not implemented; `tripManually` is
+  a restart, and has no off switch; a new trading date clears it, also when the process runs overnight. The README's "manual flag file" is not implemented; `tripManually` is
   the hook an operator endpoint can call in M8.
 - Read ports for market data: `TickQuoteCache` (from `tick` events), `ConfigRestrictedList`
   (`config/restricted.ts`, ASM/GSM list maintained by hand), `MarginProvider` (Execution/broker, M5).

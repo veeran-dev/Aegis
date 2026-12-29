@@ -31,7 +31,7 @@ export interface PicksStore {
 
 export interface PicksInputs {
   foList(): Promise<string[]>;
-  announcements(): Promise<Announcement[]>;
+  announcements(since: Date): Promise<Announcement[]>;
   /** Undefined when no DalalOS key is set. Says itself what is missing. */
   fundamentals?: (symbol: string) => Promise<Fundamentals>;
 }

@@ -87,6 +87,39 @@ const timelineSchema = z.object({
 });
 export type StockTimeline = z.infer<typeof timelineSchema>;
 
+const pickTradesSchema = z.object({
+  enabled: z.boolean(),
+  newsRead: z.boolean().optional(),
+  newsExit: z.boolean().optional(),
+  newsProblem: z.string().optional(),
+  trades: z.array(z.object({
+    tradeDate: z.string(),
+    symbol: z.string(),
+    kind: z.enum(['INTRADAY', 'SWING']),
+    side: z.enum(['BUY', 'SELL']),
+    status: z.enum(['WAITING', 'OPEN', 'CLOSED', 'SKIPPED']),
+    plannedQuantity: z.number(),
+    quantity: z.number().optional(),
+    entryPrice: z.number().optional(),
+    stopPrice: z.number().optional(),
+    targetPrice: z.number().optional(),
+    lastPrice: z.number().optional(),
+    exitPrice: z.number().optional(),
+    exitReason: z.string().optional(),
+    netPnl: z.number().optional(),
+    note: z.string().optional(),
+    news: z.array(z.object({
+      id: z.string(), at: z.string(), impact: z.string(), sentiment: z.number(), summary: z.string(), against: z.boolean(),
+    })).optional(),
+    newsRule: z.object({ at: z.string(), price: z.number().optional(), netPnl: z.number().optional() }).optional(),
+  })),
+});
+export type PickTrades = z.infer<typeof pickTradesSchema>;
+export type PickTrade = PickTrades['trades'][number];
+
+/** Paper trades of the chosen daily picks (read-only). */
+export const getPickTrades = (signal?: AbortSignal) => get('/health/pick-trades', pickTradesSchema, signal);
+
 /** One stock's decision timeline for a day (read-only). */
 export const getTimeline = (symbol: string, date: string, signal?: AbortSignal) =>
   get(`/api/analytics/timeline?${new URLSearchParams({ symbol, date })}`, timelineSchema, signal);

@@ -501,6 +501,24 @@ describe('PicksService', () => {
     }
   });
 
+  it('with onlyComplete, saves no list for which news or the AI failed', async () => {
+    const fail = async () => {
+      throw new Error('down');
+    };
+    const none = setup({
+      inputs: { foList: async () => NAMES, announcements: fail },
+      ai: { complete: fail },
+    });
+    const kept = await none.service.run({ save: true, onlyComplete: true });
+    expect(kept).toMatchObject({ saved: false, missing: ['news', 'AI view'] });
+    expect(none.store.runs).toEqual([]);
+    expect((await none.service.run({ save: true })).saved).toBe(true);
+
+    // Without an API key there is no AI to wait for.
+    const noKey = await setup().service.run({ save: true, onlyComplete: true });
+    expect(noKey).toMatchObject({ saved: true, missing: [] });
+  });
+
   it('says which stocks were refused by the rate limit', async () => {
     const { service } = setup({
       inputs: {
@@ -641,9 +659,15 @@ describe('picks stay apart from trading', () => {
     const users = files(src)
       .filter((f) => !f.startsWith(__dirname) && !f.endsWith('.spec.ts'))
       .filter((f) =>
-        /from '[^']*(\/picks\/|config\/picks)|daily_pick/.test(read(f)),
+        /from '[^']*(\/picks\/|config\/picks)|daily_pick/.test(
+          // Only fetches NSE's filings; knows nothing about picks.
+          read(f).replace("from '../picks/filings'", ''),
+        ),
       );
-    expect(users).toEqual([join(src, 'app.module.ts')]);
+    // The paper trades of the picks have an account of their own.
+    expect(
+      users.filter((f) => !f.startsWith(join(src, 'pick-trades'))),
+    ).toEqual([join(src, 'app.module.ts')]);
   });
 
   it('picks use no broker, Kite, risk manager or bus', () => {

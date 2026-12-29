@@ -9,6 +9,13 @@ export class HealthController {
     private readonly collector: MarketDataCollector,
   ) {}
 
+  /** Paper trades of the daily picks, with their result so far. */
+  @Get('pick-trades')
+  @Header('Cache-Control', 'no-store')
+  pickTrades() {
+    return this.runtime.pickTrades();
+  }
+
   @Get()
   @Header('Cache-Control', 'no-store')
   health(): {

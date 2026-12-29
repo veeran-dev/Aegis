@@ -934,6 +934,41 @@ describe('Executor: reconciliation', () => {
 });
 
 describe('Executor: P&L and recovery', () => {
+  it('starts a new date in the same process with zero P&L, no kill switch and the reconcile timer on', async () => {
+    const h = setup();
+    await openPosition(h);
+    h.risk.emit('killswitch.tripped', {
+      reason: 'manual',
+      at: h.clock.now(),
+    });
+    await h.executor.settle();
+    await h.price(499);
+    expect(h.executor.openPositionCount()).toBe(0);
+    expect(h.ofType('pnl.updated').at(-1)?.payload.realized).not.toBe(0);
+
+    h.executor.stop();
+    h.clock.advanceBy(24 * 60 * 60_000);
+    h.executor.start();
+    await h.price(500);
+    expect(h.ofType('pnl.updated').at(-1)?.payload).toEqual({
+      realized: 0,
+      unrealized: 0,
+    });
+
+    await h.approve(
+      longSignal({
+        id: 'sig-day-2',
+        validUntil: new Date(h.clock.now().getTime() + 300_000),
+      }),
+    );
+    expect(h.executor.stateOf('sig-day-2')?.state).toBe('ENTRY_PENDING');
+
+    const orders = jest.spyOn(h.broker, 'getOrders');
+    h.clock.advanceBy(executionConfig.reconcileIntervalMs);
+    await h.executor.settle();
+    expect(orders).toHaveBeenCalled();
+  });
+
   it('rebuilds the tag mapping and reconciles existing orders after restart without duplicating fills or stops', async () => {
     const mappings = new Map<string, string>();
     const tagStore: SignalTagStore = {

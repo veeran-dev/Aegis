@@ -107,6 +107,11 @@ export interface TradingSystemDeps {
   selections?: SelectionStore;
   /** Points the live feed at today's instruments; without it the feed is left as is. */
   feed?: FeedControl;
+  /**
+   * More stocks to stream today ("NSE:TCS" and company name) for a reader
+   * outside this system. Their ticks and news are not traded on here.
+   */
+  alsoStream?: () => Promise<Array<{ instrument: string; company: string }>>;
   /** Overrides config/scanner.ts (tests, replays). */
   scannerConfig?: ScannerConfig;
   /**
@@ -161,6 +166,8 @@ export function createTradingSystem(deps: TradingSystemDeps) {
   ];
   /** Instruments streamed and processed today: picks, held stocks, the index. */
   let symbols = withIndex(deps.watchlist);
+  /** Streamed for `alsoStream` only; their ticks stay out of the pipeline. */
+  let streamOnly = new Set<string>();
   /** Stocks that may open new trades today. */
   let picks: string[] = [];
   /** The universe the scanner ranked today (re-ranked at 09:12). */
@@ -325,6 +332,8 @@ export function createTradingSystem(deps: TradingSystemDeps) {
 
   let cancelSchedule: (() => void) | undefined;
   let running = false;
+  /** Wind-downs still saving; `running` is already false by then. */
+  let ending = 0;
   /** When the current trading day was started; its session is swept at the end. */
   let dayStartedAt: Date | undefined;
 
@@ -437,6 +446,36 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     }
   };
 
+  /** Stocks of `alsoStream` that Kite knows: one unknown name stops the feed. */
+  const loadStreamOnly = async (): Promise<void> => {
+    streamOnly = new Set();
+    if (!deps.alsoStream) return;
+    try {
+      const wanted = await deps.alsoStream();
+      const known = wanted.filter(
+        (s) => master.tickSize(s.instrument) !== undefined,
+      );
+      if (known.length < wanted.length) {
+        logger.warn('Stocks not in the instrument list are not streamed', {
+          symbols: wanted
+            .filter((s) => !known.includes(s))
+            .map((s) => s.instrument),
+        });
+      }
+      newsMapper.add(
+        known.map((s) => s.instrument),
+        Object.fromEntries(known.map((s) => [s.instrument, s.company])),
+      );
+      streamOnly = new Set(
+        known.map((s) => s.instrument).filter((s) => !symbols.includes(s)),
+      );
+    } catch (error) {
+      logger.error('Extra stocks could not be loaded', {
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
   /** Loads, subscribes and starts processing for `stocks` (today's picks). */
   const activate = async (stocks: readonly string[]): Promise<void> => {
     const held = executor.openSymbols();
@@ -503,8 +542,9 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     await indicators.start(symbols);
     await loadCircuits(deps.circuits, quotes, [...stocks, ...held], logger);
     if (deps.feed) {
+      await loadStreamOnly();
       try {
-        await deps.feed.subscribe(symbols);
+        await deps.feed.subscribe([...symbols, ...streamOnly]);
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         logger.error("Could not point the feed at today's stocks", {
@@ -555,10 +595,16 @@ export function createTradingSystem(deps: TradingSystemDeps) {
     get running(): boolean {
       return running;
     },
+    /** The day runs, or its last saves and repairs are not finished yet. */
+    get busy(): boolean {
+      return running || ending > 0;
+    },
 
     /** Raw feed events in (from the Kite collector). */
     ingest(input: PipelineInput): void {
-      if (running) pipeline.handleEvent(input);
+      if (!running) return;
+      if (input.type === 'tick' && streamOnly.has(input.instrument)) return;
+      pipeline.handleEvent(input);
     },
 
     /**
@@ -621,6 +667,15 @@ export function createTradingSystem(deps: TradingSystemDeps) {
 
     /** Stops every module after the session; also used on shutdown. */
     async endDay(): Promise<void> {
+      ending += 1;
+      try {
+        await this.windDown();
+      } finally {
+        ending -= 1;
+      }
+    },
+
+    async windDown(): Promise<void> {
       cancelSchedule?.();
       running = false;
       scanner.stop();

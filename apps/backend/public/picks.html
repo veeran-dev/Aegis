@@ -57,8 +57,11 @@
         <div class="scroll"><table id="models"></table></div>
         <h2>How the saved picks did</h2>
         <div class="scroll"><table id="score"></table></div>
+        <h2>Paper trades of the chosen picks</h2>
+        <p class="muted" id="tradeTotals"></p>
+        <div class="scroll"><table id="trades"></table></div>
         <ul class="notes" id="notes"></ul>
-        <p class="muted">This page records ideas. It does not place orders, and Aegis does not trade from it.</p>
+        <p class="muted">Paper only: no real order is placed. With PICKS_TRADING=on the chosen picks are followed live on Market Desk.</p>
       </div>
     </main>
     <script>
@@ -185,6 +188,25 @@
         $('content').hidden = false;
       }
 
+      const exits = { TARGET: 'Target reached', STOP: 'Stopped out', TIME: 'Closed on time', KILL_SWITCH: 'Closed by kill switch', NEWS: 'Closed on news', NOT_WATCHED: 'Ended while Aegis was off' };
+      const states = { WAITING: 'Waiting', OPEN: 'Open', SKIPPED: 'Not entered' };
+      const maybe = (v) => (v === undefined ? '-' : price(v));
+      function showTrades({ trades, totals }) {
+        $('tradeTotals').textContent = totals.map((t) => `${kind(t)}: ${t.trades} finished, ${t.won} made money, ${rupees(t.netPnl)} after ${rupees(t.charges)} charges.${t.newsTrades ? ` Closing on news was off; it would have changed ${t.newsTrades} of them by ${rupees(t.newsChange)} together.` : ''}`).join(' ');
+        if (!trades.length) {
+          $('trades').replaceChildren();
+          row($('trades').createTBody(), [['No paper trade yet.', 'l']]);
+          return;
+        }
+        const body = table('trades', [['Session', 1], ['Stock', 1], ['Type', 1], ['Side', 1], ['Status', 1], ['Qty'], ['Entry'], ['Exit'], ['Charges'], ['Result']]);
+        for (const t of trades) {
+          const status = el('span', exits[t.exitReason] ?? states[t.status]);
+          status.title = [t.note, ...(t.news ?? []).map((n) => `News: ${n.summary}`)].filter(Boolean).join('\n');
+          row(body, [[t.tradeDate, 'l'], [t.symbol, 'l'], [kind(t), 'l'], [side(t), 'l'], [status, 'l'], [String(t.quantity ?? t.plannedQuantity)],
+            [maybe(t.entryPrice)], [maybe(t.exitPrice)], [t.charges === undefined ? '-' : rupees(t.charges)], [t.netPnl === undefined ? '-' : rupees(t.netPnl), tone(t.netPnl)]]);
+        }
+      }
+
       async function load(date) {
         $('status').textContent = 'Loading…';
         try {
@@ -198,6 +220,7 @@
         }
       }
       $('date').addEventListener('change', () => load($('date').value));
+      get('/trades').then(showTrades).catch(() => { $('tradeTotals').textContent = 'Paper trades could not be loaded. Has "npm run migrate" been run?'; });
       get('/dates').then((dates) => $('date').replaceChildren(...dates.map((d) => el('option', d)))).catch(() => {}).finally(() => load());
     </script>
   </body>

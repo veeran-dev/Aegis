@@ -1,6 +1,7 @@
 import { riskConfig, type RiskConfig } from '../config/risk';
 import type { CostRates } from '../config/costs';
 import type { Side } from '../types/core';
+import type { Position } from '../types/order';
 import { computeCharges } from './charges';
 
 export interface CostToRiskInput {
@@ -39,6 +40,23 @@ export function costToRiskOf(
       ? computeCharges(entryValue, exitValue, rates)
       : computeCharges(exitValue, entryValue, rates);
   return { charges: total, risk, ratio: total / risk };
+}
+
+/**
+ * Round-trip charges of a closed trade. The exit value comes from the profit
+ * or loss, so a trade closed in parts is charged on its full exit value;
+ * brokerage is counted for one exit order.
+ */
+export function closedTradeCharges(
+  trade: Pick<Position, 'side' | 'entryPrice' | 'quantity' | 'realizedPnl'>,
+  rates: CostRates,
+): number {
+  const entryValue = trade.entryPrice * trade.quantity;
+  const { total } =
+    trade.side === 'BUY'
+      ? computeCharges(entryValue, entryValue + trade.realizedPnl, rates)
+      : computeCharges(entryValue - trade.realizedPnl, entryValue, rates);
+  return total;
 }
 
 export interface MinimumMove {

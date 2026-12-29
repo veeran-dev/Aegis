@@ -441,11 +441,37 @@ describe('kill switch', () => {
 
     close(1, -100);
     close(2, -100);
-    close(3, 50);
+    close(3, 150);
     close(4, -100);
     close(5, -100);
 
     expect(h.manager.isKillSwitchOn).toBe(false);
+  });
+
+  it('counts a trade whose profit the charges use up as a loss', async () => {
+    const h = await started();
+    // ₹50,000 position: about ₹53 of charges.
+    for (let i = 0; i < 3; i += 1) {
+      const trade = { id: `p${i}`, signalId: `s${i}`, symbol: `NSE:S${i}` };
+      h.exec.emit('position.opened', position(trade));
+      h.exec.emit('position.closed', position({ ...trade, realizedPnl: 20 }));
+    }
+
+    expect(h.ofType('killswitch.tripped')[0]?.payload.reason).toBe(
+      'loss streak limit',
+    );
+  });
+
+  it('counts charges in the daily loss limit', async () => {
+    const h = await started();
+    h.exec.emit('position.opened', position());
+    // The limit is ₹4,000: ₹3,960 is below it, with charges it is above.
+    h.exec.emit('position.closed', position({ realizedPnl: -3_960 }));
+    h.exec.emit('pnl.updated', { realized: -3_960, unrealized: 0 });
+
+    expect(h.ofType('killswitch.tripped')[0]?.payload.reason).toBe(
+      'daily loss limit',
+    );
   });
 
   it('trips after repeated broker rejections (each order counted once)', async () => {
@@ -545,6 +571,72 @@ describe('kill switch', () => {
       lossesInARow: 1,
     });
     expect(second.ofType('risk.approved')).toHaveLength(1);
+  });
+
+  it('keeps the loss of before a restart when Execution starts from zero', async () => {
+    const first = await started();
+    first.exec.emit('position.opened', position());
+    first.exec.emit('position.closed', position({ realizedPnl: -3_000 }));
+    await new Promise((resolve) => setImmediate(resolve));
+    const saved = first.store.rows.get('2026-12-17')?.realizedPnl ?? 0;
+    expect(saved).toBeLessThan(-3_000);
+
+    const second = setup();
+    carryOver(first, second);
+    await second.manager.start();
+    second.exec.emit('pnl.updated', { realized: 0, unrealized: 0 });
+    expect(second.manager.isKillSwitchOn).toBe(false);
+    second.exec.emit('pnl.updated', { realized: -1_000, unrealized: 0 });
+
+    expect(second.manager.isKillSwitchOn).toBe(true);
+  });
+
+  it('starts a new date in the same process with clean limits', async () => {
+    const h = await started();
+    for (let i = 0; i < 5; i += 1) {
+      const trade = { id: `p${i}`, signalId: `s${i}`, symbol: 'NSE:TCS' };
+      h.exec.emit('position.opened', position(trade));
+      h.exec.emit(
+        'position.closed',
+        position({ ...trade, realizedPnl: -900, exitReason: 'STOP' }),
+      );
+    }
+    h.exec.emit('pnl.updated', { realized: -4_500, unrealized: 0 });
+    expect(h.manager.isKillSwitchOn).toBe(true);
+    h.manager.stop();
+
+    // The same date again changes nothing.
+    await h.manager.start();
+    expect(h.manager.isKillSwitchOn).toBe(true);
+
+    h.clock.advanceBy(24 * 60 * 60_000);
+    await h.manager.start();
+    h.exec.emit('pnl.updated', { realized: 0, unrealized: 0 });
+    h.feed.emit('feed.health', { state: 'HEALTHY', staleSymbols: [] });
+
+    expect(h.manager.isKillSwitchOn).toBe(false);
+    const now = h.clock.now().getTime();
+    await decide(h, {
+      id: 'tuesday',
+      createdAt: new Date(now),
+      validUntil: new Date(now + 300_000),
+    });
+    expect(h.ofType('risk.rejected')).toHaveLength(0);
+    expect(h.ofType('risk.approved')).toHaveLength(1);
+  });
+
+  it('keeps a position that is still open on a new date', async () => {
+    const h = await started();
+    h.exec.emit('position.opened', position());
+    h.clock.advanceBy(24 * 60 * 60_000);
+    await h.manager.start();
+    h.feed.emit('feed.health', { state: 'HEALTHY', staleSymbols: [] });
+    await decide(h, { id: 'again' });
+
+    const checks = h.ofType('risk.rejected')[0].payload.decision.checks;
+    expect(checks.find((c) => c.id === 'ONE_POSITION_PER_SYMBOL')?.passed).toBe(
+      false,
+    );
   });
 
   it('a failing database raises an alert but never blocks decisions or the trip', async () => {

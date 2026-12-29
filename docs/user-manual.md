@@ -92,6 +92,8 @@ Edit `.env`. Never commit it (it is git-ignored) and never share it.
 | `TRADING_ENABLED`                 | `true` turns the trading pipeline on. Default `false`: the app then only records data                                                                                                                                   |
 | `TRADING_MODE`                    | `paper` (default). Anything else is refused                                                                                                                                                                             |
 | `PRACTICE_MODE`                   | `on` also takes the simple practice trades (section 11). Default `off`; paper only                                                                                                                                      |
+| `PICKS_TRADING`                   | `on` follows the chosen daily picks and trades them on paper ([picks.md](picks.md)). Default `off`; paper only                                                                                                          |
+| `PICKS_NEWS_EXIT`                 | `on` closes a daily pick's paper trade on strong news against it. Default `off`: it is only noted                                                                                                                       |
 | `ANTHROPIC_API_KEY`               | Optional. Enables news scoring                                                                                                                                                                                          |
 | `ANTHROPIC_MODEL`                 | Optional. Overrides the default `claude-haiku-4-5`                                                                                                                                                                      |
 | `LOG_LEVEL`                       | `debug`, `info`, `warn` or `error`                                                                                                                                                                                      |
@@ -189,10 +191,13 @@ complete exchange calendar.
 2. Start the backend:
    ```bash
    cd apps/backend
-   npm run refdata:surveillance             # latest ASM/GSM list
-   npm run build && npm run start:prod      # or: npm run start:dev
+   npm run day
    ```
-   It listens on `http://127.0.0.1:3000`.
+   It refreshes the ASM/GSM list, builds, updates the database tables, makes a
+   new Daily Picks list before 09:05 ([picks.md](picks.md)) and runs
+   Aegis on `http://127.0.0.1:3000`. The Mac stays awake (`caffeinate`) for as
+   long as Aegis runs, and Aegis closes itself after the market does (5.3).
+   Keep the lid open and the charger in: a closed lid still puts it to sleep.
 3. Open `http://127.0.0.1:3000/kite/login` in a browser and log in to Zerodha. You are redirected back and see "Kite login completed. You can close this tab."
 
 Logging in is what starts everything: the market-data collector begins recording ticks, and when its feed first reports _connected_ the trading day starts automatically (if `TRADING_ENABLED=true`). Starting the day means:
@@ -222,12 +227,19 @@ Watch `/health` (see section 6) and the logs.
 
 **5.3 After 15:30**
 
-The system stops itself, writes the last events, and runs the analytics ETL for the day. Open the dashboard (section 7).
+The trading day ends: the system writes the last events, repairs missing candles, runs the analytics ETL and replays the day for every config.
+
+Started with `npm run day`, Aegis closes as soon as that is done, at 17:30 at the latest, and the Mac may sleep again. If the replays are cut off at 17:30, run `npm run sim:nightly`. Times are in `src/config/dayWindow.ts`. Swing picks that are still held are saved and go on at the next start.
+
+- To look at the dashboard (section 7) or the picks screen in the evening, run `npm run start:prod`, without logging in to Kite. It stays open until you press Ctrl+C.
+- `npm run picks`, `npm run swing` and the simulator commands do not need Aegis; only the database must run.
+- After 15:30 a Kite login no longer starts a trading day, however Aegis was started.
 
 **5.4 Next morning**
 
-Log in again at `/kite/login` (Kite sessions expire daily). A backend left
-running starts the new day by itself once the feed connects.
+Run `npm run day` and log in at `/kite/login` (Kite sessions expire daily). A
+backend left running with `start:prod` starts the new day by itself once the
+feed connects, from 07:00 on, not during the night.
 
 **5.5 Stock selection (scanner)**
 
@@ -427,7 +439,7 @@ Full detail and worked examples: [rules.md](rules.md).
 - **Paper only.** The app refuses to start in `live` mode. Live also needs `CONFIRM_LIVE=yes` and a broker that does not exist yet.
 - **No order without an approved risk decision.** Only the execution module can place orders, and only through one gated, idempotent, rate-limited gateway (enforced by lint rules and tests).
 - **Protective stop always.** If a stop cannot be placed after retries, the position is closed at market and a critical alert is raised.
-- **Kill switch.** It trips on: daily loss limit, losing-streak limit, repeated broker rejections, and the feed being down for 60 seconds with open positions. When tripped, pending entries are cancelled, open positions are exited, and no new trades are approved for the day. It is saved to the database, so a restart does not reset it, and there is **no off switch** in code. There is no manual kill-switch button yet; to stop trading, stop the backend.
+- **Kill switch.** It trips on: daily loss limit, losing-streak limit, repeated broker rejections, and the feed being down for 60 seconds with open positions. When tripped, pending entries are cancelled, open positions are exited, and no new trades are approved for the day. It is saved to the database, so a restart does not reset it; only a new trading date does. The daily loss and the losing streak count closed trades after charges, so a ₹20 profit that cost ₹135 in charges is a loss. A restart keeps the day's loss. There is **no off switch** in code. There is no manual kill-switch button yet; to stop trading, stop the backend.
 - **Fail closed.** Missing data (for example no circuit limits for a symbol) means rejection, not guessing.
 - **News never trades.** It can only block or exit trades.
 - **Announcement text is data.** It is delimited and never followed as instructions.
@@ -688,6 +700,7 @@ Run npm commands in `apps/backend`.
 
 | Command                                   | Purpose                                |
 | ----------------------------------------- | -------------------------------------- |
+| `npm run day`                             | Run one trading day, then close (5.1)  |
 | `npm run start:dev`                       | Run with auto-reload                   |
 | `npm run build` then `npm run start:prod` | Production-style run                   |
 | `npm run migrate`                         | Apply database migrations              |
@@ -778,4 +791,5 @@ Key database tables: `market_ticks`, `candles`, `indicator_snapshots`, `levels_d
 ## Daily picks
 
 `npm run picks` makes a list of 10 stocks for the next session, with target, stop, quantity and reason, and saves it.
-See it at `/chart/picks.html`. It records only and never trades. Details: [picks.md](picks.md).
+See it at `/chart/picks.html`. With `PICKS_TRADING=on` the chosen
+stocks are followed on Market Desk and traded on paper, apart from the normal trades. Details: [picks.md](picks.md).

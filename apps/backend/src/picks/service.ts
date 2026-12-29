@@ -41,6 +41,9 @@ export interface PicksDeps {
   progress?: (text: string) => void;
 }
 
+/** Parts a list was made without, although they are switched on. */
+export type MissingPart = 'news' | 'AI view';
+
 const HOUR_MS = 3_600_000;
 
 /** Makes the list for the next session and records how earlier lists did. */
@@ -51,11 +54,15 @@ export class PicksService {
     this.cfg = deps.config ?? picksConfig;
   }
 
-  /** `save: false` shows the list without recording anything. */
-  async run(options: { save: boolean }): Promise<{
+  /**
+   * `save: false` shows the list without recording anything. `onlyComplete`
+   * does not save a list for which the news or the AI failed.
+   */
+  async run(options: { save: boolean; onlyComplete?: boolean }): Promise<{
     run: PicksRun;
     settled: PickResult[];
     saved: boolean;
+    missing: MissingPart[];
   }> {
     const { prices, store, clock } = this.deps;
     const signalDate = await prices.download();
@@ -75,11 +82,15 @@ export class PicksService {
       this.cfg.model,
     );
     const settled = options.save ? await this.settle(book) : [];
-    const run = await this.make(book, signalDate, tradeDate);
+    const missing: MissingPart[] = [];
+    const run = await this.make(book, signalDate, tradeDate, missing);
     // Checked last: the AI and the downloads take time.
-    const saved = options.save && !this.started(clock.now(), tradeDate);
+    const saved =
+      options.save &&
+      !(options.onlyComplete && missing.length) &&
+      !this.started(clock.now(), tradeDate);
     if (saved) await store.save(run, this.cfg);
-    return { run, settled, saved };
+    return { run, settled, saved, missing };
   }
 
   /** A list changed after the open could use what the day already showed. */
@@ -96,6 +107,7 @@ export class PicksService {
     book: PriceBook,
     signalDate: string,
     tradeDate: string,
+    missing: MissingPart[],
   ): Promise<PicksRun> {
     const notes: string[] = [];
     const at = book.dates.length - 1;
@@ -110,7 +122,7 @@ export class PicksService {
     });
     const listed = shortlist(ranked, this.cfg.listed);
     const market = marketView(book, pool, at);
-    const prepared = await this.prepare(listed, market, notes);
+    const prepared = await this.prepare(listed, market, notes, missing);
     if (this.deps.ai) {
       this.say('Asking the AI about the list...');
       try {
@@ -123,6 +135,7 @@ export class PicksService {
         );
         for (const p of prepared) p.ai = views.get(p.symbol);
       } catch (error) {
+        missing.push('AI view');
         notes.push(`No AI view: ${describeError(error)}`);
       }
     } else notes.push('No AI view: ANTHROPIC_API_KEY is not set');
@@ -178,10 +191,11 @@ export class PicksService {
     listed: readonly Prediction[],
     market: MarketView,
     notes: string[],
+    missingParts: MissingPart[],
   ): Promise<Prepared[]> {
     const { companies, inputs } = this.deps;
     const known = new Map(companies.map((c) => [c.symbol, c]));
-    const news = await this.news(listed, known, notes);
+    const news = await this.news(listed, known, notes, missingParts);
     const missing = new Map<string, string[]>();
     const prepared: Prepared[] = [];
     for (const p of listed) {
@@ -218,6 +232,7 @@ export class PicksService {
     listed: readonly Prediction[],
     known: ReadonlyMap<string, Company>,
     notes: string[],
+    missing: MissingPart[],
   ): Promise<Map<string, NewsItem[]>> {
     const { inputs, clock } = this.deps;
     const { lookbackHours, perStock, maxChars } = this.cfg.news;
@@ -234,7 +249,7 @@ export class PicksService {
     );
     try {
       const since = clock.now().getTime() - lookbackHours * HOUR_MS;
-      const all = await inputs.announcements();
+      const all = await inputs.announcements(new Date(since));
       for (const a of all) {
         const symbol = mapper.map(a.symbol, a.companyName)?.slice(4);
         if (!symbol || a.publishedAt.getTime() < since || isRoutine(a)) {
@@ -249,6 +264,7 @@ export class PicksService {
         found.set(symbol, items);
       }
     } catch (error) {
+      missing.push('news');
       notes.push(`No news: ${describeError(error)}`);
     }
     for (const [symbol, items] of found) {

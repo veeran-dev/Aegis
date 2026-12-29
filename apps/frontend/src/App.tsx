@@ -4,6 +4,7 @@ import { DecisionPanel, useTimeline } from './DecisionPanel';
 import { ObservedChart } from './ObservedChart';
 import { istToday } from './timeline';
 import { price, quantity, time } from './format';
+import { PickTradesPanel } from './PickTradesPanel';
 import { useDashboard } from './useDashboard';
 
 function Badge({ children, tone = 'neutral' }: { children: React.ReactNode; tone?: 'good' | 'warn' | 'neutral' }) {
@@ -85,6 +86,7 @@ export function App() {
         {streamWarning && <span>Stream interrupted or data dropped; this view cannot recover missed ticks.</span>}
         {status?.lastGap && <span>Collector gap detected at {time(status.lastGap.detectedAt)} IST{status.lastGap.recoveredAt ? `; feed recovered at ${time(status.lastGap.recoveredAt)} IST` : '; not yet recovered'}. Recovery does not fill the gap.</span>}
       </div>}
+      <PickTradesPanel />
       <div className="workspace">
         <section className="panel watchlist" aria-labelledby="watchlist-title">
           <div className="panel-heading"><div><div className="eyebrow">MARKET UNIVERSE</div><h2 id="watchlist-title">Watchlist <span className="count">{watchlist.length}</span></h2></div><span className="small-label">CONFIGURED</span></div>

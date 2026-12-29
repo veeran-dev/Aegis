@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 import { Pool } from 'pg';
 import { loadTradingEnv } from '../config/env';
+import { recentTrades, tradeTotals } from '../pick-trades/pgStore';
 import { loadDates, loadDay, loadScorecard } from './pgStore';
 
 /** Read-only: lists are made by `npm run picks`. */
@@ -36,6 +37,14 @@ export class PicksReader implements OnApplicationShutdown {
 
   scorecard() {
     return loadScorecard(this.db());
+  }
+
+  async trades() {
+    const [trades, totals] = await Promise.all([
+      recentTrades(this.db()),
+      tradeTotals(this.db()),
+    ]);
+    return { trades, totals };
   }
 
   async onApplicationShutdown(): Promise<void> {
@@ -66,6 +75,13 @@ export class PicksController {
   @Header('Cache-Control', 'no-store')
   dates() {
     return this.reader.dates();
+  }
+
+  /** Paper trades of the chosen picks (PICKS_TRADING). */
+  @Get('trades')
+  @Header('Cache-Control', 'no-store')
+  trades() {
+    return this.reader.trades();
   }
 
   @Get('scorecard')

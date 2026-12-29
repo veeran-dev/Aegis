@@ -13,6 +13,7 @@
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main",
+    "day": "bash scripts/day.sh",
     "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix",
     "lint:check": "eslint \"{src,apps,libs,test}/**/*.ts\"",
     "check": "tsc --noEmit --incremental false && npm run lint:check && npm run test -- --runInBand && npm run test:e2e -- --runInBand && npm run build",

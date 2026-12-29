@@ -135,6 +135,7 @@ export class Executor {
   private lastPnlAt = Number.NEGATIVE_INFINITY;
   private stopReconcile: Cancel | undefined;
   private started = false;
+  private tradeDate = '';
   private feed: string | undefined;
 
   constructor(private readonly deps: ExecutorDeps) {
@@ -143,7 +144,13 @@ export class Executor {
     this.marketProtection = marketProtectionValue(this.config.marketProtection);
   }
 
+  /** Starts a trading day; safe to call again after `stop()`. */
   start(): void {
+    this.startNewDay();
+    this.stopReconcile ??= this.deps.clock.every(
+      this.config.reconcileIntervalMs,
+      () => this.reconcileSoon(),
+    );
     if (this.started) return;
     this.started = true;
     const { bus, gateway } = this.deps;
@@ -164,14 +171,29 @@ export class Executor {
         this.reconcileSoon();
       this.feed = e.payload.state;
     });
-    this.stopReconcile = this.deps.clock.every(
-      this.config.reconcileIntervalMs,
-      () => this.reconcileSoon(),
-    );
+  }
+
+  /**
+   * Clears yesterday's P&L, kill switch and closed trades when the process
+   * kept running overnight. A position that is still open stays managed.
+   */
+  private startNewDay(): void {
+    const today = istDate(this.deps.clock.now());
+    if (today === this.tradeDate) return;
+    this.tradeDate = today;
+    this.killSwitch = false;
+    this.closedRealized = 0;
+    this.lastPnl = undefined;
+    this.lastPnlAt = Number.NEGATIVE_INFINITY;
+    this.recent.clear();
+    for (const [signalId, managed] of this.positions) {
+      if (managed.ctx.state === 'CLOSED') this.positions.delete(signalId);
+    }
   }
 
   stop(): void {
     this.stopReconcile?.();
+    this.stopReconcile = undefined;
     for (const managed of this.positions.values()) managed.expiry?.();
   }
 

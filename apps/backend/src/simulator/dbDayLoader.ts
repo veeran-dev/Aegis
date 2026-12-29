@@ -26,16 +26,28 @@ export interface SimDayOption {
 
 type Query = Pick<Pool, 'query'>;
 
-/** Dates and instruments that have enough recorded ticks to simulate. */
+/**
+ * Dates and instruments that have enough recorded ticks to simulate. Stocks
+ * streamed only for the paper trades of the daily picks are left out: the
+ * scanner did not choose them, so the intraday rules never traded them.
+ */
 export async function listSimDays(pool: Query): Promise<SimDayOption[]> {
   const result = await pool.query<{ d: string; instrument: string; n: string }>(
-    `SELECT (exchange_timestamp AT TIME ZONE 'Asia/Kolkata')::date::text AS d,
-            instrument, count(*) AS n
-     FROM market_ticks
-     WHERE exchange_timestamp IS NOT NULL
-     GROUP BY 1, 2
-     HAVING count(*) >= $1
-     ORDER BY 1 DESC, 2`,
+    `SELECT d::text AS d, instrument, n FROM (
+       SELECT (exchange_timestamp AT TIME ZONE 'Asia/Kolkata')::date AS d,
+              instrument, count(*) AS n
+       FROM market_ticks
+       WHERE exchange_timestamp IS NOT NULL
+       GROUP BY 1, 2
+       HAVING count(*) >= $1) days
+     WHERE NOT EXISTS (
+             SELECT 1 FROM pick_trades p
+             WHERE 'NSE:' || p.symbol = instrument AND p.trade_date <= d
+               AND (p.status = 'OPEN' OR d <= COALESCE(p.closed_on, p.trade_date)))
+        OR EXISTS (
+             SELECT 1 FROM watchlist w
+             WHERE w.trade_date = d AND w.symbol = instrument AND w.selected)
+     ORDER BY d DESC, instrument`,
     [MIN_TICKS],
   );
   const byDate = new Map<string, SimDayOption>();

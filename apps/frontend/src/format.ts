@@ -12,5 +12,12 @@ export const time = (value: string | number | null | undefined) => {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? 'Unknown' : timeFormat.format(date);
 };
+const dateTimeFormat = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false,
+});
+export const dateTime = (value: string) => {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? 'Unknown' : dateTimeFormat.format(date);
+};
 export const quantity = (value: number | null | undefined) =>
   value == null ? '—' : new Intl.NumberFormat('en-IN').format(value);

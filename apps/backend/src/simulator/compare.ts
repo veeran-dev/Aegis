@@ -1,5 +1,6 @@
 import { formatIst } from '../clock/ist';
-import { computeCharges, ratesFor } from '../shared/charges';
+import { ratesFor } from '../shared/charges';
+import { closedTradeCharges } from '../shared/tradeCost';
 import type { FilteredStock, SimReport } from './observer';
 
 /** One closed simulated trade, after charges. */
@@ -88,12 +89,7 @@ export function tradeResults(
   return report.positions
     .filter((p) => p.state === 'CLOSED')
     .map((p) => {
-      const entryValue = p.entryPrice * p.quantity;
-      const buyValue =
-        p.side === 'BUY' ? entryValue : entryValue - p.realizedPnl;
-      const sellValue =
-        p.side === 'BUY' ? entryValue + p.realizedPnl : entryValue;
-      const charges = computeCharges(buyValue, sellValue, rate).total;
+      const charges = closedTradeCharges(p, rate);
       const signal = signals.get(p.signalId);
       const riskPerShare =
         signal?.riskPerShare ?? Math.abs(p.entryPrice - p.stopLoss);

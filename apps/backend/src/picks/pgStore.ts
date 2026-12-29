@@ -85,6 +85,15 @@ export class PgPicksStore implements PicksStore {
     }
   }
 
+  /** When the list of that session was made. */
+  async savedAt(tradeDate: string): Promise<Date | undefined> {
+    const { rows } = await this.pool.query<{ at: Date }>(
+      'SELECT created_at AS at FROM daily_pick_runs WHERE trade_date = $1',
+      [tradeDate],
+    );
+    return rows[0]?.at;
+  }
+
   async openPicks(): Promise<OpenPick[]> {
     const { rows } = await this.pool.query<OpenPick>(
       `SELECT r.signal_date::text AS "signalDate",

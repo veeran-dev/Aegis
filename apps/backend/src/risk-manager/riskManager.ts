@@ -3,6 +3,8 @@ import type { Cancel, Clock } from '../clock/clock';
 import { istDate } from '../clock/ist';
 import { riskConfig, type RiskConfig } from '../config/risk';
 import type { AppLogger } from '../logger/appLogger';
+import { ratesFor } from '../shared/charges';
+import { closedTradeCharges } from '../shared/tradeCost';
 import type { FeedState } from '../types/core';
 import type { Signal } from '../types/signal';
 import { AccountTracker } from './accountTracker';
@@ -73,12 +75,19 @@ export class RiskManager {
   }
 
   /**
-   * Starts the trading day: restores the persisted state (a tripped kill
-   * switch stays tripped across a restart) and subscribes to events.
+   * Starts the trading day: clears the previous day when the process kept
+   * running overnight, restores today's persisted state (a tripped kill switch
+   * stays tripped across a restart) and subscribes to events. Starting the
+   * same date again keeps the day as it is.
    */
   async start(): Promise<void> {
-    this.tradeDate = istDate(this.deps.clock.now());
-    const saved = await this.deps.store.load(this.tradeDate);
+    const today = istDate(this.deps.clock.now());
+    if (today === this.tradeDate) return;
+    const saved = await this.deps.store.load(today);
+    this.tradeDate = today;
+    this.account.startNewDay();
+    this.killSwitch.startNewDay();
+    this.rejectedOrders.clear();
     if (saved) this.account.restore(saved);
     this.subscribe();
     if (saved?.killSwitch) {
@@ -135,7 +144,11 @@ export class RiskManager {
       this.account.onPositionUpdated(e.payload),
     );
     bus.on('position.closed', (e) => {
-      this.account.onPositionClosed(e.payload, this.deps.clock.now());
+      this.account.onPositionClosed(
+        e.payload,
+        this.deps.clock.now(),
+        closedTradeCharges(e.payload, ratesFor(this.tradeDate)),
+      );
       this.persistDay();
       this.armFeedTimer();
       if (lossStreakBreached(this.account.snapshot(), this.cfg)) {

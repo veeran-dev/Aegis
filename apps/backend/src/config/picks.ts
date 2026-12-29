@@ -66,6 +66,10 @@ export const picksConfig = deepFreeze({
     lookbackHours: 72,
     perStock: 5,
     maxChars: 600,
+    /** Takes from_date and to_date, needs no cookies. */
+    filingsUrl:
+      'https://www.nseindia.in/api/corporate-announcements?index=equities',
+    timeoutMs: 30_000,
   },
   fundamentals: {
     /** Saved fundamentals this recent are used without asking DalalOS. */
@@ -90,6 +94,15 @@ export const picksConfig = deepFreeze({
     /** Fewer names than this means the file is broken. */
     minFoStocks: 100,
     timeoutMs: 30_000,
+  },
+  /** The new list `npm run day` makes before it starts Aegis. */
+  morning: {
+    /** Later than this Aegis starts at once, with the saved list. */
+    notAfter: '09:05',
+    /** A list made this recently is not made again. */
+    reuseMinutes: 45,
+    /** Aegis does not wait longer than this for the new list. */
+    limitMs: 300_000,
   },
   /** The list for a session cannot be changed after it opens. */
   sessionOpen: '09:15',

@@ -11,6 +11,7 @@ import { MemoryLevelsStore } from '../../test/mocks/memoryLevelsStore';
 import { MemorySnapshotStore } from '../../test/mocks/memorySnapshotStore';
 import { MemoryCandleRepository } from '../market-data/candleRepository';
 import { loadCircuits, type CircuitSource } from './circuits';
+import { DayRoller } from './dayRoller';
 import { scheduleDay } from './daySchedule';
 import { createTradingSystem } from './tradingSystem';
 import { MemorySelectionStore } from '../scanner/selectionStore';
@@ -102,6 +103,56 @@ describe('createTradingSystem', () => {
     expect(listInstruments).toHaveBeenCalledWith('NSE');
   });
 
+  it('streams extra stocks without trading or processing them', async () => {
+    const row = (symbol: string, instrumentToken: number) => ({
+      symbol,
+      instrumentToken,
+      tickSize: 0.1,
+      lotSize: 1,
+    });
+    const subscribe = jest.fn().mockResolvedValue(undefined);
+    const { system, clock } = setup(
+      '08:50:00',
+      {
+        listInstruments: async () => [row('NSE:TCS', 1), row('NSE:EXTRA', 2)],
+      },
+      undefined,
+      {
+        feed: { subscribe },
+        alsoStream: async () => [
+          { instrument: 'NSE:EXTRA', company: 'Extra Ltd.' },
+          { instrument: 'NSE:UNKNOWN', company: 'Unknown Ltd.' },
+          { instrument: 'NSE:TCS', company: 'TCS Ltd.' },
+        ],
+      },
+    );
+    const seen: string[] = [];
+    system.hub.forModule('orchestrator').on('tick', (event) => {
+      seen.push(event.payload.symbol);
+    });
+    await system.startDay();
+    expect(subscribe).toHaveBeenCalledWith([...system.symbols, 'NSE:EXTRA']);
+    expect(system.symbols).not.toContain('NSE:EXTRA');
+    expect(system.picks).toEqual(['NSE:TCS']);
+    clock.advanceTo(istTime('09:16:00'));
+    system.ingest(kiteTickEvent('09:16:00', { instrument: 'NSE:EXTRA' }));
+    system.ingest(kiteTickEvent('09:16:00'));
+    expect(seen).toEqual(['NSE:TCS']);
+  });
+
+  it('starts the day when the extra stocks cannot be loaded', async () => {
+    const subscribe = jest.fn().mockResolvedValue(undefined);
+    const { system } = setup('08:50:00', undefined, undefined, {
+      feed: { subscribe },
+      alsoStream: async () => {
+        throw new Error('no table');
+      },
+    });
+    await system.startDay();
+    expect(system.running).toBe(true);
+    expect(subscribe).toHaveBeenCalledWith([...system.symbols]);
+  });
+
   it('uses the stored previous close when the instrument source fails', async () => {
     const { system, candles, logger } = setup('08:50:00', {
       listInstruments: async () => {
@@ -177,6 +228,28 @@ describe('createTradingSystem', () => {
     system.ingest(kiteTickEvent('09:16:00'));
 
     expect(system.quotes.quote('NSE:TCS')).toBeUndefined();
+  });
+
+  it('starts the next day with clean limits when the process keeps running', async () => {
+    const { clock, system } = setup('09:00:00');
+    const roller = new DayRoller({
+      clock,
+      system,
+      startFrom: '07:00',
+      close: '15:30',
+      isConnected: () => true,
+    });
+    await roller.onConnected();
+    system.risk.tripManually('test');
+    expect(system.risk.isKillSwitchOn).toBe(true);
+
+    clock.advanceBy(24 * 60 * 60_000);
+    await system.settle();
+    await roller.onConnected();
+
+    expect(roller.tradeDate).toBe('2026-12-18');
+    expect(system.running).toBe(true);
+    expect(system.risk.isKillSwitchOn).toBe(false);
   });
 
   it('squares off at 15:15 and winds down at the close', async () => {
@@ -269,6 +342,29 @@ describe('createTradingSystem', () => {
     stopping.clock.advanceBy(2 * 60 * 60_000);
     await stopping.system.endDay();
     expect(ran).toEqual(['2026-12-17']);
+  });
+
+  it('is busy until the last save of the day is done, also when it fails', async () => {
+    for (const fails of [false, true]) {
+      let finish: () => void = () => undefined;
+      const saving = new Promise<void>((resolve, reject) => {
+        finish = () => (fails ? reject(new Error('no database')) : resolve());
+      });
+      const { clock, system } = setup('09:00:00', undefined, undefined, {
+        onDayEnded: () => saving,
+      });
+      expect(system.busy).toBe(false);
+      await system.startDay();
+      expect(system.busy).toBe(true);
+      clock15m(clock);
+      await system.settle();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(system.running).toBe(false);
+      expect(system.busy).toBe(true);
+      finish();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(system.busy).toBe(false);
+    }
   });
 
   it('a failing after-close task is logged, not thrown', async () => {

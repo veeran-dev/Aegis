@@ -6,6 +6,8 @@ export type SetupName =
   | 'VWAP_PULLBACK'
   /** Prepared before the open (rules.ts `morningPlan`). */
   | 'MORNING_PLAN'
+  /** Paper trades of the daily picks (src/pick-trades), never on the bus. */
+  | 'DAILY_PICK'
   /** Practice mode only (paper). */
   | 'PRACTICE_GAP'
   | 'PRACTICE_ORB';

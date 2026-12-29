@@ -56,3 +56,5 @@ footer{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap;border
 
 .decision-panel{padding:23px}
 .decision-panel h2{color:#edf4ed;font-size:19px;letter-spacing:-.03em;font-weight:600;margin:8px 0 0}
+.pick-trades{margin-bottom:22px}.pick-trades .table-scroll{margin-top:15px}.pick-trades .positive{color:#b7e992}.pick-trades .negative{color:#eaa69b}
+.pick-note{display:block;max-width:420px;margin-top:4px;white-space:normal;line-height:1.5;color:#8fa093}.pick-trades .pick-note.negative{color:#eaa69b}

@@ -12,6 +12,8 @@ const envSchema = z
     ANTHROPIC_API_KEY: z.string().min(1).optional(),
     ANTHROPIC_MODEL: z.string().min(1).optional(),
     PRACTICE_MODE: z.enum(['on', 'off']).default('off'),
+    PICKS_TRADING: z.enum(['on', 'off']).default('off'),
+    PICKS_NEWS_EXIT: z.enum(['on', 'off']).default('off'),
     TRADING_ENABLED: z.enum(['true', 'false']).default('false'),
     MARKET_DATA_WATCHLIST: z.string().default('NSE:TCS'),
     EVENT_SPILL_DIR: z.string().min(1).default('data/event-spill'),
@@ -32,6 +34,13 @@ const envSchema = z
         message: 'PRACTICE_MODE=on only works with TRADING_MODE=paper',
       });
     }
+    if (env.TRADING_MODE !== 'paper' && env.PICKS_TRADING === 'on') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['PICKS_TRADING'],
+        message: 'PICKS_TRADING=on only works with TRADING_MODE=paper',
+      });
+    }
   });
 
 export interface TradingEnv {
@@ -45,6 +54,10 @@ export interface TradingEnv {
   readonly tradingEnabled: boolean;
   /** Practice entries on top of the rule set; paper mode only. */
   readonly practice: boolean;
+  /** The chosen daily picks are followed and traded on paper. */
+  readonly picksTrading: boolean;
+  /** Strong news against a daily pick closes its paper trade. */
+  readonly picksNewsExit: boolean;
   /** News scoring runs only when a key is set; otherwise news stays neutral. */
   readonly anthropicApiKey?: string;
   readonly anthropicModel?: string;
@@ -77,6 +90,8 @@ export function loadTradingEnv(
     logDir: env.LOG_DIR,
     tradingEnabled: env.TRADING_ENABLED === 'true',
     practice: env.PRACTICE_MODE === 'on',
+    picksTrading: env.PICKS_TRADING === 'on',
+    picksNewsExit: env.PICKS_NEWS_EXIT === 'on',
     ...(env.ANTHROPIC_API_KEY
       ? { anthropicApiKey: env.ANTHROPIC_API_KEY }
       : {}),
@@ -94,6 +109,13 @@ export function isTradingEnabled(
   source: Record<string, string | undefined> = process.env,
 ): boolean {
   return source.TRADING_ENABLED === 'true';
+}
+
+/** `npm run day` sets this: the app closes itself after the market does. */
+export function exitsAfterClose(
+  source: Record<string, string | undefined> = process.env,
+): boolean {
+  return source.EXIT_AFTER_CLOSE === 'on';
 }
 
 const swingEnvSchema = z.object({

@@ -719,3 +719,9 @@ Each milestone ends with a replay of recorded days and a review of the logged ev
 
 Makes, stores and checks the evening list of stocks ([picks.md](picks.md)). It reads NSE's daily prices through
 `src/swing`, writes only `daily_pick_runs` and `daily_picks`, and is not connected to the bus, the risk manager or execution.
+
+`src/pick-trades` trades the chosen picks on paper when `PICKS_TRADING=on`. The day's start asks it which stocks to stream
+as well (`alsoStream`); it reads their raw ticks itself. It runs the risk manager's check functions on an account of its
+own and writes only `pick_trades`. It has no broker and sends nothing on the bus.
+`src/orchestrator/missedNews.ts` reads the filings a held swing trade missed; the scores are passed in, so no LLM code is
+in `pick-trades`.

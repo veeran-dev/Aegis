@@ -17,8 +17,8 @@ const imports = (file: string): string[] =>
     relative(SRC, resolve(file, '..', m[1])),
   );
 const isSwing = (path: string) => /^(swing\/|config\/swing)/.test(path);
-/** Daily picks: a separate reader of the same prices, tested in picks/. */
-const isPicks = (path: string) => /^picks\//.test(path);
+/** Daily picks and their paper trades: separate readers of the same prices. */
+const isPicks = (path: string) => /^(picks|pick-trades)\//.test(path);
 const all = files(SRC).map((f) => relative(SRC, f));
 
 describe('swing and intraday stay apart', () => {

@@ -14,9 +14,15 @@ const MINUTE_MS = 60_000;
 export class AccountTracker {
   private readonly positions = new Map<string, Position>();
   private readonly pending = new Map<string, PendingEntry>();
-  private readonly lastStopOutAt: Record<string, Date> = {};
+  private lastStopOutAt: Record<string, Date> = {};
   private news: NewsFlag[] = [];
-  private realizedPnl = 0;
+  /** Profit or loss after charges, restored from before a restart today. */
+  private restoredPnl = 0;
+  /** Realized P&L reported by Execution since it started, before charges. */
+  private reportedPnl = 0;
+  /** Closed trades since the start or restart: P&L before charges, and charges. */
+  private closedPnl = 0;
+  private closedCharges = 0;
   private unrealizedPnl = 0;
   private tradesToday = 0;
   private lossesInARow = 0;
@@ -27,10 +33,27 @@ export class AccountTracker {
 
   /** Re-applies the persisted part of the day after a restart. */
   restore(state: DailyState): void {
-    this.realizedPnl = state.realizedPnl;
+    this.restoredPnl = state.realizedPnl;
     this.tradesToday = state.tradesTaken;
     this.lossesInARow = state.lossesInARow;
     this.killSwitch = state.killSwitch;
+  }
+
+  /**
+   * Clears yesterday's counters, P&L, cooldowns and kill switch. A position
+   * that is still open stays, so it keeps counting against the limits.
+   */
+  startNewDay(): void {
+    this.pending.clear();
+    this.lastStopOutAt = {};
+    this.restoredPnl = 0;
+    this.reportedPnl = 0;
+    this.closedPnl = 0;
+    this.closedCharges = 0;
+    this.unrealizedPnl = 0;
+    this.tradesToday = 0;
+    this.lossesInARow = 0;
+    this.killSwitch = false;
   }
 
   setKillSwitch(on: boolean): void {
@@ -42,7 +65,7 @@ export class AccountTracker {
   }
 
   onPnl(realized: number, unrealized: number): void {
-    this.realizedPnl = realized;
+    this.reportedPnl = realized;
     this.unrealizedPnl = unrealized;
   }
 
@@ -57,10 +80,16 @@ export class AccountTracker {
       this.positions.set(position.id, position);
   }
 
-  /** Returns true if the closed position was one we were tracking. */
-  onPositionClosed(position: Position, at: Date): boolean {
+  /**
+   * Counts a closed trade after its charges: a small profit that the charges
+   * use up is a loss. Returns true if it was a position we were tracking.
+   */
+  onPositionClosed(position: Position, at: Date, charges: number): boolean {
     const known = this.positions.delete(position.id);
-    this.lossesInARow = position.realizedPnl < 0 ? this.lossesInARow + 1 : 0;
+    this.closedPnl += position.realizedPnl;
+    this.closedCharges += charges;
+    const net = position.realizedPnl - charges;
+    this.lossesInARow = net < 0 ? this.lossesInARow + 1 : 0;
     if (position.exitReason === 'STOP') {
       this.lastStopOutAt[position.symbol] = position.closedAt ?? at;
     }
@@ -104,7 +133,7 @@ export class AccountTracker {
     return {
       capital: this.capital,
       availableMargin: this.availableMargin,
-      realizedPnl: this.realizedPnl,
+      realizedPnl: this.restoredPnl + this.reportedPnl - this.closedCharges,
       unrealizedPnl: this.unrealizedPnl,
       openPositions: [...this.positions.values()],
       pending: [...this.pending.values()],
@@ -122,7 +151,9 @@ export class AccountTracker {
     return {
       tradeDate,
       startingCapital: this.capital,
-      realizedPnl: this.realizedPnl,
+      // Closed trades only: Execution reports a close before the new P&L, and
+      // it reports an open trade's part again if that trade is recovered.
+      realizedPnl: this.restoredPnl + this.closedPnl - this.closedCharges,
       tradesTaken: this.tradesToday,
       lossesInARow: this.lossesInARow,
       killSwitch: kill !== undefined,
